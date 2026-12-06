@@ -232,10 +232,8 @@ module AgeSh
 
       private def pump_input(transport, socket : TCPSocket, stdin_io : IO::FileDescriptor) : Nil
         spawn do
-          loop do
-            payload = read_exec_socket_payload(transport, socket)
-            break if payload.nil?
-            stdin_io.write(payload)
+          Pipeline.run(-> { read_exec_socket_payload(transport, socket) }) do |chunk|
+            stdin_io.write(chunk)
           end
         rescue IO::Error
         ensure
