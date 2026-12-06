@@ -284,17 +284,11 @@ module AgeSh
 
       # Fiber 1: stdin -> socket. Sends TAG_SESSION_END on EOF.
       spawn do
-        buf = Bytes.new(Constants::MAX_PAYLOAD_SIZE)
-        loop do
-          count = stdin_io.read(buf)
-          if count == 0
-            send_end(transport, socket)
-            break
-          end
-          payload = buf[0, count]
-          encrypted = transport.send_record(Constants::TAG_DATA, payload)
+        Pipeline.run(stdin_io) do |chunk|
+          encrypted = transport.send_record(Constants::TAG_DATA, chunk)
           Framer.write_record(socket, encrypted)
         end
+        send_end(transport, socket)
       rescue
         send_end(transport, socket) rescue nil
       end
