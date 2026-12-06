@@ -10,14 +10,31 @@ module AgeSh
   module Pipeline
     DEFAULT_WINDOW = 8
 
-    # Reads from `source` on a fiber and yields every chunk it returns.
-    def self.run(source : IO, window : Int32 = DEFAULT_WINDOW, &consume : Bytes -> Nil) : Nil
-      buf = Bytes.new(Constants::MAX_PAYLOAD_SIZE)
-      produce = -> : Bytes? do
-        count = source.read(buf)
-        count == 0 ? nil : buf[0, count].dup
+    # One chunk on its way from the reader to the writer. `data` is the slice the
+    # writer sees; `buffer` is the whole buffer it points into, which the reader
+    # reuses for a later chunk once the writer is done with it.
+    private record Chunk, buffer : Bytes, size : Int32 do
+      def data : Bytes
+        buffer[0, size]
       end
-      run(produce, window, &consume)
+    end
+
+    # Reads from `source` on a fiber and yields every chunk it reads.
+    #
+    # The chunk is only valid until the block returns: it is one of `window`
+    # recycled buffers, so a sink that keeps the slice (rather than consuming it)
+    # must copy it first.
+    def self.run(source : IO, window : Int32 = DEFAULT_WINDOW, &consume : Bytes -> Nil) : Nil
+      recycle = Channel(Bytes).new(window)
+      window.times { recycle.send(Bytes.new(Constants::MAX_PAYLOAD_SIZE)) }
+
+      produce = -> : Chunk? do
+        buffer = recycle.receive
+        count = source.read(buffer)
+        count == 0 ? nil : Chunk.new(buffer, count)
+      end
+
+      run(produce, window, recycle, &consume)
     end
 
     # Calls `produce` on a fiber and yields every chunk it returns to the block.
@@ -29,7 +46,22 @@ module AgeSh
     # whatever it is reading from, which the caller owns and does as part of
     # teardown.
     def self.run(produce : Proc(Bytes?), window : Int32 = DEFAULT_WINDOW, &consume : Bytes -> Nil) : Nil
-      chunks = Channel(Bytes?).new(window)
+      produce_chunk = -> : Chunk? do
+        if payload = produce.call
+          Chunk.new(payload, payload.size)
+        end
+      end
+
+      run(produce_chunk, window, nil, &consume)
+    end
+
+    private def self.run(
+      produce : Proc(Chunk?),
+      window : Int32,
+      recycle : Channel(Bytes)?,
+      &consume : Bytes -> Nil
+    ) : Nil
+      chunks = Channel(Chunk?).new(window)
       failure = Channel(Exception?).new(1)
 
       spawn do
@@ -50,7 +82,11 @@ module AgeSh
 
       begin
         while chunk = chunks.receive?
-          consume.call(chunk)
+          begin
+            consume.call(chunk.data)
+          ensure
+            recycle.try(&.send(chunk.buffer))
+          end
         end
       rescue ex
         # Unblock the producer's next send, then report why the consumer stopped.

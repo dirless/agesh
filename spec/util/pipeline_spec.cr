@@ -23,29 +23,35 @@ describe AgeSh::Pipeline do
   describe ".run" do
     it "yields every chunk from the source in order" do
       source = ChunkedReader.new([Bytes[1, 2], Bytes[3], Bytes[4, 5, 6]])
-      seen = [] of Bytes
+      seen = [] of String
 
-      AgeSh::Pipeline.run(source, window: 2) { |chunk| seen << chunk }
+      AgeSh::Pipeline.run(source, window: 2) { |chunk| seen << String.new(chunk) }
 
-      assert_equal [Bytes[1, 2], Bytes[3], Bytes[4, 5, 6]], seen
+      assert_equal ["\x01\x02", "\x03", "\x04\x05\x06"], seen
     end
 
-    it "hands over a copy of what was read" do
-      source = ChunkedReader.new([Bytes[1, 2, 3], Bytes[4, 5, 6]])
-      seen = [] of Bytes
+    it "recycles its buffers instead of allocating one per chunk" do
+      source = ChunkedReader.new([Bytes[1], Bytes[2], Bytes[3], Bytes[4]])
+      buffers = Set(Pointer(UInt8)).new
 
-      AgeSh::Pipeline.run(source) { |chunk| seen << chunk }
+      AgeSh::Pipeline.run(source, window: 1) { |chunk| buffers << chunk.to_unsafe }
 
-      assert_equal 2, seen.size
-      refute_same seen[0], seen[1]
-      assert_equal Bytes[1, 2, 3], seen[0]
-      assert_equal Bytes[4, 5, 6], seen[1]
+      assert_equal 1, buffers.size
     end
 
-    it "yields nothing when the producer ends immediately" do
+    it "sizes each chunk to what was actually read" do
+      source = ChunkedReader.new([Bytes[1], Bytes[2, 3], Bytes[4, 5, 6]])
+      sizes = [] of Int32
+
+      AgeSh::Pipeline.run(source, window: 2) { |chunk| sizes << chunk.size }
+
+      assert_equal [1, 2, 3], sizes
+    end
+
+    it "yields nothing when the source is empty" do
       seen = [] of Bytes
 
-      AgeSh::Pipeline.run(-> : Bytes? { nil }) { |chunk| seen << chunk }
+      AgeSh::Pipeline.run(IO::Memory.new) { |chunk| seen << chunk }
 
       assert_equal 0, seen.size
     end
