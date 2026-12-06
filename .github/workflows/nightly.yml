@@ -1,0 +1,29 @@
+name: Nightly
+
+# The checks that are too slow to run on every push. Per-push CI stays in
+# ci.yml; this workflow is the scheduled home of the release-mode spec run and
+# the optimized builds of both binaries, which catch problems that only appear
+# with optimizations enabled (-O3, no debug checks).
+on:
+  schedule:
+    # 03:17 UTC, an arbitrary off-peak minute so the job does not pile up with
+    # every other project that picked the top of the hour.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  release-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
+        with:
+          crystal: latest
+      - run: shards install
+      - name: Specs under optimizations
+        run: crystal spec --release
+      - name: Build both binaries
+        run: |
+          crystal build src/cli/server.cr -o /tmp/agesh-server --release --no-debug
+          crystal build src/cli/client.cr -o /tmp/agesh --release --no-debug
