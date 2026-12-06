@@ -10,7 +10,7 @@ Three binaries: `agesh-server` (server), `agesh` (shell client), `age-cp` (file 
 
 ```sh
 just build                                    # agesh-server + agesh (release)
-crystal build src/cli/copy.cr -o bin/age-cp   # age-cp
+crystal build src/cli/copy_main.cr -o bin/age-cp   # age-cp
 ```
 
 Requires Crystal >= 1.20.0 and the `age-crystal` shard (see `shard.yml`).

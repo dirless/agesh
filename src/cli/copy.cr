@@ -167,7 +167,8 @@ module AgeSh
       end
     end
 
-    private def self.parse_direct_args(args : Array(String)) : DirectOptions
+    # Public so specs can exercise argument parsing without spawning rsync.
+    def self.parse_direct_args(args : Array(String)) : DirectOptions
       username = ENV["USER"]? || begin
         STDERR.puts "Error: cannot determine username (USER not set); specify user@host explicitly"
         LibC.exit(1)
@@ -178,6 +179,7 @@ module AgeSh
       i = 0
       while i < args.size
         i = consume_direct_arg(args, i, options)
+        i += 1
       end
       options
     end
@@ -363,14 +365,16 @@ module AgeSh
       Framer.write_record(socket, encrypted) rescue nil
     end
 
-    # Parse tunnel-mode arguments: -l user, -p port, -i identity, host
-    private def self.parse_tunnel_args(args : Array(String)) : {String, Int32, String, String}
+    # Parse tunnel-mode arguments: -l user, -p port, -i identity, host.
+    # Public so specs can exercise argument parsing without connecting.
+    def self.parse_tunnel_args(args : Array(String)) : {String, Int32, String, String}
       options = TunnelOptions.new(ENV["USER"]? || "", Constants::DEFAULT_PORT,
         File.expand_path(Constants::DEFAULT_IDENTITY_FILE, home: true))
 
       i = 0
       while i < args.size
         i = consume_tunnel_arg(args, i, options)
+        i += 1
       end
 
       if options.user.empty?
@@ -493,5 +497,3 @@ module AgeSh
     end
   end
 end
-
-AgeSh::CopyCLI.run(ARGV)

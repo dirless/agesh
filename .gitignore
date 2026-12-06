@@ -6,3 +6,4 @@ docs/
 .local/
 .age/
 CLAUDE.md
+bench-bin/
