@@ -40,6 +40,15 @@ module AgeSh
         Age::ChaCha20Poly1305.encrypt(@key, nonce, payload)
       end
 
+      # Encrypt `payload` into `dst`, which must hold payload.size + TAG_SIZE
+      # bytes, and return ciphertext + tag as a slice of it. Allocates nothing;
+      # `dst` must not overlap `payload`.
+      def encrypt(payload : Bytes, dst : Bytes) : Bytes
+        nonce = next_nonce
+        Age::ChaCha20Poly1305.encrypt(@key, nonce, payload, dst)
+        dst[0, payload.size + TAG_SIZE]
+      end
+
       # Decrypt a record (ciphertext + tag). Returns plaintext.
       def decrypt(record : Bytes) : Bytes
         raise Error.new("Record too short for Poly1305 tag") if record.size < TAG_SIZE
@@ -49,6 +58,20 @@ module AgeSh
         rescue ex : Age::Error
           raise Error.new(ex.message)
         end
+      end
+
+      # Decrypt `record` into `dst`, which must hold record.size - TAG_SIZE bytes,
+      # and return the plaintext as a slice of it. Allocates nothing; `dst` must
+      # not overlap `record`. `dst` is left untouched when the tag does not match.
+      def decrypt(record : Bytes, dst : Bytes) : Bytes
+        raise Error.new("Record too short for Poly1305 tag") if record.size < TAG_SIZE
+        nonce = next_nonce
+        begin
+          Age::ChaCha20Poly1305.decrypt(@key, nonce, record, dst)
+        rescue ex : Age::Error
+          raise Error.new(ex.message)
+        end
+        dst[0, record.size - TAG_SIZE]
       end
     end
 
@@ -60,6 +83,13 @@ module AgeSh
     class Session
       getter send : Direction
       getter recv : Direction
+
+      # Sealing a record needs one buffer for [tag][payload] and one for the
+      # ciphertext. They are reused for every record so that sending allocates
+      # nothing in the steady state. Writers of a session serialize (one fiber,
+      # or the mutex in the exec proxy), so a single pair is enough.
+      @seal_inner : Bytes
+      @seal_out : Bytes
 
       def initialize(transport_key : Bytes, @role : Role)
         # Client sends with SEND_INFO, server receives with SEND_INFO.
@@ -75,15 +105,24 @@ module AgeSh
           @send = Direction.new(recv_key)
           @recv = Direction.new(send_key)
         end
+
+        @seal_inner = Bytes.new(Constants::MAX_PAYLOAD_SIZE + 1)
+        @seal_out = Bytes.new(Constants::MAX_RECORD_SIZE)
       end
 
       # Encrypt a framed message through the send direction.
       # Wire format: encrypted [1 byte tag][payload] + tag
+      #
+      # The returned slice points into this session's scratch space, so it has to
+      # be written to the wire before the next record is sent.
       def send_record(tag : UInt8, payload : Bytes) : Bytes
-        inner = Bytes.new(1 + payload.size)
+        if payload.size > Constants::MAX_PAYLOAD_SIZE
+          raise Error.new("Payload too large: #{payload.size} > #{Constants::MAX_PAYLOAD_SIZE}")
+        end
+        inner = @seal_inner[0, 1 + payload.size]
         inner[0] = tag
         payload.copy_to(inner[1, payload.size])
-        @send.encrypt(inner)
+        @send.encrypt(inner, @seal_out)
       end
 
       # Decrypt a received record. Returns {tag, payload}.
