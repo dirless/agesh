@@ -217,11 +217,8 @@ module AgeSh
         label : String,
       ) : Nil
         spawn do
-          buf = Bytes.new(Constants::MAX_PAYLOAD_SIZE)
-          loop do
-            count = io.read(buf)
-            break if count == 0
-            send_frame.call(tag, buf[0, count].dup)
+          Pipeline.run(io) do |chunk|
+            send_frame.call(tag, chunk)
           end
         rescue ex
           Logger.debug("#{label} fiber error: #{ex.message}")
