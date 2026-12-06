@@ -120,37 +120,38 @@ module AgeSh
           buf = Bytes.new(Constants::MAX_PAYLOAD_SIZE)
           loop do
             count = pty_io.read(buf)
-            if count == 0
-              done.send(nil) rescue nil
-              break
-            end
+            break if count == 0
             payload = buf[0, count]
             encrypted = transport.send_record(Constants::TAG_DATA, payload)
             Framer.write_record(socket, encrypted)
           end
         rescue ex
           Logger.debug("PTY->Socket fiber error: #{ex.message}")
+        ensure
           done.send(nil) rescue nil
         end
 
         # Fiber 2: Socket -> PTY (client input)
         spawn do
           loop do
-            if !read_socket_record(transport, socket, master_fd)
-              done.send(nil) rescue nil
-              break
-            end
-          rescue IO::Error
-            done.send(nil) rescue nil
-            break
+            break unless read_socket_record(transport, socket, pty_io, master_fd)
           end
+        rescue IO::Error
+        ensure
+          done.send(nil) rescue nil
         end
 
-        # Block until one direction signals done
+        # When either direction stops, tear the session down instead of returning
+        # with a fiber still using the PTY: closing pty_io stops the PTY reader and
+        # the socket's read side stops the other fiber, so both are joined before
+        # the fds are released and possibly reused by the next connection.
+        done.receive
+        pty_io.close
+        socket.close_read rescue nil
         done.receive
         Logger.debug("Proxy loop ended")
       ensure
-        LibC.close(master_fd) rescue nil
+        pty_io.try(&.close) rescue nil
         UserSession.wait(child_pid) rescue nil
       end
 
@@ -168,6 +169,8 @@ module AgeSh
         exec_result : ExecSession::ExecResult,
       ) : Nil
         done = Channel(Nil).new(2)
+        stdout_io = IO::FileDescriptor.new(exec_result.stdout_fd)
+        stderr_io = IO::FileDescriptor.new(exec_result.stderr_fd)
         stdin_fd = exec_result.stdin_fd
 
         # Multiple fibers (stdout, stderr, exit code) write to the socket. Encrypt
@@ -182,46 +185,47 @@ module AgeSh
         end
 
         # Fiber 1: child stdout -> Socket (binary protocol stream). Signals done on EOF.
-        pump_output(exec_result.stdout_fd, Constants::TAG_DATA, done, send_frame, "Exec stdout->Socket")
+        pump_output(stdout_io, Constants::TAG_DATA, done, send_frame, "Exec stdout->Socket")
 
         # Fiber 1b: child stderr -> Socket (separate channel). Signals done on EOF.
-        pump_output(exec_result.stderr_fd, Constants::TAG_STDERR, done, send_frame, "Exec stderr->Socket")
+        pump_output(stderr_io, Constants::TAG_STDERR, done, send_frame, "Exec stderr->Socket")
 
         # Fiber 2: Socket -> child stdin.
         # On TAG_SESSION_END or error, closes child stdin so the child gets EOF.
-        # Does NOT signal done — the stdout/stderr fibers own the done signals.
         pump_input(transport, socket, stdin_fd)
 
-        # Block until both stdout and stderr are fully drained.
+        # Block until both stdout and stderr are fully drained. The stdin pump is
+        # not joined: a command can exit while the client still has data to send,
+        # and closing the IO below is what stops its next write. Every fiber here
+        # works through IO objects this method owns (and closes), so a pump that
+        # outlives the connection can never close an fd number the OS handed to
+        # the next connection.
         2.times { done.receive }
         Logger.debug("Exec proxy loop ended")
       ensure
-        LibC.close(exec_result.stdout_fd) rescue nil
-        LibC.close(exec_result.stderr_fd) rescue nil
+        stdout_io.try(&.close) rescue nil
+        stderr_io.try(&.close) rescue nil
         status = UserSession.wait(exec_result.child_pid) rescue nil
         report_exit_code(status, send_frame)
       end
 
       private def pump_output(
-        fd : Int32,
+        io : IO::FileDescriptor,
         tag : UInt8,
         done : Channel(Nil),
         send_frame : Proc(UInt8, Bytes, Nil),
         label : String,
       ) : Nil
         spawn do
-          io = IO::FileDescriptor.new(fd)
           buf = Bytes.new(Constants::MAX_PAYLOAD_SIZE)
           loop do
             count = io.read(buf)
-            if count == 0
-              done.send(nil) rescue nil
-              break
-            end
-            send_frame.call(tag, buf[0, count])
+            break if count == 0
+            send_frame.call(tag, buf[0, count].dup)
           end
         rescue ex
           Logger.debug("#{label} fiber error: #{ex.message}")
+        ensure
           done.send(nil) rescue nil
         end
       end
@@ -229,14 +233,20 @@ module AgeSh
       private def pump_input(transport, socket : TCPSocket, stdin_fd : Int32) : Nil
         spawn do
           loop do
-            if !read_exec_socket_record(transport, socket, stdin_fd)
-              LibC.close(stdin_fd) rescue nil
-              break
+            payload = read_exec_socket_payload(transport, socket)
+            break if payload.nil?
+            offset = 0
+            while offset < payload.size
+              written = LibC.write(stdin_fd, payload[offset..].to_unsafe.as(Void*), payload.size - offset)
+              break if written < 0
+              offset += written
             end
-          rescue IO::Error
-            LibC.close(stdin_fd) rescue nil
-            break
+            break if offset < payload.size
           end
+        rescue IO::Error
+        ensure
+          # The pump owns this fd: closing it here is what gives the child EOF.
+          LibC.close(stdin_fd) rescue nil
         end
       end
 
@@ -252,7 +262,12 @@ module AgeSh
         end
       end
 
-      private def read_socket_record(transport, io : IO, master_fd : Int32) : Bool
+      private def read_socket_record(
+        transport,
+        io : IO,
+        pty_io : IO::FileDescriptor,
+        master_fd : Int32,
+      ) : Bool
         len_buf = Bytes.new(4)
         return false unless Framer.read_exact(io, len_buf)
         length = IO::ByteFormat::BigEndian.decode(UInt32, len_buf)
@@ -265,13 +280,7 @@ module AgeSh
 
         case tag
         when Constants::TAG_DATA
-          # Write full payload to PTY master, handling partial writes
-          offset = 0
-          while offset < payload.size
-            written = LibC.write(master_fd, payload[offset..].to_unsafe.as(Void*), payload.size - offset)
-            return false if written < 0
-            offset += written
-          end
+          pty_io.write(payload)
         when Constants::TAG_WINDOW_RESIZE
           handle_resize(payload, master_fd)
         when Constants::TAG_SESSION_END
@@ -282,32 +291,27 @@ module AgeSh
         true
       end
 
-      private def read_exec_socket_record(transport, io : IO, stdin_fd : Int32) : Bool
+      # Read one decrypted exec data record. Returns nil on EOF or session end.
+      private def read_exec_socket_payload(transport, io : IO) : Bytes?
         len_buf = Bytes.new(4)
-        return false unless Framer.read_exact(io, len_buf)
+        return unless Framer.read_exact(io, len_buf)
         length = IO::ByteFormat::BigEndian.decode(UInt32, len_buf)
-        return false if length == 0 || length > Constants::MAX_RECORD_SIZE
+        return if length == 0 || length > Constants::MAX_RECORD_SIZE
 
         record = Bytes.new(length)
-        return false unless Framer.read_exact(io, record)
+        return unless Framer.read_exact(io, record)
 
         tag, payload = transport.recv_record(record)
 
         case tag
         when Constants::TAG_DATA
-          # Write full payload to child stdin, handling partial writes
-          offset = 0
-          while offset < payload.size
-            written = LibC.write(stdin_fd, payload[offset..].to_unsafe.as(Void*), payload.size - offset)
-            return false if written < 0
-            offset += written
-          end
+          payload
         when Constants::TAG_SESSION_END
-          return false
+          nil
         else
           Logger.warn("Unknown data channel tag in exec mode: #{tag}")
+          Bytes.new(0)
         end
-        true
       end
 
       private def handle_resize(payload : Bytes, master_fd : Int32) : Nil
