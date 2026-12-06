@@ -81,7 +81,7 @@ module AgeSh
         Configuration:
           Users place AGE public keys in ~/.age/authorized_keys
           One age1... key per line, # comments supported
-      HELP
+        HELP
     end
   end
 end

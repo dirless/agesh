@@ -63,7 +63,7 @@ module AgeSh
       end
       secret_key_str = begin
         lines = File.read_lines(identity_path)
-        lines.find { |l| l.starts_with?("AGE-SECRET-KEY-") } || raise "no secret key found"
+        lines.find(&.starts_with?("AGE-SECRET-KEY-")) || raise "no secret key found"
       end
       begin
         Age::SecretKey.new(secret_key_str)
@@ -113,92 +113,13 @@ module AgeSh
 
     # Direct mode: check rsync, exec rsync with age-cp as --rsh.
     private def self.run_direct(args : Array(String), debug : Bool) : Nil
-      username = ENV["USER"]? || begin
-        STDERR.puts "Error: cannot determine username (USER not set); specify user@host explicitly"
-        LibC.exit(1)
-      end
-      port = Constants::DEFAULT_PORT
-      identity = File.expand_path(Constants::DEFAULT_IDENTITY_FILE, home: true)
-      positional = [] of String
-      progress = false
-      # Flags age-cp doesn't recognize are passed straight through to rsync,
-      # so e.g. `-P`, `--progress`, or `--bwlimit=1M` work as expected.
-      rsync_flags = [] of String
+      options = parse_direct_args(args)
+      validate_direct_operands(options.positional)
 
-      i = 0
-      while i < args.size
-        arg = args[i]
-        case arg
-        when "-l"
-          i += 1
-          username = args[i]? || username if i < args.size
-        when "-p"
-          i += 1
-          port = args[i]?.to_s.to_i? || port if i < args.size
-        when "-i"
-          i += 1
-          identity = args[i]? || identity if i < args.size
-        when "--progress"
-          # age-cp convenience: a single overall, human-readable progress bar
-          # (expands to rsync's --info=progress2 -h) so you don't have to know
-          # rsync's native switches.
-          progress = true
-        else
-          if arg.starts_with?('-')
-            rsync_flags << arg
-          else
-            positional << arg
-          end
-        end
-        i += 1
-      end
-
-      if progress
-        rsync_flags << "--info=progress2"
-        rsync_flags << "-h"
-      end
-
-      # Require exactly one source and one destination. Refusing extra operands
-      # catches typos (e.g. a stray valid filename) instead of silently copying
-      # something the user didn't intend.
-      if positional.size < 2
-        STDERR.puts "Error: source and destination required"
-        STDERR.puts "Usage: age-cp [options] source [user@]host:dest"
-        LibC.exit(1)
-      elsif positional.size > 2
-        STDERR.puts "Error: too many arguments (#{positional.size}); expected one source and one destination"
-        STDERR.puts "Usage: age-cp [options] source [user@]host:dest"
-        LibC.exit(1)
-      end
-
-      source = positional[0]
-      dest_spec = positional[1]
-
-      # Parse [user@]host:path — split on first '@' then first ':'
-      if at_idx = dest_spec.index('@')
-        username = dest_spec[0...at_idx]
-        dest_spec = dest_spec[at_idx + 1..]
-      end
-      colon_idx = dest_spec.index(':')
-      unless colon_idx
-        STDERR.puts "Error: destination must be in [user@]host:path format"
-        LibC.exit(1)
-      end
-      host = dest_spec[0...colon_idx]
-      remote_path = dest_spec[colon_idx + 1..]
-
-      # There is no remote shell to expand '~', so rewrite it ourselves. The
-      # server chdirs to the user's home before exec, so a relative path lands
-      # there. '~user' can't be resolved without the remote passwd — warn instead.
-      if remote_path == "~"
-        remote_path = "."
-        STDERR.puts "Note: '~' isn't expanded by a remote shell; targeting the home directory."
-      elsif remote_path.starts_with?("~/")
-        remote_path = remote_path[2..]
-        STDERR.puts "Note: '~/' isn't expanded by a remote shell; resolving '#{remote_path}' relative to the home directory."
-      elsif remote_path.starts_with?('~')
-        STDERR.puts "Warning: '~user' paths aren't expanded (no remote shell); use an absolute path if this fails."
-      end
+      source = options.positional[0]
+      dest_spec = options.positional[1]
+      username, host, remote_path = parse_direct_destination(options.username, dest_spec)
+      rsync_flags = direct_rsync_flags(options.rsync_flags, options.progress?)
 
       # Check rsync is available locally
       unless ExecSession.command_exists?("rsync")
@@ -211,7 +132,7 @@ module AgeSh
 
       # Build rsync command. Any pass-through flags (e.g. --progress) go before
       # the --rsh argument and the file operands.
-      rsh_arg = "#{age_cp_path} -l #{username} -p #{port} -i #{identity}"
+      rsh_arg = "#{age_cp_path} -l #{username} -p #{options.port} -i #{options.identity}"
       rsh_arg += " --debug" if debug
       rsync_argv = ["rsync", "-az"]
       rsync_argv.concat(rsync_flags)
@@ -226,6 +147,121 @@ module AgeSh
       # If execvp fails
       STDERR.puts "Error: failed to exec rsync"
       LibC.exit(127)
+    end
+
+    # Arguments for direct mode. Flags age-cp does not recognize are passed
+    # straight through to rsync, so e.g. `-P`, `--progress`, or
+    # `--bwlimit=1M` work as expected.
+    private class DirectOptions
+      property username : String
+      property port : Int32
+      property identity : String
+      property? progress : Bool
+      getter positional : Array(String)
+      getter rsync_flags : Array(String)
+
+      def initialize(@username, @port, @identity)
+        @progress = false
+        @positional = [] of String
+        @rsync_flags = [] of String
+      end
+    end
+
+    private def self.parse_direct_args(args : Array(String)) : DirectOptions
+      username = ENV["USER"]? || begin
+        STDERR.puts "Error: cannot determine username (USER not set); specify user@host explicitly"
+        LibC.exit(1)
+      end
+      options = DirectOptions.new(username, Constants::DEFAULT_PORT,
+        File.expand_path(Constants::DEFAULT_IDENTITY_FILE, home: true))
+
+      i = 0
+      while i < args.size
+        i = consume_direct_arg(args, i, options)
+      end
+      options
+    end
+
+    private def self.consume_direct_arg(args : Array(String), index : Int32, options : DirectOptions) : Int32
+      arg = args[index]
+      case arg
+      when "-l"
+        index += 1
+        options.username = args[index]? || options.username if index < args.size
+      when "-p"
+        index += 1
+        options.port = args[index]?.to_s.to_i? || options.port if index < args.size
+      when "-i"
+        index += 1
+        options.identity = args[index]? || options.identity if index < args.size
+      when "--progress"
+        # age-cp convenience: a single overall, human-readable progress bar
+        # (expands to rsync's --info=progress2 -h) so you don't have to know
+        # rsync's native switches.
+        options.progress = true
+      else
+        if arg.starts_with?('-')
+          options.rsync_flags << arg
+        else
+          options.positional << arg
+        end
+      end
+      index
+    end
+
+    # Require exactly one source and one destination. Refusing extra operands
+    # catches typos (e.g. a stray valid filename) instead of silently copying
+    # something the user didn't intend.
+    private def self.validate_direct_operands(positional : Array(String)) : Nil
+      if positional.size < 2
+        STDERR.puts "Error: source and destination required"
+        STDERR.puts "Usage: age-cp [options] source [user@]host:dest"
+        LibC.exit(1)
+      elsif positional.size > 2
+        STDERR.puts "Error: too many arguments (#{positional.size}); expected one source and one destination"
+        STDERR.puts "Usage: age-cp [options] source [user@]host:dest"
+        LibC.exit(1)
+      end
+    end
+
+    # Split "[user@]host:path" and expand a leading '~' the way a remote shell
+    # would have. There is no remote shell here, but the server chdirs to the
+    # user's home before exec, so a relative path lands there.
+    private def self.parse_direct_destination(username : String, dest_spec : String) : {String, String, String}
+      if at_idx = dest_spec.index('@')
+        username = dest_spec[0...at_idx]
+        dest_spec = dest_spec[at_idx + 1..]
+      end
+      colon_idx = dest_spec.index(':')
+      unless colon_idx
+        STDERR.puts "Error: destination must be in [user@]host:path format"
+        LibC.exit(1)
+      end
+      host = dest_spec[0...colon_idx]
+      remote_path = expand_destination_tilde(dest_spec[colon_idx + 1..])
+      {username, host, remote_path}
+    end
+
+    # '~user' can't be resolved without the remote passwd, so warn instead.
+    private def self.expand_destination_tilde(remote_path : String) : String
+      if remote_path == "~"
+        STDERR.puts "Note: '~' isn't expanded by a remote shell; targeting the home directory."
+        "."
+      elsif remote_path.starts_with?("~/")
+        path = remote_path[2..]
+        STDERR.puts "Note: '~/' isn't expanded by a remote shell; resolving '#{path}' relative to the home directory."
+        path
+      elsif remote_path.starts_with?('~')
+        STDERR.puts "Warning: '~user' paths aren't expanded (no remote shell); use an absolute path if this fails."
+        remote_path
+      else
+        remote_path
+      end
+    end
+
+    private def self.direct_rsync_flags(rsync_flags : Array(String), progress : Bool) : Array(String)
+      return rsync_flags unless progress
+      rsync_flags + ["--info=progress2", "-h"]
     end
 
     # Proxy stdin/stdout through the encrypted channel.
@@ -257,7 +293,7 @@ module AgeSh
           encrypted = transport.send_record(Constants::TAG_DATA, payload)
           Framer.write_record(socket, encrypted)
         end
-      rescue ex
+      rescue
         send_end(transport, socket) rescue nil
       end
 
@@ -267,18 +303,16 @@ module AgeSh
       spawn do
         code = 0
         loop do
-          begin
-            result = read_tunnel_record(transport, socket, stdout_io)
-            case result
-            when Int32
-              code = result
-              break
-            when false
-              break
-            end
-          rescue ex : IO::Error
+          result = read_tunnel_record(transport, socket, stdout_io)
+          case result
+          when Int32
+            code = result
+            break
+          when false
             break
           end
+        rescue IO::Error
+          break
         end
         result_ch.send(code)
       end
@@ -331,47 +365,61 @@ module AgeSh
 
     # Parse tunnel-mode arguments: -l user, -p port, -i identity, host
     private def self.parse_tunnel_args(args : Array(String)) : {String, Int32, String, String}
-      user = ENV["USER"]? || ""
-      port = Constants::DEFAULT_PORT
-      identity = File.expand_path(Constants::DEFAULT_IDENTITY_FILE, home: true)
-      host = ""
+      options = TunnelOptions.new(ENV["USER"]? || "", Constants::DEFAULT_PORT,
+        File.expand_path(Constants::DEFAULT_IDENTITY_FILE, home: true))
 
       i = 0
       while i < args.size
-        arg = args[i]
-        case arg
-        when "-l"
-          i += 1
-          user = args[i]? || user if i < args.size
-        when "-p"
-          i += 1
-          port = args[i]?.to_s.to_i? || Constants::DEFAULT_PORT if i < args.size
-        when "-i"
-          i += 1
-          identity = args[i]? || identity if i < args.size
-        else
-          # Last non-flag arg is the host (may include user@)
-          if arg.includes?('@')
-            at_idx = arg.index('@').not_nil!
-            user = arg[0...at_idx]
-            host = arg[at_idx + 1..]
-          elsif !arg.starts_with?('-')
-            host = arg
-          end
-        end
-        i += 1
+        i = consume_tunnel_arg(args, i, options)
       end
 
-      if user.empty?
+      if options.user.empty?
         STDERR.puts "Error: cannot determine username (USER not set; use -l user)"
         LibC.exit(1)
       end
-      if host.empty?
+      if options.host.empty?
         STDERR.puts "Error: no host specified (use user@host or -l user host)"
         LibC.exit(1)
       end
 
-      {host, port, user, identity}
+      {options.host, options.port, options.user, options.identity}
+    end
+
+    # Arguments for tunnel mode.
+    private class TunnelOptions
+      property user : String
+      property port : Int32
+      property identity : String
+      property host : String
+
+      def initialize(@user, @port, @identity)
+        @host = ""
+      end
+    end
+
+    private def self.consume_tunnel_arg(args : Array(String), index : Int32, options : TunnelOptions) : Int32
+      arg = args[index]
+      case arg
+      when "-l"
+        index += 1
+        options.user = args[index]? || options.user if index < args.size
+      when "-p"
+        index += 1
+        options.port = args[index]?.to_s.to_i? || Constants::DEFAULT_PORT if index < args.size
+      when "-i"
+        index += 1
+        options.identity = args[index]? || options.identity if index < args.size
+      else
+        # Last non-flag arg is the host (may include user@)
+        if arg.includes?('@')
+          at_idx = arg.index!('@')
+          options.user = arg[0...at_idx]
+          options.host = arg[at_idx + 1..]
+        elsif !arg.starts_with?('-')
+          options.host = arg
+        end
+      end
+      index
     end
 
     # Parse SSH-style args: [flags] host [command...].
@@ -441,7 +489,7 @@ module AgeSh
           rsync -avz --progress \\
             --rsh="age-cp -l user -p #{Constants::DEFAULT_PORT} -i /path/to/identity" \\
             ./src user@host:dir
-      HELP
+        HELP
     end
   end
 end

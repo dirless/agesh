@@ -7,43 +7,41 @@ module AgeSh
       end
 
       def run : Nil
-        begin
-          # Phase 1: Handshake
-          client_pub, transport = Handshake.server(@socket)
+        # Phase 1: Handshake
+        _, transport = Handshake.server(@socket)
 
-          # Phase 2: Authentication
-          key_resolver = Proc(String, String?).new do |uname|
-            info = UserInfo.lookup(uname)
-            next "" unless info
-            if home = info.home
-              File.join(home, Constants::AUTHORIZED_KEYS_DIR, Constants::AUTHORIZED_KEYS_FILE)
-            end
+        # Phase 2: Authentication
+        key_resolver = Proc(String, String?).new do |uname|
+          info = UserInfo.lookup(uname)
+          next "" unless info
+          if home = info.home
+            File.join(home, Constants::AUTHORIZED_KEYS_DIR, Constants::AUTHORIZED_KEYS_FILE)
           end
-          username = Authentication.server(transport, @socket, key_resolver)
-
-          # Look up the user
-          user_info = UserInfo.lookup(username)
-          raise Error.new("User #{username} not found") unless user_info
-
-          # Phase 3: Read next message to determine session type
-          encrypted_setup = Framer.read_message(@socket)
-          _, setup_data = transport.recv_record(encrypted_setup)
-
-          msg_type = setup_data[0]?
-
-          case msg_type
-          when Constants::MSG_SESSION_SETUP
-            handle_shell_session(transport, user_info, username, setup_data)
-          when Constants::MSG_EXEC_SETUP
-            handle_exec_session(transport, user_info, username, setup_data)
-          else
-            raise Error.new("Unknown session setup type: #{msg_type ? "0x#{msg_type.to_s(16)}" : "empty"}")
-          end
-        rescue ex : Exception
-          Logger.error("Connection error: #{ex.message}")
-        ensure
-          @socket.close rescue nil
         end
+        username = Authentication.server(transport, @socket, key_resolver)
+
+        # Look up the user
+        user_info = UserInfo.lookup(username)
+        raise Error.new("User #{username} not found") unless user_info
+
+        # Phase 3: Read next message to determine session type
+        encrypted_setup = Framer.read_message(@socket)
+        _, setup_data = transport.recv_record(encrypted_setup)
+
+        msg_type = setup_data[0]?
+
+        case msg_type
+        when Constants::MSG_SESSION_SETUP
+          handle_shell_session(transport, user_info, username, setup_data)
+        when Constants::MSG_EXEC_SETUP
+          handle_exec_session(transport, user_info, username, setup_data)
+        else
+          raise Error.new("Unknown session setup type: #{msg_type ? "0x#{msg_type.to_s(16)}" : "empty"}")
+        end
+      rescue ex : Exception
+        Logger.error("Connection error: #{ex.message}")
+      ensure
+        @socket.close rescue nil
       end
 
       # Interactive shell session: PTY + forked shell.
@@ -138,15 +136,13 @@ module AgeSh
         # Fiber 2: Socket -> PTY (client input)
         spawn do
           loop do
-            begin
-              if !read_socket_record(transport, socket, master_fd)
-                done.send(nil) rescue nil
-                break
-              end
-            rescue ex : IO::Error
+            if !read_socket_record(transport, socket, master_fd)
               done.send(nil) rescue nil
               break
             end
+          rescue IO::Error
+            done.send(nil) rescue nil
+            break
           end
         end
 
@@ -186,55 +182,15 @@ module AgeSh
         end
 
         # Fiber 1: child stdout -> Socket (binary protocol stream). Signals done on EOF.
-        spawn do
-          stdout_io = IO::FileDescriptor.new(exec_result.stdout_fd)
-          buf = Bytes.new(Constants::MAX_PAYLOAD_SIZE)
-          loop do
-            count = stdout_io.read(buf)
-            if count == 0
-              done.send(nil) rescue nil
-              break
-            end
-            send_frame.call(Constants::TAG_DATA, buf[0, count])
-          end
-        rescue ex
-          Logger.debug("Exec stdout->Socket fiber error: #{ex.message}")
-          done.send(nil) rescue nil
-        end
+        pump_output(exec_result.stdout_fd, Constants::TAG_DATA, done, send_frame, "Exec stdout->Socket")
 
         # Fiber 1b: child stderr -> Socket (separate channel). Signals done on EOF.
-        spawn do
-          stderr_io = IO::FileDescriptor.new(exec_result.stderr_fd)
-          buf = Bytes.new(Constants::MAX_PAYLOAD_SIZE)
-          loop do
-            count = stderr_io.read(buf)
-            if count == 0
-              done.send(nil) rescue nil
-              break
-            end
-            send_frame.call(Constants::TAG_STDERR, buf[0, count])
-          end
-        rescue ex
-          Logger.debug("Exec stderr->Socket fiber error: #{ex.message}")
-          done.send(nil) rescue nil
-        end
+        pump_output(exec_result.stderr_fd, Constants::TAG_STDERR, done, send_frame, "Exec stderr->Socket")
 
         # Fiber 2: Socket -> child stdin.
         # On TAG_SESSION_END or error, closes child stdin so the child gets EOF.
         # Does NOT signal done — the stdout/stderr fibers own the done signals.
-        spawn do
-          loop do
-            begin
-              if !read_exec_socket_record(transport, socket, stdin_fd)
-                LibC.close(stdin_fd) rescue nil
-                break
-              end
-            rescue ex : IO::Error
-              LibC.close(stdin_fd) rescue nil
-              break
-            end
-          end
-        end
+        pump_input(transport, socket, stdin_fd)
 
         # Block until both stdout and stderr are fully drained.
         2.times { done.receive }
@@ -243,14 +199,56 @@ module AgeSh
         LibC.close(exec_result.stdout_fd) rescue nil
         LibC.close(exec_result.stderr_fd) rescue nil
         status = UserSession.wait(exec_result.child_pid) rescue nil
-        if status
-          code = UserSession.exit_code(status)
-          Logger.debug("Exec exited with code #{code}")
-          payload = Bytes.new(1)
-          payload[0] = code.to_u8
-          if sf = send_frame
-            sf.call(Constants::TAG_EXIT_CODE, payload) rescue nil
+        report_exit_code(status, send_frame)
+      end
+
+      private def pump_output(
+        fd : Int32,
+        tag : UInt8,
+        done : Channel(Nil),
+        send_frame : Proc(UInt8, Bytes, Nil),
+        label : String,
+      ) : Nil
+        spawn do
+          io = IO::FileDescriptor.new(fd)
+          buf = Bytes.new(Constants::MAX_PAYLOAD_SIZE)
+          loop do
+            count = io.read(buf)
+            if count == 0
+              done.send(nil) rescue nil
+              break
+            end
+            send_frame.call(tag, buf[0, count])
           end
+        rescue ex
+          Logger.debug("#{label} fiber error: #{ex.message}")
+          done.send(nil) rescue nil
+        end
+      end
+
+      private def pump_input(transport, socket : TCPSocket, stdin_fd : Int32) : Nil
+        spawn do
+          loop do
+            if !read_exec_socket_record(transport, socket, stdin_fd)
+              LibC.close(stdin_fd) rescue nil
+              break
+            end
+          rescue IO::Error
+            LibC.close(stdin_fd) rescue nil
+            break
+          end
+        end
+      end
+
+      private def report_exit_code(status : Int32?, send_frame : Proc(UInt8, Bytes, Nil)?) : Nil
+        return unless status
+
+        code = UserSession.exit_code(status)
+        Logger.debug("Exec exited with code #{code}")
+        payload = Bytes.new(1)
+        payload[0] = code.to_u8
+        if sf = send_frame
+          sf.call(Constants::TAG_EXIT_CODE, payload) rescue nil
         end
       end
 

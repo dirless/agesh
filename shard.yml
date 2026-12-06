@@ -24,3 +24,6 @@ targets:
 development_dependencies:
   ameba:
     github: crystal-ameba/ameba
+  minitest:
+    github: weirdbricks/minitest.cr
+    tag: v1.8.2-weirdbricks.1

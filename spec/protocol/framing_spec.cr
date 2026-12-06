@@ -1,4 +1,4 @@
-require "../spec_helper"
+require "../support/minitest_helper"
 
 describe AgeSh::Framer do
   describe ".write_message / .read_message" do
@@ -8,7 +8,7 @@ describe AgeSh::Framer do
       AgeSh::Framer.write_message(io, payload)
       io.rewind
       result = AgeSh::Framer.read_message(io)
-      result.should eq(payload)
+      assert_equal payload, result
     end
 
     it "round-trips a larger payload" do
@@ -17,7 +17,7 @@ describe AgeSh::Framer do
       AgeSh::Framer.write_message(io, payload)
       io.rewind
       result = AgeSh::Framer.read_message(io)
-      result.should eq(payload)
+      assert_equal payload, result
     end
 
     it "round-trips an empty payload" do
@@ -26,7 +26,7 @@ describe AgeSh::Framer do
       AgeSh::Framer.write_message(io, payload)
       io.rewind
       result = AgeSh::Framer.read_message(io)
-      result.size.should eq(0)
+      assert_equal 0, result.size
     end
 
     it "round-trips multiple messages sequentially" do
@@ -37,11 +37,11 @@ describe AgeSh::Framer do
         Random::Secure.random_bytes(1024),
         Bytes.new(0),
       ]
-      messages.each { |m| AgeSh::Framer.write_message(io, m) }
+      messages.each { |message| AgeSh::Framer.write_message(io, message) }
       io.rewind
       messages.each do |expected|
         result = AgeSh::Framer.read_message(io)
-        result.should eq(expected)
+        assert_equal expected, result
       end
     end
   end
@@ -50,7 +50,7 @@ describe AgeSh::Framer do
     it "raises on unexpected EOF" do
       io = IO::Memory.new(Bytes[0x00, 0x00, 0x01, 0x00]) # length=256 but no data
       io.rewind
-      expect_raises(AgeSh::Error, /Unexpected EOF/) do
+      assert_raises_message(AgeSh::Error, /Unexpected EOF/) do
         AgeSh::Framer.read_message(io)
       end
     end

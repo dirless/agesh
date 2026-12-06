@@ -63,6 +63,8 @@ Each connection runs five phases: **version exchange** → **X25519 key exchange
 
 ```sh
 crystal spec   # or: just spec
+just lint      # format check + ameba
+git config core.hooksPath .githooks   # enable the ameba/warnings pre-commit gate
 ```
 
 ## License

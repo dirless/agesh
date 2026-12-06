@@ -30,7 +30,7 @@ module AgeSh
       end
       secret_key_str = begin
         lines = File.read_lines(identity_path)
-        lines.find { |l| l.starts_with?("AGE-SECRET-KEY-") } || raise "no secret key found"
+        lines.find(&.starts_with?("AGE-SECRET-KEY-")) || raise "no secret key found"
       end
       begin
         Age::SecretKey.new(secret_key_str) # validates prefix before decoding
@@ -50,7 +50,7 @@ module AgeSh
 
       begin
         # Phase 1: Handshake
-        server_pub, transport = Handshake.client(socket)
+        _, transport = Handshake.client(socket)
 
         # Phase 2: Authenticate
         Authentication.client(transport, socket, config.username, pubkey.value, sec_bytes, pub_bytes)
@@ -110,15 +110,13 @@ module AgeSh
       # Fiber 2: socket -> stdout
       spawn do
         loop do
-          begin
-            if !read_socket_record(transport, socket, stdout)
-              done.send(nil) rescue nil
-              break
-            end
-          rescue ex : IO::Error
+          if !read_socket_record(transport, socket, stdout)
             done.send(nil) rescue nil
             break
           end
+        rescue IO::Error
+          done.send(nil) rescue nil
+          break
         end
       end
 
@@ -184,34 +182,9 @@ module AgeSh
       while i < args.size
         arg = args[i]
         if arg.starts_with?("-")
-          case arg
-          when "-p", "--port"
-            i += 1
-            port = args[i]?.to_s.to_i? || Constants::DEFAULT_PORT if i < args.size
-          when "-i", "--identity"
-            i += 1
-            identity = args[i]? || identity if i < args.size
-          when "-h", "--help"
-            print_help
-            LibC.exit(0)
-          when "-v", "--version"
-            # handled above
-          else
-            STDERR.puts "Unknown option: #{arg}"
-            print_help
-            LibC.exit(1)
-          end
+          i, port, identity = consume_option(args, i, port, identity)
         else
-          if idx = arg.index('@')
-            username = arg[0...idx]
-            host = arg[idx + 1..]
-          else
-            host = arg
-          end
-          if host_idx = host.rindex(':')
-            port = host[host_idx + 1..].to_i? || port
-            host = host[0...host_idx]
-          end
+          username, host, port = parse_host_arg(arg, username, port)
         end
         i += 1
       end
@@ -223,6 +196,49 @@ module AgeSh
       end
 
       Client::Config.new(host, port, username, identity)
+    end
+
+    # Handle one "-x" option, returning the index of its last consumed token
+    # plus the possibly updated port and identity.
+    private def self.consume_option(
+      args : Array(String),
+      index : Int32,
+      port : Int32,
+      identity : String,
+    ) : {Int32, Int32, String}
+      arg = args[index]
+      case arg
+      when "-p", "--port"
+        index += 1
+        port = args[index]?.to_s.to_i? || Constants::DEFAULT_PORT if index < args.size
+      when "-i", "--identity"
+        index += 1
+        identity = args[index]? || identity if index < args.size
+      when "-h", "--help"
+        print_help
+        LibC.exit(0)
+      when "-v", "--version"
+        # handled above
+      else
+        STDERR.puts "Unknown option: #{arg}"
+        print_help
+        LibC.exit(1)
+      end
+      {index, port, identity}
+    end
+
+    # Split a positional "user@host:port" argument.
+    private def self.parse_host_arg(arg : String, username : String, port : Int32) : {String, String, Int32}
+      host = arg
+      if idx = host.index('@')
+        username = host[0...idx]
+        host = host[idx + 1..]
+      end
+      if host_idx = host.rindex(':')
+        port = host[host_idx + 1..].to_i? || port
+        host = host[0...host_idx]
+      end
+      {username, host, port}
     end
 
     private def self.run_keygen(args : Array(String)) : Nil
@@ -273,7 +289,7 @@ module AgeSh
           agesh user@host -p 2222
           agesh user@host -i ~/.age/work-identity
           agesh keygen
-      HELP
+        HELP
     end
   end
 end

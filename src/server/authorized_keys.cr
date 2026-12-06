@@ -22,7 +22,7 @@ module AgeSh
 
         begin
           keys << Age::PublicKey.new(line)
-        rescue ex : Age::Error
+        rescue Age::Error
           # Skip invalid lines silently
           next
         end

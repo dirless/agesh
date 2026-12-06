@@ -28,9 +28,9 @@ build:
   @echo "  ✓ Server  ({{bin_dir}}/agesh-server, $(ls -lh {{bin_dir}}/agesh-server | awk '{print $5}'))"
   @echo "  ✓ Client  ({{bin_dir}}/agesh, $(ls -lh {{bin_dir}}/agesh | awk '{print $5}'))"
 
-# --- Run tests ---
+# --- Run tests (minitest; seed is randomized per run) ---
 spec:
-  crystal spec --order random --threads {{ncpus}}
+  crystal spec
 
 # --- Clean artifacts ---
 clean:
@@ -38,10 +38,11 @@ clean:
   @rm -rf .crystal_cache
   @echo "  ✓ Cleaned"
 
-# --- Run linter ---
+# --- Run linter (same gate as .githooks/pre-commit) ---
 lint:
   crystal tool format --check src/ spec/
-  @command -v ameba >/dev/null 2>&1 && ameba src/ spec/ || echo "  ⚠ ameba not installed — skipping"
+  @if [ ! -x lib/ameba/bin/ameba ]; then crystal build lib/ameba/bin/ameba.cr -o lib/ameba/bin/ameba; fi
+  lib/ameba/bin/ameba src/ spec/
 
 # --- Statically linked binaries ---
 #

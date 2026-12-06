@@ -71,8 +71,8 @@ module AgeSh
       # Parse the public key to get raw bytes
       begin
         pubkey = Age::PublicKey.new(pubkey_str)
-        _, pub_bytes = Age::Bech32.decode(pubkey_str)
-      rescue ex : Age::Error
+        _, pub_bytes = Age::Bech32.decode(pubkey.value)
+      rescue Age::Error
         send_auth_result(transport, io, false, "Invalid public key format")
         raise Error.new("Invalid public key format from #{username}")
       end

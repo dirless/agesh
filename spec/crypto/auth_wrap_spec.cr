@@ -1,4 +1,4 @@
-require "../spec_helper"
+require "../support/minitest_helper"
 
 describe AgeSh::Crypto::AuthWrap do
   it "wraps and unwraps a challenge" do
@@ -9,11 +9,11 @@ describe AgeSh::Crypto::AuthWrap do
     _, secret_key_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
 
     ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(challenge, recipient_pub_bytes)
-    ephem_pub.size.should eq(32)
-    wrapped.size.should eq(48) # 32 + 16 tag
+    assert_equal 32, ephem_pub.size
+    assert_equal 48, wrapped.size # 32 + 16 tag
 
     recovered = AgeSh::Crypto::AuthWrap.unwrap(ephem_pub, wrapped, secret_key_bytes, recipient_pub_bytes)
-    recovered.should eq(challenge)
+    assert_equal challenge, recovered
   end
 
   it "fails to unwrap with wrong secret key" do
@@ -27,7 +27,7 @@ describe AgeSh::Crypto::AuthWrap do
 
     ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(challenge, recipient_pub_bytes)
 
-    expect_raises(Age::Error) do
+    assert_raises(Age::Error) do
       AgeSh::Crypto::AuthWrap.unwrap(ephem_pub, wrapped, wrong_sec_bytes, wrong_pub_bytes)
     end
   end
@@ -40,6 +40,6 @@ describe AgeSh::Crypto::AuthWrap do
 
     _, wrapped1 = AgeSh::Crypto::AuthWrap.wrap(challenge, recipient_pub_bytes)
     _, wrapped2 = AgeSh::Crypto::AuthWrap.wrap(challenge, recipient_pub_bytes)
-    wrapped1.should_not eq(wrapped2) # different ephemeral key each time
+    refute_equal wrapped1, wrapped2 # different ephemeral key each time
   end
 end

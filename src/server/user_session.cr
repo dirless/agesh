@@ -47,11 +47,7 @@ module AgeSh
         LibC.close(slave_fd) if slave_fd > 2
 
         # Privilege drop only works if running as root; skip if already the target user.
-        if LibC.getuid == 0
-          LibC._exit(1) if LibC.setgid(user_info.gid) < 0
-          LibC._exit(1) if LibC.initgroups(user_info.username, user_info.gid) < 0
-          LibC._exit(1) if LibC.setuid(user_info.uid) < 0
-        end
+        drop_privileges(user_info)
 
         LibC.chdir(home_str) unless home_str.empty? # home_str allocated in parent — safe
 
@@ -63,6 +59,17 @@ module AgeSh
         Logger.debug("Child process spawned: pid=#{pid}")
         pid
       end
+    end
+
+    # Drop to the target user's uid/gid. Only works when running as root;
+    # a no-op when the server is already the target user.
+    # LibC-only: safe to call in the forked child before execve.
+    def self.drop_privileges(user_info : UserInfo) : Nil
+      return unless LibC.getuid == 0
+
+      LibC._exit(1) if LibC.setgid(user_info.gid) < 0
+      LibC._exit(1) if LibC.initgroups(user_info.username, user_info.gid) < 0
+      LibC._exit(1) if LibC.setuid(user_info.uid) < 0
     end
 
     # Wait for a child process to exit. Returns exit status.
@@ -122,7 +129,7 @@ module AgeSh
     # Look up a user by username from the system passwd database.
     def self.lookup(username : String) : UserInfo?
       pwd = LibC.getpwnam(username)
-      return nil unless pwd
+      return unless pwd
 
       home = pwd.value.pw_dir.null? ? nil : String.new(pwd.value.pw_dir)
       shell = pwd.value.pw_shell.null? ? nil : String.new(pwd.value.pw_shell)

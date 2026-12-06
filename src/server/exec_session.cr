@@ -60,17 +60,13 @@ module AgeSh
         LibC.dup2(stderr_fds[1], 2)
 
         # Close original pipe fds now that they're duped
-        LibC.close(stdin_fds[0]) if stdin_fds[0] > 2
-        LibC.close(stdout_fds[1]) if stdout_fds[1] > 2
-        LibC.close(stderr_fds[1]) if stderr_fds[1] > 2
+        close_extra_fd(stdin_fds[0])
+        close_extra_fd(stdout_fds[1])
+        close_extra_fd(stderr_fds[1])
 
         home_str = (user_info.home || "/")
         # Privilege drop only works if running as root; skip if already the target user.
-        if LibC.getuid == 0
-          LibC._exit(1) if LibC.setgid(user_info.gid) < 0
-          LibC._exit(1) if LibC.initgroups(user_info.username, user_info.gid) < 0
-          LibC._exit(1) if LibC.setuid(user_info.uid) < 0
-        end
+        UserSession.drop_privileges(user_info)
         LibC.chdir(home_str) unless home_str.empty?
 
         # Try execvp first (searches PATH), fall back to execve with full path
@@ -86,6 +82,12 @@ module AgeSh
         Logger.debug("Exec spawned: pid=#{pid} cmd=#{command}")
         ExecResult.new(pid, stdin_fds[1], stdout_fds[0], stderr_fds[0])
       end
+    end
+
+    # Close a pipe fd only when it isn't one of the three standard descriptors,
+    # so the dup2 wiring above stays intact.
+    private def self.close_extra_fd(fd : LibC::Int) : Nil
+      LibC.close(fd) if fd > 2
     end
 
     # Check if a command exists in PATH. Returns true if any PATH component
@@ -113,23 +115,23 @@ module AgeSh
       current = String::Builder.new
       in_quote : Char? = nil
 
-      command.each_char do |c|
+      command.each_char do |char|
         if in_quote
-          if c == in_quote
+          if char == in_quote
             in_quote = nil
           else
-            current << c
+            current << char
           end
-        elsif c == '\'' || c == '"'
-          in_quote = c
-        elsif c.whitespace?
+        elsif char == '\'' || char == '"'
+          in_quote = char
+        elsif char.whitespace?
           s = current.to_s
           unless s.empty?
             tokens << s
             current = String::Builder.new
           end
         else
-          current << c
+          current << char
         end
       end
 

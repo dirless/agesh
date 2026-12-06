@@ -1,5 +1,5 @@
-require "spec"
-require "../src/agesh"
+require "minitest/autorun"
+require "../../src/agesh"
 
 # Helper IO that reads from one stream and writes to another.
 # Used to simulate bidirectional communication in tests.

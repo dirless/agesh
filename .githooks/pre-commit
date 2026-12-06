@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Pre-commit gate: ameba must be clean and the compiler must print no warnings
+# (deprecations included), over the whole repo, no exceptions. ameba does not see
+# compiler warnings, so both run. Commits that touch no Crystal or shard files
+# skip the gate. Enabled by `git config core.hooksPath .githooks`.
+#
+# Both checks run over the *working tree*, not the staged snapshot: they catch
+# what you are about to commit only when the tree and the index agree (the
+# normal case). Unstaged work-in-progress therefore blocks an unrelated commit,
+# and a fix made after staging must be re-staged to be seen.
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)"
+# -c core.quotePath=false: otherwise paths with non-ASCII bytes arrive
+# C-quoted and match nothing below, silently skipping the gate.
+if ! git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR | grep -qE '\.cr$|(^|/)shard\.(yml|lock)$'; then
+  exit 0
+fi
+AMEBA=lib/ameba/bin/ameba
+fail=0
+if [ ! -x "$AMEBA" ]; then
+  # `shards install` only drops ameba's source here, so build the lint binary
+  # once and reuse it on later commits.
+  echo "pre-commit: building $AMEBA from lib/ameba/bin/ameba.cr (one-time)" >&2
+  if ! crystal build lib/ameba/bin/ameba.cr -o "$AMEBA"; then
+    echo "pre-commit: cannot build ameba; run \`shards install\` first" >&2
+    exit 1
+  fi
+fi
+if ! out=$("$AMEBA" --no-color 2>&1); then
+  echo "$out" | tail -40
+  echo "pre-commit: ameba is not clean" >&2
+  fail=1
+fi
+# The specs and the two CLI entry points pull in every source file, so
+# type-checking them with warnings as errors covers the whole program. Like any
+# type check it only sees code something uses, so an unused method can still
+# hide a deprecation until it is called.
+for entry in src/cli/*.cr spec/*/*_spec.cr; do
+  if ! out=$(crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings "$entry" -o /dev/null 2>&1); then
+    echo "$out" | tail -40
+    echo "pre-commit: the compiler reported warnings or errors for $entry" >&2
+    fail=1
+  fi
+done
+if [ "$fail" -ne 0 ]; then
+  echo "pre-commit: fix every finding before committing (no exceptions)." >&2
+fi
+exit "$fail"

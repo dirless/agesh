@@ -34,9 +34,9 @@ module AgeSh
         # Get initial window size
         update_winsize
 
-        # Restore terminal on SIGTERM/SIGHUP so the shell isn't left in raw mode.
-        Signal::TERM.trap { restore; LibC._exit(0) }
-        Signal::HUP.trap { restore; LibC._exit(0) }
+        # Restore terminal on a termination request (SIGTERM, and SIGHUP from a
+        # dropped connection) so the shell isn't left in raw mode.
+        Process.on_terminate { restore; LibC._exit(0) }
 
         begin
           yield
@@ -44,6 +44,7 @@ module AgeSh
           restore
           Signal::TERM.reset
           Signal::HUP.reset
+          Signal::INT.reset
         end
       end
 

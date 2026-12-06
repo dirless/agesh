@@ -1,4 +1,4 @@
-require "../spec_helper"
+require "../support/minitest_helper"
 
 # Helper: simulate one leg of the protocol (write to buf, read back).
 def transfer(data : Bytes) : Bytes
@@ -24,8 +24,8 @@ describe AgeSh::Authentication do
     server_received = transfer(encrypted_request)
     _, request_data = server_transport.recv_record(server_received)
     username, pubkey_str = AgeSh::Messages.read_auth_request(request_data)
-    username.should eq("testuser")
-    pubkey_str.should eq(keypair.public_key.value)
+    assert_equal "testuser", username
+    assert_equal keypair.public_key.value, pubkey_str
 
     # === Server wraps challenge, sends AUTH_CHALLENGE -> Client reads it ===
     challenge = Random::Secure.random_bytes(AgeSh::Constants::CHALLENGE_SIZE)
@@ -38,7 +38,7 @@ describe AgeSh::Authentication do
 
     # === Client unwraps challenge ===
     decrypted = AgeSh::Crypto::AuthWrap.unwrap(recv_ephem, recv_wrapped, sec_bytes, pub_bytes)
-    decrypted.should eq(recv_challenge)
+    assert_equal recv_challenge, decrypted
 
     # === Client sends AUTH_RESPONSE -> Server reads it ===
     response = AgeSh::Messages.write_auth_response(decrypted)
@@ -46,15 +46,15 @@ describe AgeSh::Authentication do
     server_received = transfer(encrypted_response)
     _, response_data = server_transport.recv_record(server_received)
     recv_response = AgeSh::Messages.read_auth_response(response_data)
-    recv_response.should eq(challenge)
+    assert_equal challenge, recv_response
 
     # === Server sends AUTH_RESULT -> Client reads it ===
     result = AgeSh::Messages.write_auth_result(true, "")
     encrypted_result = server_transport.send_record(AgeSh::Constants::TAG_DATA, result)
     client_received = transfer(encrypted_result)
     _, result_data = client_transport.recv_record(client_received)
-    success, message = AgeSh::Messages.read_auth_result(result_data)
-    success.should be_true
+    success, _message = AgeSh::Messages.read_auth_result(result_data)
+    assert success
   end
 
   it "rejects when client uses wrong secret key" do
@@ -73,7 +73,7 @@ describe AgeSh::Authentication do
     encrypted_request = client_transport.send_record(AgeSh::Constants::TAG_DATA, request)
     server_received = transfer(encrypted_request)
     _, request_data = server_transport.recv_record(server_received)
-    _username, pubkey_str = AgeSh::Messages.read_auth_request(request_data)
+    _username, _pubkey_str = AgeSh::Messages.read_auth_request(request_data)
 
     # Server sends challenge -> Client reads it
     challenge = Random::Secure.random_bytes(AgeSh::Constants::CHALLENGE_SIZE)
@@ -85,7 +85,7 @@ describe AgeSh::Authentication do
     _recv_challenge, recv_ephem, recv_wrapped = AgeSh::Messages.read_auth_challenge(challenge_data)
 
     # Client tries to unwrap with wrong key — should fail
-    expect_raises(Age::Error) do
+    assert_raises(Age::Error) do
       AgeSh::Crypto::AuthWrap.unwrap(recv_ephem, recv_wrapped, wrong_sec_bytes, wrong_pub_bytes)
     end
   end
