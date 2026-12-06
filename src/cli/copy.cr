@@ -297,20 +297,16 @@ module AgeSh
       # main fiber can never block — defaults to 0 when the server closes the
       # connection (EOF / TAG_SESSION_END) without an explicit TAG_EXIT_CODE.
       spawn do
-        code = 0
-        loop do
-          result = read_tunnel_record(transport, socket, stdout_io)
-          case result
-          when Int32
-            code = result
-            break
-          when false
-            break
+        reader = TunnelReader.new(transport, socket)
+        begin
+          Pipeline.run(-> { reader.next_payload }) do |chunk|
+            stdout_io.write(chunk)
+            stdout_io.flush
           end
         rescue IO::Error
-          break
+          # The connection is gone; report what the server managed to send.
         end
-        result_ch.send(code)
+        result_ch.send(reader.exit_code)
       end
 
       # Block until Fiber 2 reports the final exit code.
@@ -319,38 +315,57 @@ module AgeSh
       code
     end
 
-    # Read a record from the socket in tunnel mode.
-    # Returns true for data, Int32 for exit code, false for session end.
-    private def self.read_tunnel_record(transport, socket : IO, stdout : IO::FileDescriptor) : Bool | Int32
-      len_buf = Bytes.new(4)
-      return false unless Framer.read_exact(socket, len_buf)
-      length = IO::ByteFormat::BigEndian.decode(UInt32, len_buf)
-      return false if length == 0 || length > Constants::MAX_RECORD_SIZE
+    # Reads the server's records in tunnel mode, handing out one data payload at
+    # a time. Control records (stderr, exit code, session end) are dealt with
+    # here so they never reach the data stream: stderr goes to our stderr, the
+    # exit code is kept for the caller, and either one ends the stream.
+    private class TunnelReader
+      getter exit_code : Int32
 
-      record = Bytes.new(length)
-      return false unless Framer.read_exact(socket, record)
+      def initialize(@transport : Transport::Session, @socket : TCPSocket)
+        @exit_code = 0
+        @done = false
+      end
 
-      tag, payload = transport.recv_record(record)
+      # Returns the next data payload, or nil once the server is done.
+      def next_payload : Bytes?
+        return if @done
 
-      case tag
-      when Constants::TAG_DATA
-        stdout.write(payload)
-        stdout.flush
-        true
-      when Constants::TAG_STDERR
-        # Remote stderr — forward to our stderr, kept off the protocol stream.
-        STDERR.write(payload)
-        STDERR.flush
-        true
-      when Constants::TAG_EXIT_CODE
-        code = (payload[0]? || 0_u8).to_i
-        Logger.debug("Remote exit code: #{code}")
-        code
-      when Constants::TAG_SESSION_END
-        false
-      else
-        Logger.warn("Unknown data channel tag: #{tag}")
-        true
+        loop do
+          record = read_record
+          break unless record
+
+          tag, payload = @transport.recv_record(record)
+          case tag
+          when Constants::TAG_DATA
+            return payload
+          when Constants::TAG_STDERR
+            STDERR.write(payload)
+            STDERR.flush
+          when Constants::TAG_EXIT_CODE
+            @exit_code = (payload[0]? || 0_u8).to_i
+            Logger.debug("Remote exit code: #{@exit_code}")
+            break
+          when Constants::TAG_SESSION_END
+            break
+          else
+            Logger.warn("Unknown data channel tag: #{tag}")
+          end
+        end
+
+        @done = true
+        nil
+      end
+
+      private def read_record : Bytes?
+        len_buf = Bytes.new(4)
+        return unless Framer.read_exact(@socket, len_buf)
+        length = IO::ByteFormat::BigEndian.decode(UInt32, len_buf)
+        return if length == 0 || length > Constants::MAX_RECORD_SIZE
+
+        record = Bytes.new(length)
+        return unless Framer.read_exact(@socket, record)
+        record
       end
     end
 
