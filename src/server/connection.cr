@@ -171,7 +171,10 @@ module AgeSh
         done = Channel(Nil).new(2)
         stdout_io = IO::FileDescriptor.new(exec_result.stdout_fd)
         stderr_io = IO::FileDescriptor.new(exec_result.stderr_fd)
-        stdin_fd = exec_result.stdin_fd
+        stdin_io = IO::FileDescriptor.new(exec_result.stdin_fd)
+        # The pump writes whatever the client sends, when it sends it: buffering
+        # would hold small writes back until the buffer fills.
+        stdin_io.sync = true
 
         # Multiple fibers (stdout, stderr, exit code) write to the socket. Encrypt
         # and write under one lock so the transport counter order matches the wire
@@ -192,7 +195,7 @@ module AgeSh
 
         # Fiber 2: Socket -> child stdin.
         # On TAG_SESSION_END or error, closes child stdin so the child gets EOF.
-        pump_input(transport, socket, stdin_fd)
+        pump_input(transport, socket, stdin_io)
 
         # Block until both stdout and stderr are fully drained. The stdin pump is
         # not joined: a command can exit while the client still has data to send,
@@ -227,23 +230,17 @@ module AgeSh
         end
       end
 
-      private def pump_input(transport, socket : TCPSocket, stdin_fd : Int32) : Nil
+      private def pump_input(transport, socket : TCPSocket, stdin_io : IO::FileDescriptor) : Nil
         spawn do
           loop do
             payload = read_exec_socket_payload(transport, socket)
             break if payload.nil?
-            offset = 0
-            while offset < payload.size
-              written = LibC.write(stdin_fd, payload[offset..].to_unsafe.as(Void*), payload.size - offset)
-              break if written < 0
-              offset += written
-            end
-            break if offset < payload.size
+            stdin_io.write(payload)
           end
         rescue IO::Error
         ensure
-          # The pump owns this fd: closing it here is what gives the child EOF.
-          LibC.close(stdin_fd) rescue nil
+          # The pump owns this IO: closing it here is what gives the child EOF.
+          stdin_io.close rescue nil
         end
       end
 
