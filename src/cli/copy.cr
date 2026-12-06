@@ -298,8 +298,9 @@ module AgeSh
       # connection (EOF / TAG_SESSION_END) without an explicit TAG_EXIT_CODE.
       spawn do
         reader = TunnelReader.new(transport, socket)
+        fill = ->(buffer : Bytes) { reader.next_payload(buffer) }
         begin
-          Pipeline.run(-> { reader.next_payload }) do |chunk|
+          Pipeline.run_filled(fill) do |chunk|
             stdout_io.write(chunk)
             stdout_io.flush
           end
@@ -325,17 +326,19 @@ module AgeSh
       def initialize(@transport : Transport::Session, @socket : TCPSocket)
         @exit_code = 0
         @done = false
+        @ciphertext = Bytes.new(Constants::MAX_RECORD_SIZE)
       end
 
-      # Returns the next data payload, or nil once the server is done.
-      def next_payload : Bytes?
+      # Decrypts the next data record into `dst` and returns its payload as a
+      # slice of `dst`, or nil once the server is done.
+      def next_payload(dst : Bytes) : Bytes?
         return if @done
 
         loop do
           record = read_record
           break unless record
 
-          tag, payload = @transport.recv_record(record)
+          tag, payload = @transport.recv_record(record, dst)
           case tag
           when Constants::TAG_DATA
             return payload
@@ -357,13 +360,14 @@ module AgeSh
         nil
       end
 
+      # Reads the next wire record into this reader's ciphertext buffer.
       private def read_record : Bytes?
-        len_buf = Bytes.new(4)
-        return unless Framer.read_exact(@socket, len_buf)
-        length = IO::ByteFormat::BigEndian.decode(UInt32, len_buf)
+        header = @ciphertext[0, 4]
+        return unless Framer.read_exact(@socket, header)
+        length = IO::ByteFormat::BigEndian.decode(UInt32, header)
         return if length == 0 || length > Constants::MAX_RECORD_SIZE
 
-        record = Bytes.new(length)
+        record = @ciphertext[0, length]
         return unless Framer.read_exact(@socket, record)
         record
       end

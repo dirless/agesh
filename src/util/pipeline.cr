@@ -12,12 +12,9 @@ module AgeSh
 
     # One chunk on its way from the reader to the writer. `data` is the slice the
     # writer sees; `buffer` is the whole buffer it points into, which the reader
-    # reuses for a later chunk once the writer is done with it.
-    private record Chunk, buffer : Bytes, size : Int32 do
-      def data : Bytes
-        buffer[0, size]
-      end
-    end
+    # reuses for a later chunk once the writer is done with it. The two differ
+    # when the payload does not start at the beginning of the buffer.
+    private record Chunk, buffer : Bytes, data : Bytes
 
     # Reads from `source` on a fiber and yields every chunk it reads.
     #
@@ -31,7 +28,33 @@ module AgeSh
       produce = -> : Chunk? do
         buffer = recycle.receive
         count = source.read(buffer)
-        count == 0 ? nil : Chunk.new(buffer, count)
+        count == 0 ? nil : Chunk.new(buffer, buffer[0, count])
+      end
+
+      run(produce, window, recycle, &consume)
+    end
+
+    # Calls `fill` with one of `window` recycled buffers and yields whatever
+    # slice it returns; `fill` returning nil ends the stream. This is the form
+    # for producers that write into a buffer they are given rather than reading
+    # into it, such as a receiver decrypting a record in place. The slice it
+    # returns must point into that buffer.
+    #
+    # Like `run(source, ...)`, the chunk is only valid until the block returns.
+    def self.run_filled(
+      fill : Proc(Bytes, Bytes?),
+      window : Int32 = DEFAULT_WINDOW,
+      buffer_size : Int32 = Constants::MAX_RECORD_SIZE,
+      &consume : Bytes -> Nil
+    ) : Nil
+      recycle = Channel(Bytes).new(window)
+      window.times { recycle.send(Bytes.new(buffer_size)) }
+
+      produce = -> : Chunk? do
+        buffer = recycle.receive
+        if payload = fill.call(buffer)
+          Chunk.new(buffer, payload)
+        end
       end
 
       run(produce, window, recycle, &consume)
@@ -48,7 +71,7 @@ module AgeSh
     def self.run(produce : Proc(Bytes?), window : Int32 = DEFAULT_WINDOW, &consume : Bytes -> Nil) : Nil
       produce_chunk = -> : Chunk? do
         if payload = produce.call
-          Chunk.new(payload, payload.size)
+          Chunk.new(payload, payload)
         end
       end
 

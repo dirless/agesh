@@ -232,7 +232,9 @@ module AgeSh
 
       private def pump_input(transport, socket : TCPSocket, stdin_io : IO::FileDescriptor) : Nil
         spawn do
-          Pipeline.run(-> { read_exec_socket_payload(transport, socket) }) do |chunk|
+          ciphertext = Bytes.new(Constants::MAX_RECORD_SIZE)
+          fill = ->(buffer : Bytes) { read_exec_socket_payload(transport, socket, ciphertext, buffer) }
+          Pipeline.run_filled(fill) do |chunk|
             stdin_io.write(chunk)
           end
         rescue IO::Error
@@ -283,17 +285,24 @@ module AgeSh
         true
       end
 
-      # Read one decrypted exec data record. Returns nil on EOF or session end.
-      private def read_exec_socket_payload(transport, io : IO) : Bytes?
-        len_buf = Bytes.new(4)
-        return unless Framer.read_exact(io, len_buf)
-        length = IO::ByteFormat::BigEndian.decode(UInt32, len_buf)
+      # Read one decrypted exec data record into `dst`, returning its payload as
+      # a slice of `dst`, or nil on EOF or session end. `ciphertext` holds the
+      # wire record and must be MAX_RECORD_SIZE bytes; `dst` must hold a whole
+      # plaintext record, tag byte included.
+      private def read_exec_socket_payload(
+        transport,
+        io : IO,
+        ciphertext : Bytes,
+        dst : Bytes,
+      ) : Bytes?
+        return unless Framer.read_exact(io, ciphertext[0, 4])
+        length = IO::ByteFormat::BigEndian.decode(UInt32, ciphertext[0, 4])
         return if length == 0 || length > Constants::MAX_RECORD_SIZE
 
-        record = Bytes.new(length)
+        record = ciphertext[0, length]
         return unless Framer.read_exact(io, record)
 
-        tag, payload = transport.recv_record(record)
+        tag, payload = transport.recv_record(record, dst)
 
         case tag
         when Constants::TAG_DATA
@@ -302,7 +311,7 @@ module AgeSh
           nil
         else
           Logger.warn("Unknown data channel tag in exec mode: #{tag}")
-          Bytes.new(0)
+          dst[0, 0]
         end
       end
 

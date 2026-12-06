@@ -131,6 +131,15 @@ module AgeSh
         raise Error.new("Decrypted record too short") if decrypted.size < 1
         {decrypted[0], decrypted[1, decrypted.size - 1]}
       end
+
+      # Decrypt a received record into `dst`, which must hold record.size -
+      # TAG_SIZE bytes (a whole plaintext record, tag included). Returns {tag,
+      # payload}, both slices of `dst`, valid until it is next written into.
+      def recv_record(record : Bytes, dst : Bytes) : {UInt8, Bytes}
+        decrypted = @recv.decrypt(record, dst)
+        raise Error.new("Decrypted record too short") if decrypted.size < 1
+        {decrypted[0], decrypted[1, decrypted.size - 1]}
+      end
     end
   end
 end

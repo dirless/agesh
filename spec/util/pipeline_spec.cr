@@ -48,6 +48,23 @@ describe AgeSh::Pipeline do
       assert_equal [1, 2, 3], sizes
     end
 
+    it "yields the slice a filling producer writes into its buffer" do
+      payloads = ["ab", "cde", "f"]
+      produced = 0
+      fill = ->(buffer : Bytes) : Bytes? do
+        return if produced >= payloads.size
+        payload = payloads[produced]
+        produced += 1
+        payload.to_slice.copy_to(buffer[1, payload.bytesize])
+        buffer[1, payload.bytesize]
+      end
+      seen = [] of String
+
+      AgeSh::Pipeline.run_filled(fill, window: 1, buffer_size: 64) { |chunk| seen << String.new(chunk) }
+
+      assert_equal payloads, seen
+    end
+
     it "yields nothing when the source is empty" do
       seen = [] of Bytes
 
