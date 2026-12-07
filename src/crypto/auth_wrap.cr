@@ -9,11 +9,12 @@ module AgeSh
     # public key in authorized_keys, without exposing the secret key.
     module AuthWrap
       private ZERO_NONCE = Bytes.new(12)
+      private TAG_SIZE   = 16
 
-      # Wrap a challenge for a recipient's AGE public key.
-      # Returns {ephemeral_public_key, wrapped_challenge (48 bytes)}.
-      def self.wrap(challenge : Bytes, recipient_pub_bytes : Bytes) : {Bytes, Bytes}
-        raise Error.new("Challenge must be 32 bytes") unless challenge.size == 32
+      # Wrap a payload for a recipient's AGE public key.
+      # Returns {ephemeral_public_key, wrapped (payload + 16-byte tag)}.
+      def self.wrap(payload : Bytes, recipient_pub_bytes : Bytes) : {Bytes, Bytes}
+        raise Error.new("Payload must not be empty") if payload.empty?
         raise Error.new("Recipient pubkey must be 32 bytes") unless recipient_pub_bytes.size == 32
 
         ephem_priv, ephem_pub = Age::X25519.generate_keypair
@@ -24,17 +25,21 @@ module AgeSh
         recipient_pub_bytes.copy_to(salt[32, 32])
 
         wrap_key = Age::HKDF.sha256(shared, salt, Age::X25519_INFO.to_slice, 32)
-        wrapped = Age::ChaCha20Poly1305.encrypt(wrap_key, ZERO_NONCE, challenge)
+        begin
+          wrapped = Age::ChaCha20Poly1305.encrypt(wrap_key, ZERO_NONCE, payload)
+        rescue ex : Age::Error
+          raise Error.new(ex.message)
+        end
 
         {ephem_pub, wrapped}
       end
 
-      # Unwrap a challenge using the client's AGE secret key.
+      # Unwrap a payload using the client's AGE secret key.
       # pub_bytes is the caller's own public key (avoids a redundant scalar mult).
-      # Returns the plaintext challenge if successful.
+      # Returns the plaintext payload if successful.
       def self.unwrap(ephemeral_pub : Bytes, wrapped : Bytes, secret_key_bytes : Bytes, pub_bytes : Bytes) : Bytes
         raise Error.new("Ephemeral pubkey must be 32 bytes") unless ephemeral_pub.size == 32
-        raise Error.new("Wrapped must be 48 bytes") unless wrapped.size == 48
+        raise Error.new("Wrapped payload must be at least #{TAG_SIZE + 1} bytes") if wrapped.size < TAG_SIZE + 1
         raise Error.new("Secret key must be 32 bytes") unless secret_key_bytes.size == 32
         raise Error.new("Public key must be 32 bytes") unless pub_bytes.size == 32
 
@@ -45,7 +50,11 @@ module AgeSh
         pub_bytes.copy_to(salt[32, 32])
 
         wrap_key = Age::HKDF.sha256(shared, salt, Age::X25519_INFO.to_slice, 32)
-        Age::ChaCha20Poly1305.decrypt(wrap_key, ZERO_NONCE, wrapped)
+        begin
+          Age::ChaCha20Poly1305.decrypt(wrap_key, ZERO_NONCE, wrapped)
+        rescue ex : Age::Error
+          raise Error.new(ex.message)
+        end
       end
     end
   end

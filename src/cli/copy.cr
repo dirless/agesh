@@ -3,104 +3,125 @@ require "socket"
 
 module AgeSh
   module CopyCLI
-    def self.run(args : Array(String)) : Nil
-      if args.empty?
-        STDERR.puts "age-cp v#{Constants::VERSION}"
-        print_help
-        return
-      end
+    # How long to wait for the TCP connect, and for one read while the
+    # pre-session protocol runs. The read deadline is cleared before the data
+    # stream starts, so a slow transfer is never cut off.
+    CONNECT_TIMEOUT  = 10.seconds
+    PROTOCOL_TIMEOUT = 30.seconds
 
+    def self.run(args : Array(String)) : Nil
       # Only treat -v/-h as age-cp's own flags when they lead the command line.
       # Mid-command they belong to the wrapped rsync (e.g. -h = human-readable,
       # -v = verbose) and must be forwarded, not intercepted.
-      case args[0]
+      case args[0]?
+      when nil
+        print_help(STDERR)
+        return
       when "-v", "--version"
-        STDERR.puts "age-cp v#{Constants::VERSION}"
+        puts "age-cp v#{Constants::VERSION}"
         return
       when "-h", "--help"
-        print_help
+        print_help(STDOUT)
         return
       end
 
-      # --debug turns on verbose logging. Strip it from the args so it isn't
-      # forwarded to rsync; direct mode re-adds it to the --rsh command so the
-      # tunnel child (which prints the handshake/auth logs) is verbose too.
-      debug = args.includes?("--debug")
+      # --debug turns on verbose logging. Only an occurrence before an explicit
+      # `--` is age-cp's own flag: everything after that `--` belongs to the
+      # remote command and is forwarded verbatim. Direct mode re-adds --debug to
+      # the --rsh command so the tunnel child (which prints the handshake/auth
+      # logs) is verbose too.
+      head, remote = split_remote_command(args)
+      debug = head.includes?("--debug")
       Logger.level = Logger::DEBUG if debug
-      args = args.reject("--debug")
+      head = head.reject("--debug")
 
       # Mode detection:
       # 1. Explicit tunnel: flags -- command   (age-cp [flags] host -- rsync ...)
-      # 2. SSH-style tunnel: flags host command (used by rsync --rsh, no --)
-      # 3. Direct mode: src dest               (wraps rsync locally)
-      if dash_idx = args.index("--")
-        run_tunnel(args[0...dash_idx], args[dash_idx + 1..])
-      else
-        flags, host, command = parse_rsh_args(args)
-        # Distinguish rsync's --rsh invocation (age-cp host rsync --server ... path)
-        # from a user's direct copy (age-cp src... user@host:dest). In a direct copy
-        # the LAST operand is a remote spec containing ':'; rsync's remote command
-        # ends in a local-style path with no ':'.
-        last_operand = command.empty? ? host : command.last
-        if !host.empty? && !command.empty? && !last_operand.includes?(':')
-          run_tunnel(flags + [host], command)
+      # 2. rsync's --rsh invocation: flags host rsync --server ... (no --)
+      # 3. Direct mode: anything else, and it wraps rsync locally
+      begin
+        if invocation = tunnel_invocation(head, remote)
+          run_tunnel(invocation.flags, invocation.command)
         else
-          run_direct(args, debug)
+          run_direct(head, debug)
         end
+      rescue ex : UsageError
+        STDERR.puts "Error: #{ex.message}"
+        print_help(STDERR)
+        LibC.exit(1)
       end
     end
 
+    # A command line that runs `command` on the far end of the tunnel.
+    record TunnelInvocation, flags : Array(String), command : Array(String)
+
+    # Splits the command line at the first bare `--`: the part before it holds
+    # age-cp's own arguments and the part after it is the remote command. The
+    # second element is nil when there is no `--`.
+    def self.split_remote_command(args : Array(String)) : {Array(String), Array(String)?}
+      index = args.index("--")
+      return {args, nil} unless index
+      {args[0...index], args[index + 1..]}
+    end
+
+    # Decides tunnel vs direct mode without touching the process state, so the
+    # decision can be tested on its own. Returns nil for a direct copy.
+    def self.tunnel_invocation(head : Array(String), remote : Array(String)?) : TunnelInvocation?
+      return TunnelInvocation.new(head, remote) if remote
+
+      flags, host, command = parse_rsh_args(head)
+      return unless rsync_invocation?(host, command)
+      TunnelInvocation.new(flags + [host], command)
+    end
+
+    # rsync runs its --rsh as `<rsh> <host> <remote-command>...`, and the remote
+    # command always starts with the rsync program it wants on the far end. Any
+    # other command line with a first operand is a direct copy, which is what
+    # keeps a trailing flag or a colon inside a path from misrouting it.
+    def self.rsync_invocation?(host : String, command : Array(String)) : Bool
+      return false if host.empty?
+      program = command.first?
+      !program.nil? && File.basename(program) == "rsync"
+    end
+
     # Tunnel mode: connect, auth, exec remote command, proxy stdin/stdout.
-    # This is the --rsh replacement mode used by rsync.
+    # This is the --rsh replacement mode used by rsync. `command` is the remote
+    # argv and is sent as a list, so an argument may hold spaces or quotes.
     private def self.run_tunnel(flags : Array(String), command : Array(String)) : Nil
+      if command.empty?
+        STDERR.puts "Error: no command given"
+        STDERR.puts "Usage: age-cp [options] host -- command [args...]"
+        LibC.exit(1)
+      end
       host, port, username, identity = parse_tunnel_args(flags)
-
-      # Load identity
-      identity_path = File.expand_path(identity)
-      unless File.exists?(identity_path)
-        STDERR.puts "Error: identity file not found: #{identity_path}"
-        LibC.exit(1)
-      end
-      secret_key_str = begin
-        lines = File.read_lines(identity_path)
-        lines.find(&.starts_with?("AGE-SECRET-KEY-")) || raise "no secret key found"
-      end
-      begin
-        Age::SecretKey.new(secret_key_str)
-      rescue ex : Age::Error
-        STDERR.puts "Error: invalid identity file #{identity_path}: #{ex.message}"
-        LibC.exit(1)
-      end
-
-      hrp, sec_bytes = Age::Bech32.decode(secret_key_str.downcase)
-      raise Error.new("Invalid identity key HRP") unless hrp == "age-secret-key-"
-      pub_bytes = Age::X25519.public_from_private(sec_bytes)
-      pubkey = Age::PublicKey.new(Age::Bech32.encode("age", pub_bytes))
-
-      full_command = command.join(" ")
+      ident = Client::Identity.load_or_exit(File.expand_path(identity))
 
       socket : TCPSocket? = nil
       begin
         # Connect
-        socket = TCPSocket.new(host, port)
+        socket = TCPSocket.new(host, port, connect_timeout: CONNECT_TIMEOUT)
         socket.tcp_nodelay = true
-
-        # Ignore SIGPIPE — prevents broken-pipe signals during socket writes
-        LibC.signal(LibC::SIGPIPE, LibC::SIG_IGN)
+        socket.read_timeout = PROTOCOL_TIMEOUT
 
         # Phase 1: Handshake
-        _server_pub, transport = Handshake.client(socket)
+        client_pub, server_pub, transport = Handshake.client(socket)
+        transcript = Crypto::Transcript.digest(client_pub, server_pub)
 
         # Phase 2: Authenticate
-        Authentication.client(transport, socket, username, pubkey.value, sec_bytes, pub_bytes)
+        Authentication.client(transport, socket, transcript, username,
+          ident.public_key, ident.secret_bytes, ident.public_bytes)
 
         # Phase 3: Exec setup
-        Session.client_exec_setup(transport, socket, full_command)
+        Session.client_exec_setup(transport, socket, command)
 
         # Phase 4: Proxy stdin/stdout (no terminal raw mode)
+        socket.read_timeout = nil
         exit_code = tunnel_proxy(transport, socket)
 
         LibC.exit(exit_code)
+      rescue ex : IO::TimeoutError
+        STDERR.puts "Error: connection to #{host}:#{port} timed out (#{ex.message})"
+        LibC.exit(1)
       rescue ex : AgeSh::Error
         STDERR.puts "Error: #{ex.message}"
         LibC.exit(1)
@@ -118,8 +139,7 @@ module AgeSh
       validate_direct_operands(options.positional)
 
       source = options.positional[0]
-      dest_spec = options.positional[1]
-      username, host, remote_path = parse_direct_destination(options.username, dest_spec)
+      username, host, remote_path = parse_direct_destination(options.username, options.positional[1])
       rsync_flags = direct_rsync_flags(options.rsync_flags, options.progress?)
 
       # Check rsync is available locally
@@ -133,13 +153,13 @@ module AgeSh
 
       # Build rsync command. Any pass-through flags (e.g. --progress) go before
       # the --rsh argument and the file operands.
-      rsh_arg = "#{age_cp_path} -l #{username} -p #{options.port} -i #{options.identity}"
-      rsh_arg += " --debug" if debug
+      rsh_words = [age_cp_path, "-l", username, "-p", options.port.to_s, "-i", options.identity]
+      rsh_words << "--debug" if debug
       rsync_argv = ["rsync", "-az"]
       rsync_argv.concat(rsync_flags)
-      rsync_argv << "--rsh=#{rsh_arg}"
+      rsync_argv << "--rsh=#{rsh_words.map { |word| rsh_quote(word) }.join(' ')}"
       rsync_argv << source
-      rsync_argv << "#{username}@#{host}:#{remote_path}"
+      rsync_argv << "#{username}@#{formatted_host(host)}:#{remote_path}"
 
       # Hand off to rsync
       c_argv = rsync_argv.map(&.to_unsafe)
@@ -148,6 +168,19 @@ module AgeSh
       # If execvp fails
       STDERR.puts "Error: failed to exec rsync"
       LibC.exit(127)
+    end
+
+    # Quotes one word of the --rsh value. rsync splits that value into words
+    # with shell-like rules, so a path containing a space has to be quoted or
+    # it arrives at rsync as two words. A single quote is written as '\''.
+    def self.rsh_quote(word : String) : String
+      "'#{word.gsub('\'', "'\\''")}'"
+    end
+
+    # Puts an IPv6 literal back in brackets so it is unambiguous in the
+    # "host:path" spec rsync receives.
+    private def self.formatted_host(host : String) : String
+      host.includes?(':') ? "[#{host}]" : host
     end
 
     # Arguments for direct mode. Flags age-cp does not recognize are passed
@@ -190,13 +223,13 @@ module AgeSh
       case arg
       when "-l"
         index += 1
-        options.username = args[index]? || options.username if index < args.size
+        options.username = Args.require_value(arg, args[index]?)
       when "-p"
         index += 1
-        options.port = args[index]?.to_s.to_i? || options.port if index < args.size
+        options.port = Args.require_port(arg, args[index]?)
       when "-i"
         index += 1
-        options.identity = args[index]? || options.identity if index < args.size
+        options.identity = Args.require_value(arg, args[index]?)
       when "--progress"
         # age-cp convenience: a single overall, human-readable progress bar
         # (expands to rsync's --info=progress2 -h) so you don't have to know
@@ -227,22 +260,32 @@ module AgeSh
       end
     end
 
+    # A destination split into its parts, before the '~' notes.
+    record DirectDestination, username : String, host : String, remote_path : String
+
+    # Splits "[user@]host:path" without exiting, so the rules can be tested:
+    # nil when the spec has no host:path split at all. The '~' expansion and the
+    # usage error stay in the caller.
+    def self.split_direct_destination(username : String, dest_spec : String) : DirectDestination?
+      split = Address.split(dest_spec)
+      remainder = split.remainder
+      return unless remainder
+      host = split.host
+      return if host.empty?
+      DirectDestination.new(split.username || username, host, remainder)
+    end
+
     # Split "[user@]host:path" and expand a leading '~' the way a remote shell
     # would have. There is no remote shell here, but the server chdirs to the
     # user's home before exec, so a relative path lands there.
     private def self.parse_direct_destination(username : String, dest_spec : String) : {String, String, String}
-      if at_idx = dest_spec.index('@')
-        username = dest_spec[0...at_idx]
-        dest_spec = dest_spec[at_idx + 1..]
-      end
-      colon_idx = dest_spec.index(':')
-      unless colon_idx
+      destination = split_direct_destination(username, dest_spec)
+      unless destination
         STDERR.puts "Error: destination must be in [user@]host:path format"
+        STDERR.puts "Usage: age-cp [options] source [user@]host:dest"
         LibC.exit(1)
       end
-      host = dest_spec[0...colon_idx]
-      remote_path = expand_destination_tilde(dest_spec[colon_idx + 1..])
-      {username, host, remote_path}
+      {destination.username, destination.host, expand_destination_tilde(destination.remote_path)}
     end
 
     # '~user' can't be resolved without the remote passwd, so warn instead.
@@ -271,33 +314,40 @@ module AgeSh
     # Returns the remote exit code (0 on success).
     #
     # Fiber 1 sends stdin to the server then sends TAG_SESSION_END on EOF.
-    # Fiber 2 reads server output until it receives TAG_EXIT_CODE or EOF, then
-    # reports the final exit code. The main fiber blocks on that single code,
-    # so it can never hang waiting for a code the server didn't send.
+    # Fiber 2 reads server output until it receives TAG_EXIT_CODE or a clean end
+    # of stream, then reports the final exit code. The main fiber blocks on that
+    # single code, so it can never hang waiting for a code the server didn't
+    # send, and a stream that stops mid-record is reported as an error rather
+    # than as success.
     private def self.tunnel_proxy(
       transport : Transport::Session,
       socket : TCPSocket,
     ) : Int32
       result_ch = Channel(Int32).new(1)
+      writer = Client::Writer.new(transport, socket)
+      failure = Client::Failure.new
 
       # close_on_finalize: false - these wrap the process's own stdio; a
       # finalizer closing them would hand fd 0/1 back to the OS.
       stdin_io = IO::FileDescriptor.new(0, close_on_finalize: false)
       stdout_io = IO::FileDescriptor.new(1, close_on_finalize: false)
 
-      # Fiber 1: stdin -> socket. Sends TAG_SESSION_END on EOF.
+      # Fiber 1: stdin -> socket. Sends TAG_SESSION_END once stdin is done, or
+      # as a best effort if the pump stops for another reason.
       spawn do
         Pipeline.run(stdin_io) do |chunk|
-          Framer.write_frame(socket, transport.send_frame(Constants::TAG_DATA, chunk))
+          writer.send_frame(Constants::TAG_DATA, chunk)
         end
-        send_end(transport, socket)
-      rescue
-        send_end(transport, socket) rescue nil
+      rescue ex
+        Logger.debug("stdin pump stopped: #{ex.message}")
+      ensure
+        writer.send_session_end
       end
 
       # Fiber 2: socket -> stdout. Always reports exactly one exit code so the
-      # main fiber can never block — defaults to 0 when the server closes the
-      # connection (EOF / TAG_SESSION_END) without an explicit TAG_EXIT_CODE.
+      # main fiber can never block. A stream that ends without a TAG_EXIT_CODE
+      # is reported as a failure, not as success, because the server sends one
+      # for every session it started.
       spawn do
         reader = TunnelReader.new(transport, socket)
         fill = ->(buffer : Bytes) { reader.next_payload(buffer) }
@@ -306,14 +356,24 @@ module AgeSh
             stdout_io.write(chunk)
             stdout_io.flush
           end
+        rescue ex : AgeSh::Error
+          failure.record(ex)
         rescue IO::Error
           # The connection is gone; report what the server managed to send.
+        ensure
+          unless reader.exit_code_reported?
+            STDERR.puts "Warning: the remote command ended without reporting an exit status"
+          end
+          result_ch.send(reader.exit_code) rescue nil
         end
-        result_ch.send(reader.exit_code)
       end
 
       # Block until Fiber 2 reports the final exit code.
       code = result_ch.receive
+      if ex = failure.get
+        STDERR.puts "Error: #{ex.message}"
+        LibC.exit(255)
+      end
       Logger.debug("Tunnel proxy ended")
       code
     end
@@ -322,13 +382,28 @@ module AgeSh
     # a time. Control records (stderr, exit code, session end) are dealt with
     # here so they never reach the data stream: stderr goes to our stderr, the
     # exit code is kept for the caller, and either one ends the stream.
-    private class TunnelReader
+    #
+    # The stream ends cleanly only at a frame boundary. A partial header, a
+    # partial record, a zero length and an oversize length are truncation or
+    # corruption and raise Error instead of passing for a clean end.
+    class TunnelReader
+      # Exit code reported when the server never sends TAG_EXIT_CODE. The server
+      # always sends it for a session it started, so reaching the end of the
+      # stream without one means it died or gave up: reporting 0 there would
+      # report an unfinished transfer as a success.
+      NO_EXIT_CODE = 255
+
       getter exit_code : Int32
 
-      def initialize(@transport : Transport::Session, @socket : TCPSocket)
-        @exit_code = 0
+      def initialize(@transport : Transport::Session, @io : IO)
+        @exit_code = NO_EXIT_CODE
         @done = false
         @ciphertext = Bytes.new(Constants::MAX_RECORD_SIZE)
+      end
+
+      # Whether the server told us how the command ended.
+      def exit_code_reported? : Bool
+        @exit_code != NO_EXIT_CODE
       end
 
       # Decrypts the next data record into `dst` and returns its payload as a
@@ -348,7 +423,9 @@ module AgeSh
             STDERR.write(payload)
             STDERR.flush
           when Constants::TAG_EXIT_CODE
-            @exit_code = (payload[0]? || 0_u8).to_i
+            byte = payload[0]?
+            raise Error.new("Exit code record is empty") unless byte
+            @exit_code = byte.to_i
             Logger.debug("Remote exit code: #{@exit_code}")
             break
           when Constants::TAG_SESSION_END
@@ -362,21 +439,42 @@ module AgeSh
         nil
       end
 
-      # Reads the next wire record into this reader's ciphertext buffer.
+      # Reads the next wire record into this reader's ciphertext buffer. The
+      # first header byte is read on its own so that an empty stream (nil) is
+      # distinguishable from a header that stops after one byte.
       private def read_record : Bytes?
-        header = @ciphertext[0, 4]
-        return unless Framer.read_exact(@socket, header)
+        header = @ciphertext[0, Framer::FRAME_HEADER_SIZE]
+        first = @io.read_byte
+        return if first.nil?
+        header[0] = first
+
+        read = 1 + read_into(header[1, Framer::FRAME_HEADER_SIZE - 1])
+        if read < Framer::FRAME_HEADER_SIZE
+          raise Error.new("Truncated record header: #{read} of #{Framer::FRAME_HEADER_SIZE} bytes")
+        end
+
         length = IO::ByteFormat::BigEndian.decode(UInt32, header)
-        return if length == 0 || length > Constants::MAX_RECORD_SIZE
+        raise Error.new("Invalid record length: 0") if length == 0
+        if length > Constants::MAX_RECORD_SIZE
+          raise Error.new("Invalid record length: #{length} > #{Constants::MAX_RECORD_SIZE}")
+        end
 
         record = @ciphertext[0, length]
-        return unless Framer.read_exact(@socket, record)
+        read = read_into(record)
+        raise Error.new("Truncated record: #{read} of #{length} bytes") if read < length
         record
       end
-    end
 
-    private def self.send_end(transport, socket : IO) : Nil
-      Framer.write_frame(socket, transport.send_frame(Constants::TAG_SESSION_END, Bytes.new(0))) rescue nil
+      # Fills `buf` and returns how many bytes arrived before the stream ended.
+      private def read_into(buf : Bytes) : Int32
+        offset = 0
+        while offset < buf.size
+          count = @io.read(buf[offset, buf.size - offset])
+          break if count == 0
+          offset += count
+        end
+        offset
+      end
     end
 
     # Parse tunnel-mode arguments: -l user, -p port, -i identity, host.
@@ -392,12 +490,10 @@ module AgeSh
       end
 
       if options.user.empty?
-        STDERR.puts "Error: cannot determine username (USER not set; use -l user)"
-        LibC.exit(1)
+        raise UsageError.new("cannot determine username (USER not set; use -l user)")
       end
       if options.host.empty?
-        STDERR.puts "Error: no host specified (use user@host or -l user host)"
-        LibC.exit(1)
+        raise UsageError.new("no host specified (use user@host or -l user host)")
       end
 
       {options.host, options.port, options.user, options.identity}
@@ -420,24 +516,39 @@ module AgeSh
       case arg
       when "-l"
         index += 1
-        options.user = args[index]? || options.user if index < args.size
+        options.user = Args.require_value(arg, args[index]?)
       when "-p"
         index += 1
-        options.port = args[index]?.to_s.to_i? || Constants::DEFAULT_PORT if index < args.size
+        options.port = Args.require_port(arg, args[index]?)
       when "-i"
         index += 1
-        options.identity = args[index]? || options.identity if index < args.size
+        options.identity = Args.require_value(arg, args[index]?)
       else
-        # Last non-flag arg is the host (may include user@)
-        if arg.includes?('@')
-          at_idx = arg.index!('@')
-          options.user = arg[0...at_idx]
-          options.host = arg[at_idx + 1..]
-        elsif !arg.starts_with?('-')
-          options.host = arg
+        unless arg.starts_with?("-")
+          set_tunnel_host(arg, options)
         end
       end
       index
+    end
+
+    # Records the single host operand of a tunnel command line. It is parsed
+    # like every other address here, so `host:port` and a bracketed IPv6 host
+    # work the same way as in the other modes, and a second operand is a typo
+    # rather than a silent override.
+    private def self.set_tunnel_host(arg : String, options : TunnelOptions) : Nil
+      unless options.host.empty?
+        raise UsageError.new("unexpected argument: #{arg.inspect} (host already given as #{options.host.inspect})")
+      end
+
+      split = Address.split(arg)
+      if user = split.username
+        options.user = user
+      end
+      options.host = split.host
+      return unless remainder = split.remainder
+
+      options.port = Args.parse_port(remainder) ||
+                     raise UsageError.new("invalid port in #{arg.inspect} (expected #{Args::MIN_PORT}..#{Args::MAX_PORT})")
     end
 
     # Parse SSH-style args: [flags] host [command...].
@@ -469,8 +580,8 @@ module AgeSh
       {flags, host, command}
     end
 
-    private def self.print_help : Nil
-      STDERR.puts <<-HELP
+    private def self.print_help(io : IO) : Nil
+      io.puts <<-HELP
         age-cp - AGE-encrypted file copy (rsync over agesh)
 
         Usage:

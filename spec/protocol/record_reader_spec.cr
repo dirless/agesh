@@ -33,16 +33,45 @@ describe AgeSh::RecordReader do
     assert_nil reader.next(dst)
   end
 
-  it "returns nil at end of stream and for a zero length frame" do
+  it "returns nil only for a clean EOF" do
     _sender, receiver = transport_pair
-    io = IO::Memory.new
-    io.write(Bytes.new(AgeSh::Framer::FRAME_HEADER_SIZE))
 
-    assert_nil AgeSh::RecordReader.new(receiver, io).next(record_dst)
     assert_nil AgeSh::RecordReader.new(receiver, IO::Memory.new).next(record_dst)
   end
 
-  it "returns nil for a frame larger than MAX_RECORD_SIZE" do
+  it "raises on a truncated frame header" do
+    _sender, receiver = transport_pair
+    io = IO::Memory.new(Bytes[0x00, 0x00])
+
+    assert_raises_message(AgeSh::Error, /Truncated frame header/) do
+      AgeSh::RecordReader.new(receiver, io).next(record_dst)
+    end
+  end
+
+  it "raises on a truncated frame body" do
+    _sender, receiver = transport_pair
+    io = IO::Memory.new
+    header = Bytes.new(AgeSh::Framer::FRAME_HEADER_SIZE)
+    IO::ByteFormat::BigEndian.encode(5_u32, header)
+    io.write(header)
+    io.write(Bytes[0x01, 0x02])
+    io.rewind
+
+    assert_raises_message(AgeSh::Error, /Truncated frame/) do
+      AgeSh::RecordReader.new(receiver, io).next(record_dst)
+    end
+  end
+
+  it "raises on a zero length frame" do
+    _sender, receiver = transport_pair
+    io = IO::Memory.new(Bytes.new(AgeSh::Framer::FRAME_HEADER_SIZE))
+
+    assert_raises_message(AgeSh::Error, /length: 0/) do
+      AgeSh::RecordReader.new(receiver, io).next(record_dst)
+    end
+  end
+
+  it "raises for a frame larger than MAX_RECORD_SIZE" do
     _sender, receiver = transport_pair
     io = IO::Memory.new
     header = Bytes.new(AgeSh::Framer::FRAME_HEADER_SIZE)
@@ -50,7 +79,9 @@ describe AgeSh::RecordReader do
     io.write(header)
     io.rewind
 
-    assert_nil AgeSh::RecordReader.new(receiver, io).next(record_dst)
+    assert_raises_message(AgeSh::Error, /Frame too large/) do
+      AgeSh::RecordReader.new(receiver, io).next(record_dst)
+    end
   end
 
   it "decrypts into the caller's buffer so a record allocates nothing" do

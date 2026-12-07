@@ -1,0 +1,125 @@
+require "../support/minitest_helper"
+require "../../src/cli/copy.cr"
+
+# A client/server transport pair. The server side is the one that sends, so a
+# TunnelReader decrypts with the client session.
+private def tunnel_transport_pair
+  key = Random::Secure.random_bytes(32)
+  {AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Client),
+   AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Server)}
+end
+
+private def tunnel_reader_dst
+  Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE)
+end
+
+# The wire bytes of one framed record, rewound and ready to be read.
+private def tunnel_frame(server : AgeSh::Transport::Session, tag : UInt8, payload : Bytes) : Bytes
+  io = IO::Memory.new
+  AgeSh::Framer.write_frame(io, server.send_frame(tag, payload))
+  io.to_slice
+end
+
+describe AgeSh::CopyCLI::TunnelReader do
+  it "reports a failure when the stream ends without an exit code" do
+    client, _server = tunnel_transport_pair
+    reader = AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new)
+
+    assert_nil reader.next_payload(tunnel_reader_dst)
+    assert_equal AgeSh::CopyCLI::TunnelReader::NO_EXIT_CODE, reader.exit_code
+    refute reader.exit_code_reported?
+  end
+
+  it "reports success only when the server says the command succeeded" do
+    client, server = tunnel_transport_pair
+    io = IO::Memory.new
+    AgeSh::Framer.write_frame(io, server.send_frame(AgeSh::Constants::TAG_EXIT_CODE, Bytes[0]))
+    io.rewind
+
+    reader = AgeSh::CopyCLI::TunnelReader.new(client, io)
+    assert_nil reader.next_payload(tunnel_reader_dst)
+
+    assert_equal 0, reader.exit_code
+    assert reader.exit_code_reported?
+  end
+
+  it "raises on an empty exit code record" do
+    client, server = tunnel_transport_pair
+    io = IO::Memory.new
+    AgeSh::Framer.write_frame(io, server.send_frame(AgeSh::Constants::TAG_EXIT_CODE, Bytes.new(0)))
+    io.rewind
+
+    reader = AgeSh::CopyCLI::TunnelReader.new(client, io)
+    error = assert_raises(AgeSh::Error) { reader.next_payload(tunnel_reader_dst) }
+
+    assert_includes error.message.to_s, "Exit code record is empty"
+  end
+
+  it "hands out a data payload and then ends cleanly at EOF" do
+    client, server = tunnel_transport_pair
+    wire = tunnel_frame(server, AgeSh::Constants::TAG_DATA, "payload".to_slice)
+
+    reader = AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new(wire))
+    dst = tunnel_reader_dst
+    payload = reader.next_payload(dst) || raise "expected a payload"
+
+    assert_equal "payload", String.new(payload)
+    assert_nil reader.next_payload(dst)
+    refute reader.exit_code_reported?
+  end
+
+  it "takes the exit code from a TAG_EXIT_CODE record and ends the stream" do
+    client, server = tunnel_transport_pair
+    io = IO::Memory.new
+    AgeSh::Framer.write_frame(io, server.send_frame(AgeSh::Constants::TAG_EXIT_CODE, Bytes[7]))
+    AgeSh::Framer.write_frame(io, server.send_frame(AgeSh::Constants::TAG_DATA, "unread".to_slice))
+    io.rewind
+
+    reader = AgeSh::CopyCLI::TunnelReader.new(client, io)
+
+    assert_nil reader.next_payload(tunnel_reader_dst)
+    assert_equal 7, reader.exit_code
+    assert_nil reader.next_payload(tunnel_reader_dst)
+  end
+
+  it "raises when the frame header is truncated" do
+    client, server = tunnel_transport_pair
+    wire = tunnel_frame(server, AgeSh::Constants::TAG_DATA, "payload".to_slice)
+
+    reader = AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new(wire[0, 2]))
+    error = assert_raises(AgeSh::Error) { reader.next_payload(tunnel_reader_dst) }
+
+    assert_includes error.message.to_s, "Truncated record header"
+  end
+
+  it "raises when a record stops short of its declared length" do
+    client, server = tunnel_transport_pair
+    wire = tunnel_frame(server, AgeSh::Constants::TAG_DATA, "payload".to_slice)
+
+    reader = AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new(wire[0, wire.size - 1]))
+    error = assert_raises(AgeSh::Error) { reader.next_payload(tunnel_reader_dst) }
+
+    assert_includes error.message.to_s, "Truncated record"
+  end
+
+  it "raises on a zero length record" do
+    client, _server = tunnel_transport_pair
+    header = Bytes.new(AgeSh::Framer::FRAME_HEADER_SIZE)
+
+    reader = AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new(header))
+    error = assert_raises(AgeSh::Error) { reader.next_payload(tunnel_reader_dst) }
+
+    assert_includes error.message.to_s, "Invalid record length"
+  end
+
+  it "raises on an oversize record length" do
+    client, _server = tunnel_transport_pair
+    header = Bytes.new(AgeSh::Framer::FRAME_HEADER_SIZE)
+    IO::ByteFormat::BigEndian.encode((AgeSh::Constants::MAX_RECORD_SIZE + 1).to_u32, header)
+
+    reader = AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new(header))
+    error = assert_raises(AgeSh::Error) { reader.next_payload(tunnel_reader_dst) }
+
+    assert_includes error.message.to_s, "Invalid record length"
+  end
+end

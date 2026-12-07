@@ -35,8 +35,13 @@ version before reporting, and say which version you tested.
 
 agesh is a remote shell that encrypts its transport with age primitives
 (X25519, HKDF-SHA256, ChaCha20-Poly1305) implemented by the `age-crystal`
-shard; it has not had an independent security audit. The threat model is an
-attacker who can observe and modify the network, not one who already controls
-the client or server host, the user's shell, or the `~/.age/authorized_keys`
-file. Host key pinning is not implemented: authorized keys identify who may
-connect, not which server a client is talking to.
+shard, plus SHA-256 from Crystal's standard library for the handshake
+transcript; it has not had an independent security audit. The threat model is
+an attacker who can observe and modify the network, not one who already
+controls the client or server host, the user's shell, or the
+`~/.age/authorized_keys` file. Authentication is bound to the handshake: the
+server puts a transcript of both ephemeral public keys beside the challenge it
+wraps to the client's key, and the client's proof covers the same transcript, so
+a relay that splices two connections fails. Host key pinning is still not
+implemented: authorized keys identify who may connect, not which server a client
+is talking to, and nothing proves a server's identity to the client.

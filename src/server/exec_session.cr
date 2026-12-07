@@ -3,6 +3,9 @@ module AgeSh
   # No PTY — used for command mode (rsync, etc.).
   # The child process must call execve immediately — no Crystal runtime after fork.
   module ExecSession
+    # The execute bits of a file mode (owner, group, other).
+    EXECUTE_BITS = 0o111
+
     # Result of spawning a command with pipes.
     struct ExecResult
       getter child_pid : Int32
@@ -14,38 +17,66 @@ module AgeSh
       end
     end
 
-    # Spawn a command with piped stdin/stdout.
+    # Spawn a command with piped stdin/stdout. `argv` is passed to execve as
+    # given: one element is one argument, whatever bytes it holds.
     # All Crystal heap allocations happen in the parent before fork.
     # Returns ExecResult with pipe fds and child pid.
     def self.spawn_with_pipes(
-      command : String,
+      argv : Array(String),
       user_info : UserInfo,
       env : Hash(String, String) = {} of String => String,
     ) : ExecResult
-      argv_tokens = parse_argv(command)
-      raise Error.new("Empty command") if argv_tokens.empty?
+      raise Error.new("Empty command") if argv.empty?
 
       # --- PARENT: build all C data before fork ---
-      envp = UserSession.build_env(user_info, "", env)
+      child_env = UserSession.build_env(user_info, "", env)
+      envp = child_env.to_unsafe
+
+      # execve cannot search PATH and the child must stay LibC-only, so the
+      # program is resolved here against the environment the child will get.
+      program = argv[0]
+      exec_path = resolve_path(program, child_env.path)
+      raise Error.new("#{program}: command not found") unless exec_path
 
       # Build null-terminated C argv
-      c_argv = argv_tokens.map(&.to_unsafe)
+      c_argv = argv.map(&.to_unsafe)
       c_argv << Pointer(UInt8).null
+      c_argv_ptr = c_argv.to_unsafe
+
+      max_fd = ChildFds.max_open_fds
+      home_str = user_info.home || "/"
+      # A null cwd pointer means "stay in the server's cwd", so the child never
+      # has to decide with String#empty? after the fork.
+      home_cstr = home_str.empty? ? Pointer(UInt8).null : home_str.to_unsafe
 
       # Create pipe pairs
       stdin_fds = uninitialized LibC::Int[2]
       stdout_fds = uninitialized LibC::Int[2]
       stderr_fds = uninitialized LibC::Int[2]
-      raise Error.new("pipe(stdin) failed: #{Errno.value}") if LibC.pipe(stdin_fds) < 0
-      raise Error.new("pipe(stdout) failed: #{Errno.value}") if LibC.pipe(stdout_fds) < 0
-      raise Error.new("pipe(stderr) failed: #{Errno.value}") if LibC.pipe(stderr_fds) < 0
+      raise Error.new("pipe(stdin) failed: #{Errno.value}") if LibC.pipe2(stdin_fds, LibC::O_CLOEXEC) < 0
+      unless LibC.pipe2(stdout_fds, LibC::O_CLOEXEC) >= 0
+        close_pipe(stdin_fds)
+        raise Error.new("pipe(stdout) failed: #{Errno.value}")
+      end
+      unless LibC.pipe2(stderr_fds, LibC::O_CLOEXEC) >= 0
+        close_pipe(stdin_fds)
+        close_pipe(stdout_fds)
+        raise Error.new("pipe(stderr) failed: #{Errno.value}")
+      end
 
       pid = LibC.fork
-      raise Error.new("fork failed: #{Errno.value}") if pid < 0
+      if pid < 0
+        close_pipe(stdin_fds)
+        close_pipe(stdout_fds)
+        close_pipe(stderr_fds)
+        raise Error.new("fork failed: #{Errno.value}")
+      end
 
       if pid == 0
         # === CHILD PROCESS — no Crystal GC calls past this point ===
-        LibC.prctl(LibC::PR_SET_PDEATHSIG, 9_u64)
+        {% if flag?(:linux) %}
+          LibC.prctl(LibC::PR_SET_PDEATHSIG, 9_u64)
+        {% end %}
         LibC.setsid
 
         # Wire up pipes: child reads from stdin, writes to stdout/stderr.
@@ -59,19 +90,20 @@ module AgeSh
         LibC.dup2(stdout_fds[1], 1)
         LibC.dup2(stderr_fds[1], 2)
 
-        # Close original pipe fds now that they're duped
-        close_extra_fd(stdin_fds[0])
-        close_extra_fd(stdout_fds[1])
-        close_extra_fd(stderr_fds[1])
+        ChildFds.close_inherited(max_fd)
 
-        home_str = (user_info.home || "/")
         # Privilege drop only works if running as root; skip if already the target user.
         UserSession.drop_privileges(user_info)
-        LibC.chdir(home_str) unless home_str.empty?
+        # A home directory the child cannot enter is fatal for the same reason as
+        # in a shell session: a relative remote path would otherwise resolve
+        # against the server's cwd, in the wrong place with the wrong permissions.
+        LibC._exit(1) if !home_cstr.null? && LibC.chdir(home_cstr) < 0
 
-        # Try execvp first (searches PATH), fall back to execve with full path
-        LibC.execvp(argv_tokens[0], c_argv.to_unsafe)
-        LibC.execve(argv_tokens[0], c_argv.to_unsafe, envp.to_unsafe)
+        # Crystal's runtime ignores SIGPIPE and an ignored disposition survives
+        # execve, which turns `cmd | head` into EPIPE noise instead of a dead writer.
+        LibC.signal(LibC::SIGPIPE, LibC::SIG_DFL)
+
+        LibC.execve(exec_path, c_argv_ptr, envp)
         LibC._exit(127)
       else
         # === PARENT PROCESS ===
@@ -79,65 +111,62 @@ module AgeSh
         LibC.close(stdout_fds[1]) # close write end of stdout pipe
         LibC.close(stderr_fds[1]) # close write end of stderr pipe
 
-        Logger.debug("Exec spawned: pid=#{pid} cmd=#{command}")
+        Logger.debug("Exec spawned: pid=#{pid} cmd=#{argv.join(' ')}")
         ExecResult.new(pid, stdin_fds[1], stdout_fds[0], stderr_fds[0])
       end
     end
 
-    # Close a pipe fd only when it isn't one of the three standard descriptors,
-    # so the dup2 wiring above stays intact.
-    private def self.close_extra_fd(fd : LibC::Int) : Nil
-      LibC.close(fd) if fd > 2
+    # Close both ends of a pipe pair. Only the parent's error paths need it: a
+    # failed second or third pipe, or a failed fork, would otherwise leak the
+    # fds the attempt already created.
+    private def self.close_pipe(fds : StaticArray(LibC::Int, 2)) : Nil
+      LibC.close(fds[0])
+      LibC.close(fds[1])
     end
 
-    # Check if a command exists in PATH. Returns true if any PATH component
-    # contains an executable file matching the command name.
-    def self.command_exists?(command : String) : Bool
-      # If the command contains a path separator, check directly
-      if command.includes?('/') || command.includes?('\\')
-        return LibC.access(command, LibC::X_OK) == 0
-      end
+    # Resolve a program name to a path execve can use. A name containing a path
+    # separator is taken as given; a bare name is looked up in each absolute
+    # directory of `path`. Returns nil when no such file exists, and still
+    # returns a file that is not executable so execve itself reports EACCES.
+    # Resolves a program name to a path execve can use. A name containing a path
+    # separator is taken as given; a bare name is looked up in each absolute
+    # directory of `path`. A candidate that exists but has no execute bit is
+    # skipped, which is what execvp does when it walks PATH. Returns nil when
+    # nothing is executable, so the caller reports one clear error instead of
+    # spawning a child that can only fail.
+    def self.resolve_path(program : String, path : String) : String?
+      return program if executable_file?(program)
+      return if program.includes?('/')
 
-      # Scan PATH directories
-      path_env = ENV["PATH"]? || "/usr/local/bin:/usr/bin:/bin"
-      path_env.split(':') do |dir|
-        next if dir.empty?
-        full = "#{dir}/#{command}"
-        return true if LibC.access(full, LibC::X_OK) == 0
+      path.split(':').each do |dir|
+        next unless dir.starts_with?('/')
+        candidate = File.join(dir, program)
+        return candidate if executable_file?(candidate)
       end
-      false
+      nil
     end
 
-    # Simple argv parser: splits on whitespace with single/double quote support.
-    # No escape sequences. Runs in the parent before fork so GC allocations are fine.
-    private def self.parse_argv(command : String) : Array(String)
-      tokens = [] of String
-      current = String::Builder.new
-      in_quote : Char? = nil
+    # Check whether a command can run. The test is metadata based instead of
+    # `access(X_OK)` because it runs as the server, which is often root but may
+    # not be the user the command runs as: a program that is executable only for
+    # that user must not be rejected. A file has to exist, be a regular file and
+    # carry at least one execute bit.
+    #
+    # A name without a path separator is looked up in `path`, which defaults to
+    # the server's PATH; callers that know the child's PATH should pass it.
+    # Whether `command` names something the child could exec. The pre-check and
+    # the spawn must agree, so this is the same lookup `resolve_path` does: a
+    # name with a separator is taken as a path, a bare name is searched in the
+    # PATH the child will get.
+    def self.command_exists?(command : String, path : String? = nil) : Bool
+      !resolve_path(command, path || ENV["PATH"]? || UserSession::DEFAULT_PATH).nil?
+    end
 
-      command.each_char do |char|
-        if in_quote
-          if char == in_quote
-            in_quote = nil
-          else
-            current << char
-          end
-        elsif char == '\'' || char == '"'
-          in_quote = char
-        elsif char.whitespace?
-          s = current.to_s
-          unless s.empty?
-            tokens << s
-            current = String::Builder.new
-          end
-        else
-          current << char
-        end
-      end
-
-      s = current.to_s
-      tokens << s unless s.empty?
-      tokens
+    private def self.executable_file?(path : String) : Bool
+      info = File.info?(path)
+      return false unless info
+      return false unless info.file?
+      (info.permissions.value & EXECUTE_BITS) != 0
     end
   end
 end

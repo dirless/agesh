@@ -1,0 +1,29 @@
+module AgeSh
+  module Client
+    # Serialises every write on one session's socket.
+    #
+    # The transport's counter and its seal scratch buffers belong to the
+    # session, so two fibers encrypting at the same time interleave records and
+    # break every record after them. Every client writer (the stdin fiber, the
+    # resize trap, the session-end send) goes through here, which keeps that
+    # rule in one place instead of in each proxy.
+    class Writer
+      def initialize(@transport : Transport::Session, @io : IO)
+        @mutex = Mutex.new
+      end
+
+      def send_frame(tag : UInt8, payload : Bytes) : Nil
+        @mutex.synchronize do
+          Framer.write_frame(@io, @transport.send_frame(tag, payload))
+        end
+      end
+
+      # Ends the session: sent when stdin reaches EOF, and as a best effort when
+      # a proxy stops for another reason, so a dead socket is not an error here.
+      def send_session_end : Nil
+        send_frame(Constants::TAG_SESSION_END, Bytes.new(0))
+      rescue
+      end
+    end
+  end
+end

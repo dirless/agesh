@@ -2,15 +2,15 @@ require "io/memory"
 
 module AgeSh
   module Messages
-    # Version message: [type=0x01][version=u8][reserved=2 bytes]
+    # Version message: [type=0x01][version=u8]
     def self.write_version(version : UInt8 = Constants::PROTOCOL_VERSION) : Bytes
-      Bytes[Constants::MSG_VERSION, version, 0_u8, 0_u8]
+      Bytes[Constants::MSG_VERSION, version]
     end
 
-    def self.read_version(data : Bytes) : {UInt8, UInt8}
-      raise Error.new("Version message too short") if data.size < 4
+    def self.read_version(data : Bytes) : UInt8
+      raise Error.new("Version message too short") if data.size < 2
       raise Error.new("Not a version message") unless data[0] == Constants::MSG_VERSION
-      {data[1], data[2]} # version, reserved
+      data[1]
     end
 
     # Key exchange message: [type=0x10][ephemeral_public_key: 32 bytes]
@@ -42,32 +42,33 @@ module AgeSh
     def self.read_auth_request(data : Bytes) : {String, String}
       raise Error.new("Auth request too short") if data.size < 2
       raise Error.new("Not an auth request") unless data[0] == Constants::MSG_AUTH_REQUEST
-      payload = data[1, data.size - 1]
-      # Find first null — that separates username from pubkey
-      null_idx = payload.index(0_u8) || raise Error.new("Malformed auth request: no null separator")
-      username = String.new(payload[0, null_idx])
-      pubkey = String.new(payload[null_idx + 1, payload.size - null_idx - 1]).rstrip('\0')
+      # The first null separator splits username from pubkey
+      reader = IO::Memory.new(data[1, data.size - 1])
+      username = read_cstring(reader)
+      pubkey = read_cstring(reader)
       {username, pubkey}
     end
 
-    # Auth challenge: [type=0x21][challenge: 32 bytes][ephemeral_pub: 32 bytes][wrapped: 48 bytes]
+    # Auth challenge: [type=0x21][challenge: 32 bytes][ephemeral_pub: 32 bytes][wrapped: remainder]
     def self.write_auth_challenge(challenge : Bytes, ephemeral_pub : Bytes, wrapped : Bytes) : Bytes
       raise Error.new("Challenge must be 32 bytes") unless challenge.size == 32
       raise Error.new("Ephemeral pub must be 32 bytes") unless ephemeral_pub.size == 32
-      raise Error.new("Wrapped must be 48 bytes (32 + 16 tag)") unless wrapped.size == 48
-      msg = Bytes.new(1 + 32 + 32 + 48)
+      raise Error.new("Wrapped payload must be at least 17 bytes (1 + 16 tag)") if wrapped.size < 17
+      msg = Bytes.new(1 + 32 + 32 + wrapped.size)
       msg[0] = Constants::MSG_AUTH_CHALLENGE
       challenge.copy_to(msg[1, 32])
       ephemeral_pub.copy_to(msg[33, 32])
-      wrapped.copy_to(msg[65, 48])
+      wrapped.copy_to(msg[65, wrapped.size])
       msg
     end
 
     def self.read_auth_challenge(data : Bytes) : {Bytes, Bytes, Bytes}
-      expected = 1 + 32 + 32 + 48
-      raise Error.new("Auth challenge wrong size: #{data.size}, expected #{expected}") if data.size < expected
+      min_size = 1 + 32 + 32 + 17
+      unless data.size >= min_size
+        raise Error.new("Auth challenge wrong size: #{data.size}, expected at least #{min_size}")
+      end
       raise Error.new("Not an auth challenge") unless data[0] == Constants::MSG_AUTH_CHALLENGE
-      {data[1, 32], data[33, 32], data[65, 48]}
+      {data[1, 32], data[33, 32], data[65, data.size - 65]}
     end
 
     # Auth response: [type=0x22][response: 32 bytes]
@@ -126,18 +127,12 @@ module AgeSh
     def self.read_session_setup(data : Bytes) : {String, UInt32, UInt32, Hash(String, String)}
       raise Error.new("Session setup too short") if data.size < 12
       raise Error.new("Not a session setup") unless data[0] == Constants::MSG_SESSION_SETUP
-      payload = data[1, data.size - 1]
-      reader = IO::Memory.new(payload)
-      term_type = reader.gets('\0') || ""
-      rows = reader.read_bytes(UInt32, IO::ByteFormat::BigEndian)
-      cols = reader.read_bytes(UInt32, IO::ByteFormat::BigEndian)
-      env_count = reader.read_bytes(UInt16, IO::ByteFormat::BigEndian)
-      env = Hash(String, String).new
-      env_count.times do
-        key = reader.gets('\0') || ""
-        value = reader.gets('\0') || ""
-        env[key] = value
-      end
+      reader = IO::Memory.new(data[1, data.size - 1])
+      term_type = read_cstring(reader)
+      rows = read_uint(reader, UInt32)
+      cols = read_uint(reader, UInt32)
+      env_count = read_uint(reader, UInt16)
+      env = read_env(reader, env_count)
       {term_type, rows, cols, env}
     end
 
@@ -163,36 +158,83 @@ module AgeSh
       {success, message}
     end
 
-    # Exec setup: [type=0x32][command: null-terminated][env_count: u16 BE][env: key\0value\0...]
-    def self.write_exec_setup(command : String, env : Hash(String, String) = {} of String => String) : Bytes
+    # Exec setup: [type=0x32][argc: u16 BE][argv: arg\0 ...][env_count: u16 BE][env: key\0value\0...]
+    #
+    # argv is sent as a list so that an argument can hold any byte except NUL,
+    # including spaces, quotes and newlines, without the far end having to guess
+    # where one argument ends and the next begins.
+    def self.write_exec_setup(argv : Array(String), env : Hash(String, String) = {} of String => String) : Bytes
+      raise Error.new("Exec setup needs at least one argument") if argv.empty?
+      if argv.size > UInt16::MAX
+        raise Error.new("Exec setup has too many arguments: #{argv.size}")
+      end
       io = IO::Memory.new
       io.write_byte(Constants::MSG_EXEC_SETUP)
-      io.print(command)
-      io.write_byte(0_u8)
+      io.write_bytes(argv.size.to_u16, IO::ByteFormat::BigEndian)
+      argv.each { |arg| write_cstring(io, arg) }
       io.write_bytes(env.size.to_u16, IO::ByteFormat::BigEndian)
       env.each do |key, value|
-        io.print(key)
-        io.write_byte(0_u8)
-        io.print(value)
-        io.write_byte(0_u8)
+        write_cstring(io, key)
+        write_cstring(io, value)
       end
       io.to_slice
     end
 
-    def self.read_exec_setup(data : Bytes) : {String, Hash(String, String)}
-      raise Error.new("Exec setup too short") if data.size < 2
+    def self.read_exec_setup(data : Bytes) : {Array(String), Hash(String, String)}
+      raise Error.new("Exec setup too short") if data.size < 3
       raise Error.new("Not an exec setup") unless data[0] == Constants::MSG_EXEC_SETUP
-      payload = data[1, data.size - 1]
-      reader = IO::Memory.new(payload)
-      command = reader.gets('\0') || ""
-      env_count = reader.read_bytes(UInt16, IO::ByteFormat::BigEndian)
-      env = Hash(String, String).new
-      env_count.times do
-        key = reader.gets('\0') || ""
-        value = reader.gets('\0') || ""
-        env[key] = value
+      reader = IO::Memory.new(data[1, data.size - 1])
+      argv = read_argv(reader, read_uint(reader, UInt16))
+      env_count = read_uint(reader, UInt16)
+      env = read_env(reader, env_count)
+      {argv, env}
+    end
+
+    private def self.write_cstring(io : IO, value : String) : Nil
+      if value.includes?('\0')
+        raise Error.new("Null byte in field: #{value.inspect}")
       end
-      {command, env}
+      io.print(value)
+      io.write_byte(0_u8)
+    end
+
+    private def self.read_cstring(reader : IO) : String
+      raw = reader.gets('\0')
+      raise Error.new("Truncated null-terminated field") unless raw
+      raise Error.new("Null-terminated field is missing its terminator") unless raw.ends_with?('\0')
+      raw.chomp('\0')
+    end
+
+    private def self.read_uint(reader : IO, type : T.class) : T forall T
+      buffer = Bytes.new(sizeof(T))
+      reader.read_fully(buffer)
+      IO::ByteFormat::BigEndian.decode(T, buffer)
+    rescue IO::EOFError
+      raise Error.new("Truncated integer field")
+    end
+
+    private def self.read_argv(reader : IO::Memory, count : UInt16) : Array(String)
+      raise Error.new("Exec setup has no arguments") if count == 0
+      remaining = reader.size - reader.pos
+      if count.to_i32 > remaining
+        raise Error.new("Arg count #{count} cannot fit in the #{remaining} remaining bytes")
+      end
+      Array(String).new(count.to_i32) { read_cstring(reader) }
+    end
+
+    private def self.read_env(reader : IO::Memory, count : UInt16) : Hash(String, String)
+      remaining = reader.size - reader.pos
+      if count.to_i32 * 2 > remaining
+        raise Error.new("Env count #{count} cannot fit in the #{remaining} remaining bytes")
+      end
+      env = Hash(String, String).new
+      count.times do
+        key = read_cstring(reader)
+        raise Error.new("Empty env key") if key.empty?
+        raise Error.new("Duplicate env key: #{key}") if env.has_key?(key)
+        env[key] = read_cstring(reader)
+      end
+      env
     end
   end
 end

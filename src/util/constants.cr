@@ -1,7 +1,7 @@
 module AgeSh
   module Constants
-    VERSION          = "0.3.0"
-    PROTOCOL_VERSION = 1_u8
+    VERSION          = "0.4.0"
+    PROTOCOL_VERSION = 3_u8
     DEFAULT_PORT     = 2202
 
     # Message types
@@ -38,13 +38,65 @@ module AgeSh
     SEND_INFO      = "age-terminal.org/v1/send"
     RECV_INFO      = "age-terminal.org/v1/recv"
 
-    # Paths
-    AUTHORIZED_KEYS_DIR  = ".age"
-    AUTHORIZED_KEYS_FILE = "authorized_keys"
-
-    # Identity defaults
-    DEFAULT_IDENTITY_FILE = ".age/identity"
+    # Paths. "~/" is what File.expand_path(..., home: true) expands; a path
+    # without it would resolve against the current directory instead of $HOME.
+    AUTHORIZED_KEYS_DIR   = ".age"
+    AUTHORIZED_KEYS_FILE  = "authorized_keys"
+    IDENTITY_DIR          = "~/.age"
+    DEFAULT_IDENTITY_FILE = "~/.age/identity"
   end
 
   class Error < Exception; end
+
+  # Splits "[user@]host[:rest]" addresses, where `rest` is a remote path for a
+  # copy destination and a port for a bare host argument.
+  module Address
+    # `username` is nil when the spec carries no user, `remainder` is nil when
+    # the host has no ':' suffix.
+    record Split, username : String?, host : String, remainder : String?
+
+    # The user separator only counts before the first ':', so an '@' inside a
+    # path ("host:/tmp/a@b") stays part of the path. A bracketed IPv6 host
+    # ("[::1]" or "[::1]:port") is unwrapped, and a bare literal keeps all of
+    # its colons instead of being split into a host and a port.
+    def self.split(spec : String) : Split
+      colon = spec.index(':')
+      if at = spec.index('@')
+        return split_host(spec[at + 1..], spec[0...at]) if colon.nil? || at < colon
+      end
+      split_host(spec, nil)
+    end
+
+    private def self.split_host(text : String, username : String?) : Split
+      if text.starts_with?('[')
+        if close = text.index(']')
+          inner = text[1...close]
+          after = text[close + 1..]
+          if after.starts_with?(':')
+            return Split.new(username, inner, after[1..])
+          elsif after.empty?
+            return Split.new(username, inner, nil)
+          end
+        end
+        return Split.new(username, text, nil)
+      end
+
+      colon = text.index(':')
+      return Split.new(username, text, nil) unless colon
+      return Split.new(username, text, nil) if ipv6_literal?(text)
+
+      Split.new(username, text[0...colon], text[colon + 1..])
+    end
+
+    # A bare IPv6 literal either compresses its groups with "::" or spells out
+    # all eight of them, and holds nothing but hex digits, dots and colons. A
+    # host with a colon-separated suffix and a path after a host match neither.
+    private def self.ipv6_literal?(text : String) : Bool
+      address = text.split('%', 2).first
+      return false unless address.includes?("::") || address.count(':') == 7
+      address.each_char.all? do |char|
+        char.ascii_number? || ('a' <= char <= 'f') || char == ':' || char == '.'
+      end
+    end
+  end
 end

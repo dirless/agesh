@@ -1,0 +1,120 @@
+require "../support/minitest_helper"
+
+describe AgeSh::UserSession::Env do
+  it "keeps the C strings alive behind the pointer array" do
+    info = AgeSh::UserInfo.new("age", 1000, 1000, "/home/age", "/bin/sh")
+    env = AgeSh::UserSession.build_env(info, "xterm", {"EXTRA" => "value"})
+
+    assert_includes env.strings, "TERM=xterm"
+    assert_includes env.strings, "HOME=/home/age"
+    assert_includes env.strings, "USER=age"
+    assert_includes env.strings, "EXTRA=value"
+    assert_equal env.strings.size + 1, env.pointers.size
+    assert env.pointers.last.null?
+
+    env.strings.each do |entry|
+      refute entry.includes?('\0'), "#{entry.inspect} carries a NUL byte"
+      assert_includes env.pointers, entry.to_unsafe
+    end
+
+    env.strings.each_with_index do |entry, index|
+      assert_equal entry.to_unsafe, env.pointers[index]
+      assert_equal entry, String.new(env.pointers[index])
+    end
+
+    assert_equal "/home/age", env["HOME"]?
+    assert_nil env["AGESH_DEFINITELY_UNSET"]?
+  end
+
+  it "takes PATH from the client overrides" do
+    info = AgeSh::UserInfo.new("age", 1000, 1000, "/home/age", "/bin/sh")
+    env = AgeSh::UserSession.build_env(info, "xterm", {"PATH" => "/opt/bin"})
+
+    assert_equal "/opt/bin", env.path
+    assert_includes env.strings, "PATH=/opt/bin"
+  end
+end
+
+describe AgeSh::ExecSession do
+  describe ".resolve_path" do
+    it "takes a path containing a separator as-is" do
+      assert_equal "/bin/sh", AgeSh::ExecSession.resolve_path("/bin/sh", "/nonexistent")
+    end
+
+    it "returns nil for a path that is not there" do
+      assert_nil AgeSh::ExecSession.resolve_path("./definitely-not-a-tool", "/usr/bin")
+      assert_nil AgeSh::ExecSession.resolve_path("/nonexistent/tool", "/usr/bin")
+    end
+
+    it "finds a bare name in the supplied PATH" do
+      with_temp_dir do |dir|
+        program = File.join(dir, "agesh-fake-command")
+        File.write(program, "#!/bin/sh\n")
+        File.chmod(program, 0o755)
+
+        assert_equal program, AgeSh::ExecSession.resolve_path("agesh-fake-command", "/usr/bin:#{dir}")
+        assert_equal program, AgeSh::ExecSession.resolve_path("agesh-fake-command", "#{dir}:/usr/bin")
+      end
+    end
+
+    it "skips a PATH entry that has no execute bit, like execvp does" do
+      with_temp_dir do |dir|
+        program = File.join(dir, "agesh-not-executable")
+        File.write(program, "#!/bin/sh\n")
+        File.chmod(program, 0o644)
+
+        assert_nil AgeSh::ExecSession.resolve_path("agesh-not-executable", dir)
+      end
+    end
+
+    it "keeps searching after a non-executable entry when a later one works" do
+      with_temp_dir do |dir|
+        blocked = File.join(dir, "blocked")
+        Dir.mkdir_p(blocked)
+        File.write(File.join(blocked, "agesh-twice"), "")
+        File.chmod(File.join(blocked, "agesh-twice"), 0o644)
+
+        good = File.join(dir, "good")
+        Dir.mkdir_p(good)
+        usable = File.join(good, "agesh-twice")
+        File.write(usable, "#!/bin/sh\n")
+        File.chmod(usable, 0o755)
+
+        assert_equal usable, AgeSh::ExecSession.resolve_path("agesh-twice", "#{blocked}:#{good}")
+      end
+    end
+
+    it "returns nil for a name missing from the supplied PATH" do
+      with_temp_dir do |dir|
+        assert_nil AgeSh::ExecSession.resolve_path("agesh-fake-command", "/usr/bin:#{dir}")
+      end
+    end
+
+    it "does not pick a directory or a relative PATH entry" do
+      with_temp_dir do |dir|
+        Dir.mkdir_p(File.join(dir, "agesh-a-directory"))
+
+        assert_nil AgeSh::ExecSession.resolve_path("agesh-a-directory", dir)
+        assert_nil AgeSh::ExecSession.resolve_path("agesh-a-directory", ".")
+      end
+    end
+  end
+end
+
+private def with_temp_dir(&)
+  dir = File.join(Dir.tempdir, "agesh-resolve-#{Random.rand(1_000_000)}")
+  Dir.mkdir_p(dir)
+  begin
+    yield dir
+  ensure
+    remove_tree(dir)
+  end
+end
+
+private def remove_tree(path : String) : Nil
+  Dir.each_child(path) do |child|
+    full = File.join(path, child)
+    File.directory?(full) ? remove_tree(full) : File.delete(full)
+  end
+  Dir.delete(path)
+end

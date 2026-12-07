@@ -26,30 +26,14 @@ module AgeSh
       Logger.debug("Session setup complete")
     end
 
-    # Server reads session setup and confirms readiness (interactive shell mode).
-    # Returns {term_type, rows, cols, env}.
-    def self.server_setup(transport : Transport::Session, io : IO) : {String, UInt32, UInt32, Hash(String, String)}
-      encrypted_setup = Framer.read_message(io)
-      _, setup_data = transport.recv_record(encrypted_setup)
-      term_type, rows, cols, env = Messages.read_session_setup(setup_data)
-
-      Logger.debug("Session request: term=#{term_type} #{rows}x#{cols} env=#{env.size} vars")
-
-      # Confirm readiness
-      ready = Messages.write_session_ready(true)
-      Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, ready))
-
-      {term_type, rows, cols, env}
-    end
-
     # Client sends exec setup parameters (command mode, no PTY).
     def self.client_exec_setup(
       transport : Transport::Session,
       io : IO,
-      command : String,
+      argv : Array(String),
       env : Hash(String, String) = {} of String => String,
     ) : Nil
-      setup = Messages.write_exec_setup(command, env)
+      setup = Messages.write_exec_setup(argv, env)
       Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, setup))
 
       # Read session ready (may contain error if command check failed)
@@ -59,22 +43,6 @@ module AgeSh
       success || raise Error.new("Exec setup failed: #{message}")
 
       Logger.debug("Exec session setup complete")
-    end
-
-    # Server reads exec setup and confirms readiness (command mode, no PTY).
-    # Returns {command, env}.
-    def self.server_exec_setup(transport : Transport::Session, io : IO) : {String, Hash(String, String)}
-      encrypted_setup = Framer.read_message(io)
-      _, setup_data = transport.recv_record(encrypted_setup)
-      command, env = Messages.read_exec_setup(setup_data)
-
-      Logger.debug("Exec request: command=#{command} env=#{env.size} vars")
-
-      # Confirm readiness
-      ready = Messages.write_session_ready(true)
-      Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, ready))
-
-      {command, env}
     end
   end
 end

@@ -8,12 +8,17 @@ lib LibC
   fun unlockpt(fd : Int32) : Int32
   fun ptsname(fd : Int32) : Char*
 
+  # ptsname_r is glibc >= 2.13, Darwin >= 10.13 and FreeBSD; OpenBSD only
+  # ships the non-reentrant ptsname.
+  {% if flag?(:linux) || flag?(:darwin) || flag?(:freebsd) %}
+    fun ptsname_r(fd : Int32, buf : Char*, len : SizeT) : Int32
+  {% end %}
+
   # Process control
   fun setsid : PidT
   fun setgid(gid : GidT) : Int32
   fun setuid(uid : UidT) : Int32
   fun chdir(path : Char*) : Int32
-  fun prctl(option : Int32, arg : UInt64, ...) : Int32
   fun execvp(file : Char*, argv : Char**) : Int32
 
   # User/group functions
@@ -26,19 +31,42 @@ lib LibC
   fun tcsetattr(fd : Int32, optional_actions : Int32, termios_p : Termios*) : Int32
   fun ioctl(fd : Int32, request : Long, ...) : Int32
 
-  # Constants that may not be in Crystal's stdlib
-  O_NOCTTY         =  0o400
-  PR_SET_PDEATHSIG =      1
-  TIOCSCTTY        = 0x540E
-  TIOCGWINSZ       = 0x5413
-  TIOCSWINSZ       = 0x5414
-  VTIME            =      5 # termios c_cc index: read timeout (tenths of a second)
+  # Per-platform values. The BSD ioctl numbers are the _IO/_IOR/_IOW encoding
+  # (IOC_VOID/IOC_OUT/IOC_IN | size << 16 | 't' << 8 | number) over the 8-byte
+  # struct winsize, and VTIME is the c_cc[] index of the read timeout. stdlib
+  # already defines VMIN, IEXTEN and O_CLOEXEC on every platform below.
+  {% if flag?(:linux) %}
+    fun prctl(option : Int32, arg : UInt64, ...) : Int32
+    fun close_range(first : UInt32, last : UInt32, flags : Int32) : Int32
+
+    PR_SET_PDEATHSIG =      1
+    TIOCSCTTY        = 0x540E
+    TIOCGWINSZ       = 0x5413
+    TIOCSWINSZ       = 0x5414
+    O_NOCTTY         =  0o400
+    VTIME            =      5
+  {% elsif flag?(:darwin) %}
+    TIOCSCTTY  = 0x20007461 # _IO('t', 97)
+    TIOCGWINSZ = 0x40087468 # _IOR('t', 104, struct winsize)
+    TIOCSWINSZ = 0x80087467 # _IOW('t', 103, struct winsize)
+    VTIME      =         17 # VMIN is 16
+    O_NOCTTY   =    0x20000
+  {% elsif flag?(:freebsd) || flag?(:openbsd) %}
+    TIOCSCTTY  = 0x20007461 # _IO('t', 97)
+    TIOCGWINSZ = 0x40087468 # _IOR('t', 104, struct winsize)
+    TIOCSWINSZ = 0x80087467 # _IOW('t', 103, struct winsize)
+    VTIME      =         17 # VMIN is 16
+    O_NOCTTY   =     0x8000
+  {% end %}
 end
 
 # Pty module uses LibC constants already defined by Crystal
 module AgeSh
   module PTY
     O_RDWR = LibC::O_RDWR
+
+    # Long enough for /dev/ttys000 and for Darwin's TIOCPTYGNAME buffer.
+    PTSNAME_BUFFER_SIZE = 128
 
     struct Winsize
       property ws_row : UInt16
@@ -51,7 +79,7 @@ module AgeSh
     end
 
     def self.allocate : {Int32, String}
-      master_fd = LibC.posix_openpt(O_RDWR)
+      master_fd = LibC.posix_openpt(O_RDWR | LibC::O_NOCTTY | LibC::O_CLOEXEC)
       raise Error.new("posix_openpt failed: #{Errno.value}") if master_fd < 0
 
       if LibC.grantpt(master_fd) < 0
@@ -64,10 +92,40 @@ module AgeSh
         raise Error.new("unlockpt failed: #{Errno.value}")
       end
 
-      slave_path = String.new(LibC.ptsname(master_fd))
+      begin
+        slave_path = slave_name(master_fd)
+      rescue ex
+        LibC.close(master_fd)
+        raise ex
+      end
       Logger.debug("PTY allocated: master=#{master_fd} slave=#{slave_path}")
 
       {master_fd, slave_path}
+    end
+
+    {% if flag?(:linux) || flag?(:darwin) || flag?(:freebsd) %}
+      # ptsname_r writes into our own buffer, so two sessions allocating a PTY
+      # at the same time cannot read each other's path.
+      private def self.slave_name(master_fd : Int32) : String
+        buffer = Bytes.new(PTSNAME_BUFFER_SIZE)
+        error = LibC.ptsname_r(master_fd, buffer.to_unsafe, buffer.size)
+        raise Error.new("ptsname_r(#{master_fd}) failed: #{Errno.new(error)}") unless error == 0
+
+        checked_slave_path(master_fd, String.new(buffer.to_unsafe))
+      end
+    {% else %}
+      # OpenBSD only has ptsname, whose result is a per-process static buffer.
+      private def self.slave_name(master_fd : Int32) : String
+        name = LibC.ptsname(master_fd)
+        raise Error.new("ptsname(#{master_fd}) failed: #{Errno.value}") if name.null? || name.value == '\0'
+
+        checked_slave_path(master_fd, String.new(name))
+      end
+    {% end %}
+
+    private def self.checked_slave_path(master_fd : Int32, path : String) : String
+      raise Error.new("PTY #{master_fd} has an empty slave path") if path.empty?
+      path
     end
 
     def self.get_winsize(fd : Int32) : Winsize
@@ -77,10 +135,56 @@ module AgeSh
       ws
     end
 
-    def self.set_winsize(fd : Int32, rows : UInt32, cols : UInt32) : Nil
-      ws = Winsize.new(rows.to_u16, cols.to_u16)
+    # Wire and API sizes are UInt32 but a terminal dimension is a UInt16.
+    # Values above the range are clamped, never converted with a checked
+    # `to_u16`, so a client cannot make that conversion raise in the parent or
+    # in the forked child.
+    def self.clamp_dimension(value : UInt32) : UInt16
+      value > UInt16::MAX ? UInt16::MAX : value.to_u16
+    end
+
+    def self.set_winsize(fd : Int32, rows : UInt16, cols : UInt16) : Nil
+      ws = Winsize.new(rows, cols)
       ret = LibC.ioctl(fd, LibC::TIOCSWINSZ, pointerof(ws).as(Void*))
       raise Error.new("ioctl(TIOCSWINSZ) failed: #{Errno.value}") if ret < 0
+    end
+
+    # Applies an 8-byte window-resize payload (rows then cols, both big-endian
+    # UInt32) to a PTY. A shorter payload is ignored and out-of-range sizes are
+    # clamped: a resize is advisory, so a malformed frame must not end the
+    # session. Returns the applied size, or nil when the payload was ignored.
+    def self.apply_resize_payload(fd : Int32, payload : Bytes) : {UInt16, UInt16}?
+      return if payload.size < 8
+      rows = clamp_dimension(IO::ByteFormat::BigEndian.decode(UInt32, payload[0, 4]))
+      cols = clamp_dimension(IO::ByteFormat::BigEndian.decode(UInt32, payload[4, 4]))
+      set_winsize(fd, rows, cols)
+      {rows, cols}
+    end
+  end
+
+  module ChildFds
+    MAX_FD = 65_536
+
+    def self.max_open_fds : Int32
+      rlimit = uninitialized LibC::Rlimit
+      return MAX_FD unless LibC.getrlimit(LibC::RLIMIT_NOFILE, pointerof(rlimit)) == 0
+      rlimit.rlim_cur < MAX_FD ? rlimit.rlim_cur.to_i32 : MAX_FD
+    end
+
+    # Close every fd above 2 in a forked child. close_range is one syscall and
+    # only exists on Linux (glibc >= 2.34 / musl >= 1.2.3); where it is missing
+    # at compile time or fails at run time the bounded loop is the only path.
+    # Plain LibC calls only: this runs with the parent's GC after fork.
+    def self.close_inherited(max_fd : Int32) : Nil
+      {% if flag?(:linux) %}
+        return if LibC.close_range(3_u32, UInt32::MAX, 0) == 0
+      {% end %}
+
+      fd = 3
+      while fd <= max_fd
+        LibC.close(fd)
+        fd += 1
+      end
     end
   end
 end

@@ -47,5 +47,187 @@ describe AgeSh::CopyCLI do
       assert_equal "example.com", host
       assert_equal "bob", user
     end
+
+    it "reads a port from a host:port operand" do
+      host, port, _user, _identity = AgeSh::CopyCLI.parse_tunnel_args(["bob@example.com:2299"])
+      assert_equal "example.com", host
+      assert_equal 2299, port
+    end
+
+    it "unwraps a bracketed IPv6 host with a port" do
+      host, port, _user, _identity = AgeSh::CopyCLI.parse_tunnel_args(["[::1]:2299"])
+      assert_equal "::1", host
+      assert_equal 2299, port
+    end
+
+    it "rejects a host:port operand whose suffix is not a port" do
+      assert_raises(AgeSh::UsageError) do
+        AgeSh::CopyCLI.parse_tunnel_args(["example.com:http"])
+      end
+    end
+
+    it "rejects a second host operand instead of silently overriding the first" do
+      assert_raises(AgeSh::UsageError) do
+        AgeSh::CopyCLI.parse_tunnel_args(["first.example.com", "second.example.com"])
+      end
+    end
+
+    it "rejects a bad -p instead of falling back to the default port" do
+      ["abc", "0", "65536", ""].each do |value|
+        assert_raises(AgeSh::UsageError) do
+          AgeSh::CopyCLI.parse_tunnel_args(["-p", value, "example.com"])
+        end
+      end
+    end
+
+    it "rejects a trailing -p with no value" do
+      assert_raises(AgeSh::UsageError) { AgeSh::CopyCLI.parse_tunnel_args(["example.com", "-p"]) }
+    end
+
+    it "rejects a trailing -l or -i with no value" do
+      assert_raises(AgeSh::UsageError) { AgeSh::CopyCLI.parse_tunnel_args(["-l"]) }
+      assert_raises(AgeSh::UsageError) { AgeSh::CopyCLI.parse_tunnel_args(["-i"]) }
+    end
+  end
+
+  describe ".parse_direct_args port validation" do
+    it "keeps a valid -p" do
+      options = AgeSh::CopyCLI.parse_direct_args(["-p", "2202", "src", "host:dst"])
+      assert_equal 2202, options.port
+    end
+
+    it "rejects a bad -p instead of falling back to the default port" do
+      ["abc", "0", "65536", ""].each do |value|
+        assert_raises(AgeSh::UsageError) do
+          AgeSh::CopyCLI.parse_direct_args(["-p", value, "src", "host:dst"])
+        end
+      end
+    end
+
+    it "rejects a trailing -p with no value" do
+      assert_raises(AgeSh::UsageError) { AgeSh::CopyCLI.parse_direct_args(["src", "host:dst", "-p"]) }
+    end
+  end
+
+  describe ".split_remote_command" do
+    it "splits the command line at the first bare --" do
+      head, remote = AgeSh::CopyCLI.split_remote_command(
+        ["-l", "bob", "host", "--", "rsync", "--debug"])
+
+      assert_equal ["-l", "bob", "host"], head
+      assert_equal ["rsync", "--debug"], remote
+    end
+
+    it "reports no remote command when there is no --" do
+      head, remote = AgeSh::CopyCLI.split_remote_command(["src", "host:dst"])
+
+      assert_equal ["src", "host:dst"], head
+      assert_nil remote
+    end
+  end
+
+  describe ".tunnel_invocation" do
+    it "recognises rsync's --rsh invocation" do
+      head, remote = AgeSh::CopyCLI.split_remote_command(
+        ["-l", "bob", "-p", "2222", "host", "rsync", "--server", "--sender", "."])
+      invocation = AgeSh::CopyCLI.tunnel_invocation(head, remote)
+
+      assert_equal ["-l", "bob", "-p", "2222", "host"], invocation.try(&.flags)
+      assert_equal ["rsync", "--server", "--sender", "."], invocation.try(&.command)
+    end
+
+    it "recognises an explicit -- tunnel" do
+      head, remote = AgeSh::CopyCLI.split_remote_command(
+        ["-l", "bob", "host", "--", "rsync", "--server", ".", "/tmp/a b"])
+      invocation = AgeSh::CopyCLI.tunnel_invocation(head, remote)
+
+      assert_equal ["-l", "bob", "host"], invocation.try(&.flags)
+      assert_equal ["rsync", "--server", ".", "/tmp/a b"], invocation.try(&.command)
+    end
+
+    it "keeps a trailing flag out of tunnel mode" do
+      head, remote = AgeSh::CopyCLI.split_remote_command(["src", "host:dst", "-v"])
+
+      assert_nil AgeSh::CopyCLI.tunnel_invocation(head, remote)
+    end
+
+    it "keeps a colon inside the remote path out of tunnel mode" do
+      head, remote = AgeSh::CopyCLI.split_remote_command(["src", "host:/tmp/a:b"])
+
+      assert_nil AgeSh::CopyCLI.tunnel_invocation(head, remote)
+    end
+
+    it "keeps a destination without a colon out of tunnel mode" do
+      head, remote = AgeSh::CopyCLI.split_remote_command(["src", "dst"])
+
+      assert_nil AgeSh::CopyCLI.tunnel_invocation(head, remote)
+    end
+
+    it "does not treat an ssh-style command that rsync did not start as a tunnel" do
+      head, remote = AgeSh::CopyCLI.split_remote_command(["host", "uptime"])
+
+      assert_nil AgeSh::CopyCLI.tunnel_invocation(head, remote)
+    end
+  end
+
+  describe ".rsh_quote" do
+    it "wraps a plain word in single quotes" do
+      assert_equal "'/usr/bin/age-cp'", AgeSh::CopyCLI.rsh_quote("/usr/bin/age-cp")
+    end
+
+    it "keeps a path with spaces one word" do
+      assert_equal "'/home/a b/age-cp'", AgeSh::CopyCLI.rsh_quote("/home/a b/age-cp")
+    end
+
+    it "escapes an embedded single quote" do
+      assert_equal "'/home/o'\\''brien/age-cp'", AgeSh::CopyCLI.rsh_quote("/home/o'brien/age-cp")
+    end
+  end
+
+  describe ".split_direct_destination" do
+    it "splits user, host and path" do
+      destination = AgeSh::CopyCLI.split_direct_destination("bob", "user@host:/tmp/dst")
+
+      assert_equal "user", destination.try(&.username)
+      assert_equal "host", destination.try(&.host)
+      assert_equal "/tmp/dst", destination.try(&.remote_path)
+    end
+
+    it "keeps the default user when the destination has none" do
+      destination = AgeSh::CopyCLI.split_direct_destination("bob", "host:/tmp/dst")
+
+      assert_equal "bob", destination.try(&.username)
+      assert_equal "host", destination.try(&.host)
+      assert_equal "/tmp/dst", destination.try(&.remote_path)
+    end
+
+    it "keeps an @ inside the path" do
+      destination = AgeSh::CopyCLI.split_direct_destination("bob", "host:/tmp/a@b")
+
+      assert_equal "bob", destination.try(&.username)
+      assert_equal "host", destination.try(&.host)
+      assert_equal "/tmp/a@b", destination.try(&.remote_path)
+    end
+
+    it "keeps a colon inside the path" do
+      destination = AgeSh::CopyCLI.split_direct_destination("bob", "host:/tmp/a:b")
+
+      assert_equal "host", destination.try(&.host)
+      assert_equal "/tmp/a:b", destination.try(&.remote_path)
+    end
+
+    it "unwraps a bracketed IPv6 host" do
+      destination = AgeSh::CopyCLI.split_direct_destination("bob", "bob@[::1]:/tmp/dst")
+
+      assert_equal "bob", destination.try(&.username)
+      assert_equal "::1", destination.try(&.host)
+      assert_equal "/tmp/dst", destination.try(&.remote_path)
+    end
+
+    it "returns nil when the destination has no host:path split" do
+      assert_nil AgeSh::CopyCLI.split_direct_destination("bob", "dst")
+      assert_nil AgeSh::CopyCLI.split_direct_destination("bob", "/tmp/dst")
+      assert_nil AgeSh::CopyCLI.split_direct_destination("bob", ":dst")
+    end
   end
 end

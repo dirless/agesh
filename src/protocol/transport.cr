@@ -5,7 +5,7 @@ module AgeSh
   #
   # Each direction (send/recv) uses a unique key derived via HKDF from the
   # transport key, with a 4-byte counter in the last 4 bytes of a 12-byte nonce.
-  # This gives 2^32 records per direction (256 TiB at 64 KiB per record).
+  # This gives 2^32 - 1 records per direction (256 TiB at 64 KiB per record).
   module Transport
     NONCE_SIZE = 12
     TAG_SIZE   = 16 # Poly1305 tag
@@ -37,7 +37,11 @@ module AgeSh
       # Encrypt a payload. Returns ciphertext + tag.
       def encrypt(payload : Bytes) : Bytes
         nonce = next_nonce
-        Age::ChaCha20Poly1305.encrypt(@key, nonce, payload)
+        begin
+          Age::ChaCha20Poly1305.encrypt(@key, nonce, payload)
+        rescue ex : Age::Error
+          raise Error.new(ex.message)
+        end
       end
 
       # Encrypt `payload` into `dst`, which must hold payload.size + TAG_SIZE

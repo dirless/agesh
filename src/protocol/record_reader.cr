@@ -10,18 +10,30 @@ module AgeSh
 
     # Reads the next record into `dst`, which must hold a whole plaintext
     # record (tag byte included), and returns {tag, payload}. The payload is a
-    # slice of `dst` and stays valid until the next call. Returns nil at EOF,
-    # and for a length of zero or above MAX_RECORD_SIZE, which the peer never
-    # sends and which the data channel treats as the end of the stream.
+    # slice of `dst` and stays valid until the next call.
+    #
+    # Returns nil only for a clean EOF: the stream ends before any byte of a
+    # new frame header arrives. A partially read header, a partially read
+    # record, a zero length and a length above MAX_RECORD_SIZE all raise
+    # `Error`, so a truncated or desynchronized stream is never mistaken for a
+    # clean end of the session.
     def next(dst : Bytes) : {UInt8, Bytes}?
       header = @ciphertext[0, Framer::FRAME_HEADER_SIZE]
-      return unless Framer.read_exact(@io, header)
+      header_size = Framer.read_upto(@io, header)
+      return if header_size == 0
+      if header_size < Framer::FRAME_HEADER_SIZE
+        raise Error.new("Truncated frame header: #{header_size} of #{Framer::FRAME_HEADER_SIZE} bytes")
+      end
 
-      length = IO::ByteFormat::BigEndian.decode(UInt32, header)
-      return if length == 0 || length > Constants::MAX_RECORD_SIZE
+      length = IO::ByteFormat::BigEndian.decode(UInt32, header).to_i32
+      raise Error.new("Invalid frame length: 0") if length == 0
+      if length > Constants::MAX_RECORD_SIZE
+        raise Error.new("Frame too large: #{length} > #{Constants::MAX_RECORD_SIZE}")
+      end
 
       record = @ciphertext[0, length]
-      return unless Framer.read_exact(@io, record)
+      record_size = Framer.read_upto(@io, record)
+      raise Error.new("Truncated frame: #{record_size} of #{length} bytes") if record_size < length
 
       @transport.recv_record(record, dst)
     end

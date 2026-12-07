@@ -7,20 +7,29 @@ module AgeSh
       @@saved_termios : LibC::Termios = LibC::Termios.new
       @@termios_saved : Bool = false
 
+      # Signals that would otherwise kill the client with the terminal in raw
+      # mode. Process.on_terminate leaves SIGQUIT out and reports no exit
+      # status, so the signals are trapped here instead.
+      TRAPPED_SIGNALS = [Signal::TERM, Signal::HUP, Signal::INT, Signal::QUIT] of Signal
+
       # Save current terminal state and enter raw mode.
       # Yields to the block, then restores the terminal on exit.
-      # Also installs SIGTERM/SIGHUP handlers so the terminal is always restored.
+      # Also traps TERM/HUP/INT/QUIT so the terminal is always restored.
       def self.raw(&)
         original = LibC::Termios.new
         if LibC.tcgetattr(0, pointerof(original)) != 0
           raise Error.new("Failed to get terminal attributes")
         end
 
-        # Enter raw mode
+        # Enter raw mode: cfmakeraw's flag clearing, so no control character
+        # (^C, ^V/LNEXT, ^O/VDISCARD, ^S) is eaten by the local line discipline.
         raw = original
-        raw.c_lflag &= ~(LibC::ICANON | LibC::ECHO | LibC::ISIG)
-        raw.c_iflag &= ~(LibC::ICRNL | LibC::IXON)
+        raw.c_iflag &= ~(LibC::IGNBRK | LibC::BRKINT | LibC::PARMRK | LibC::ISTRIP |
+                         LibC::INLCR | LibC::IGNCR | LibC::ICRNL | LibC::IXON)
         raw.c_oflag &= ~LibC::OPOST
+        raw.c_lflag &= ~(LibC::ECHO | LibC::ECHONL | LibC::ICANON | LibC::ISIG | LibC::IEXTEN)
+        raw.c_cflag &= ~(LibC::CSIZE | LibC::PARENB)
+        raw.c_cflag |= LibC::CS8
         raw.c_cc[LibC::VMIN] = 1
         raw.c_cc[LibC::VTIME] = 0
 
@@ -34,9 +43,7 @@ module AgeSh
         # Get initial window size
         update_winsize
 
-        # Restore terminal on a termination request (SIGTERM, and SIGHUP from a
-        # dropped connection) so the shell isn't left in raw mode.
-        Process.on_terminate { restore; LibC._exit(0) }
+        trap_termination_signals
 
         begin
           yield
@@ -45,6 +52,25 @@ module AgeSh
           Signal::TERM.reset
           Signal::HUP.reset
           Signal::INT.reset
+          Signal::QUIT.reset
+        end
+      end
+
+      # Exit status the shell reports for a process killed by `signal_number`.
+      def self.signal_exit_code(signal_number : Int32) : Int32
+        128 + signal_number
+      end
+
+      # A signal that would otherwise kill the client while the terminal is in
+      # raw mode: put the terminal back, then report the conventional status.
+      private def self.terminate(signal : Signal) : NoReturn
+        restore
+        LibC._exit(signal_exit_code(signal.value))
+      end
+
+      private def self.trap_termination_signals : Nil
+        TRAPPED_SIGNALS.each do |signal|
+          signal.trap { terminate(signal) }
         end
       end
 

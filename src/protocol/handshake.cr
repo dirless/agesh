@@ -4,14 +4,15 @@ module AgeSh
   # Handles the initial version exchange and X25519 key exchange.
   # After this, both sides have a Transport::Session ready for encrypted communication.
   module Handshake
-    # Perform the client-side handshake. Returns {server_ephemeral_pub, transport_session}.
-    def self.client(io : IO) : {Bytes, Transport::Session}
+    # Perform the client-side handshake.
+    # Returns {client_ephemeral_pub, server_ephemeral_pub, transport_session}.
+    def self.client(io : IO) : {Bytes, Bytes, Transport::Session}
       # Send version
       Framer.write_message(io, Messages.write_version)
 
       # Read server version ack
       data = Framer.read_message(io)
-      version, _ = Messages.read_version(data)
+      version = Messages.read_version(data)
       raise Error.new("Unsupported server version: #{version}") unless version == Constants::PROTOCOL_VERSION
 
       # Generate ephemeral keypair
@@ -31,14 +32,15 @@ module AgeSh
 
       Logger.debug("Client handshake complete")
 
-      {server_pub, transport_session}
+      {ephem_pub, server_pub, transport_session}
     end
 
-    # Perform the server-side handshake. Returns {client_ephemeral_pub, transport_session}.
-    def self.server(io : IO) : {Bytes, Transport::Session}
+    # Perform the server-side handshake.
+    # Returns {client_ephemeral_pub, server_ephemeral_pub, transport_session}.
+    def self.server(io : IO) : {Bytes, Bytes, Transport::Session}
       # Read client version
       data = Framer.read_message(io)
-      version, _ = Messages.read_version(data)
+      version = Messages.read_version(data)
       raise Error.new("Unsupported client version: #{version}") unless version == Constants::PROTOCOL_VERSION
 
       # Send version ack
@@ -61,7 +63,7 @@ module AgeSh
 
       Logger.debug("Server handshake complete")
 
-      {client_pub, transport_session}
+      {client_pub, ephem_pub, transport_session}
     end
   end
 end

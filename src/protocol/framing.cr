@@ -2,7 +2,8 @@ module AgeSh
   # Length-prefixed message framing: [4 bytes big-endian length][payload].
   #
   # Used for pre-session protocol messages (raise on error) and the data
-  # channel proxy (return bool for clean EOF handling).
+  # channel (report how many bytes a read produced, so a clean EOF can be told
+  # from a truncated frame).
   module Framer
     FRAME_HEADER_SIZE = 4
 
@@ -25,10 +26,13 @@ module AgeSh
     end
 
     # Encodes the length prefix in front of a record already sitting in `buffer`
-    # and returns the whole frame as one slice, so that it can go to the wire in
-    # a single write. `buffer` must have FRAME_HEADER_SIZE bytes of room before
-    # the record at offset 0. Nothing is copied.
+    # at offset FRAME_HEADER_SIZE and returns the whole frame as one slice, so
+    # that it can go to the wire in a single write. Nothing is copied. Raises
+    # `Error` when the record does not fit in `buffer`.
     def self.frame(buffer : Bytes, payload_size : Int32) : Bytes
+      if payload_size < 0 || payload_size > buffer.size - FRAME_HEADER_SIZE
+        raise Error.new("Frame does not fit buffer: #{payload_size} bytes with #{buffer.size - FRAME_HEADER_SIZE} available")
+      end
       frame = buffer[0, FRAME_HEADER_SIZE + payload_size]
       IO::ByteFormat::BigEndian.encode(payload_size.to_u32, frame[0, FRAME_HEADER_SIZE])
       frame
@@ -53,16 +57,25 @@ module AgeSh
       io.flush
     end
 
-    # Read exactly `buf.size` bytes, returning false on EOF (true on success).
-    # Used by the data channel proxy.
-    def self.read_exact(io : IO, buf : Bytes) : Bool
+    # Reads until `buf` is full or the stream ends and returns how many bytes
+    # it read. Zero means the stream ended before any byte of a new read
+    # arrived, which is a clean EOF; a positive count below `buf.size` means it
+    # ended part-way through. It loops because a socket read may return short.
+    def self.read_upto(io : IO, buf : Bytes) : Int32
       offset = 0
       while offset < buf.size
         count = io.read(buf[offset, buf.size - offset])
-        return false if count.nil? || count == 0
+        break if count.nil? || count == 0
         offset += count
       end
-      true
+      offset
+    end
+
+    # Reads exactly `buf.size` bytes, returning false when the stream ended
+    # first (true on success). Used where a short read and a clean EOF are both
+    # failures; `read_upto` is the primitive that tells them apart.
+    def self.read_exact(io : IO, buf : Bytes) : Bool
+      read_upto(io, buf) == buf.size
     end
   end
 end

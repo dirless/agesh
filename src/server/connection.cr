@@ -3,22 +3,25 @@ module AgeSh
     # Handles a single client connection through the full protocol:
     # handshake -> auth -> session setup -> data channel proxy.
     class Connection
+      # How long a session may take to go away once it has been told to.
+      TEARDOWN_GRACE = 2.seconds
+
       def initialize(@socket : TCPSocket, @config : Config)
       end
 
       def run : Nil
         # Phase 1: Handshake
-        _, transport = Handshake.server(@socket)
+        client_pub, server_pub, transport = Handshake.server(@socket)
+        transcript = Crypto::Transcript.digest(client_pub, server_pub)
 
         # Phase 2: Authentication
         key_resolver = Proc(String, String?).new do |uname|
           info = UserInfo.lookup(uname)
-          next "" unless info
-          if home = info.home
-            File.join(home, Constants::AUTHORIZED_KEYS_DIR, Constants::AUTHORIZED_KEYS_FILE)
-          end
+          home = info.try(&.home)
+          next unless home
+          File.join(home, Constants::AUTHORIZED_KEYS_DIR, Constants::AUTHORIZED_KEYS_FILE)
         end
-        username = Authentication.server(transport, @socket, key_resolver)
+        username = Authentication.server(transport, @socket, transcript, key_resolver)
 
         # Look up the user
         user_info = UserInfo.lookup(username)
@@ -29,6 +32,10 @@ module AgeSh
         _, setup_data = transport.recv_record(encrypted_setup)
 
         msg_type = setup_data[0]?
+
+        # The pre-session protocol is over, so the read deadline set by the
+        # caller must not outlive it: an idle session reads nothing for hours.
+        @socket.read_timeout = nil
 
         case msg_type
         when Constants::MSG_SESSION_SETUP
@@ -51,25 +58,52 @@ module AgeSh
         username : String,
         setup_data : Bytes,
       ) : Nil
-        term_type, rows, cols, env = Messages.read_session_setup(setup_data)
-
-        # Confirm readiness
         channel = DataChannel.new(transport, @socket)
-        ready = Messages.write_session_ready(true)
-        channel.send_frame(Constants::TAG_DATA, ready)
 
-        # Allocate PTY and spawn shell
-        master_fd, slave_path = PTY.allocate
+        # A malformed setup is refused over the protocol instead of being
+        # raised: the client is waiting for a ready and would only see EOF.
+        term_type, rows, cols, env = begin
+          Messages.read_session_setup(setup_data)
+        rescue ex : Error
+          ready = Messages.write_session_ready(false, ex.message || "Malformed session setup")
+          channel.send_frame(Constants::TAG_DATA, ready) rescue nil
+          Logger.info("Session rejected: malformed setup for user=#{username}")
+          return
+        end
+
+        rows16 = PTY.clamp_dimension(rows)
+        cols16 = PTY.clamp_dimension(cols)
+
+        master_fd = -1
         begin
+          master_fd, slave_path = PTY.allocate
           child_pid = UserSession.spawn_with_master(
-            master_fd, slave_path, user_info, term_type, rows, cols, env
+            master_fd, slave_path, user_info, term_type, rows16.to_u32, cols16.to_u32, env
           )
         rescue ex
-          LibC.close(master_fd) rescue nil
+          LibC.close(master_fd) if master_fd >= 0
+          ready = Messages.write_session_ready(false, "Failed to start shell: #{ex.message}")
+          channel.send_frame(Constants::TAG_DATA, ready) rescue nil
           raise ex
         end
 
-        Logger.info("Session started: user=#{username} pid=#{child_pid} term=#{term_type} #{rows}x#{cols}")
+        # The shell is running now, which is the first moment the client can be
+        # told the session is ready. Saying so before the spawn would turn a
+        # spawn failure into an immediate EOF on the client.
+        begin
+          ready = Messages.write_session_ready(true)
+          channel.send_frame(Constants::TAG_DATA, ready)
+        rescue
+          # The client is already gone. Nobody will ever read this PTY, so the
+          # shell has to be killed and the master released here: proxy/2 has not
+          # started yet and its ensure is the only other place that does it.
+          LibC.close(master_fd) rescue nil
+          ExecTeardown.terminate_child(child_pid, TEARDOWN_GRACE)
+          Logger.info("Session aborted before it started: user=#{username} pid=#{child_pid}")
+          return
+        end
+
+        Logger.info("Session started: user=#{username} pid=#{child_pid} term=#{term_type} #{rows16}x#{cols16}")
 
         pty_io = IO::FileDescriptor.new(master_fd)
         # Keystrokes are a few bytes at a time: buffered writes would sit in the
@@ -85,24 +119,56 @@ module AgeSh
         username : String,
         setup_data : Bytes,
       ) : Nil
-        command, env = Messages.read_exec_setup(setup_data)
+        channel = DataChannel.new(transport, @socket)
 
-        # Check if the command exists before replying
-        cmd_name = command.split(' ', 2)[0]?
-        if cmd_name && !ExecSession.command_exists?(cmd_name)
+        # A malformed setup, including an empty argv, is refused over the
+        # protocol instead of being raised: the client is waiting for a ready.
+        argv, env = begin
+          Messages.read_exec_setup(setup_data)
+        rescue ex : Error
+          ready = Messages.write_session_ready(false, ex.message || "Malformed exec setup")
+          channel.send_frame(Constants::TAG_DATA, ready)
+          Logger.info("Exec rejected: malformed setup for user=#{username}")
+          return
+        end
+
+        # Check the program the argv actually names, before replying. The check
+        # runs as the server but the program runs as this user, so it only
+        # requires the file to exist and be executable for somebody.
+        cmd_name = argv[0]
+        unless ExecSession.command_exists?(cmd_name, env["PATH"]?)
           ready = Messages.write_session_ready(false, "#{cmd_name}: command not found")
-          DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
+          channel.send_frame(Constants::TAG_DATA, ready)
           Logger.info("Exec rejected: #{cmd_name} not found for user=#{username}")
           return
         end
 
-        # Confirm readiness
-        channel = DataChannel.new(transport, @socket)
-        ready = Messages.write_session_ready(true)
-        channel.send_frame(Constants::TAG_DATA, ready)
+        begin
+          exec_result = ExecSession.spawn_with_pipes(argv, user_info, env)
+        rescue ex
+          ready = Messages.write_session_ready(false, ex.message || "Failed to start command")
+          channel.send_frame(Constants::TAG_DATA, ready) rescue nil
+          Logger.info("Exec failed: user=#{username} error=#{ex.message}")
+          return
+        end
 
-        exec_result = ExecSession.spawn_with_pipes(command, user_info, env)
-        Logger.info("Exec started: user=#{username} pid=#{exec_result.child_pid} cmd=#{command}")
+        # Only a successful spawn may be reported as ready.
+        begin
+          ready = Messages.write_session_ready(true)
+          channel.send_frame(Constants::TAG_DATA, ready)
+        rescue
+          # The client is gone before it could be told the session started, so
+          # nothing will ever drive these pipes: close them and reap the command
+          # here, since exec_proxy, which owns the fds, has not been entered.
+          LibC.close(exec_result.stdin_fd) rescue nil
+          LibC.close(exec_result.stdout_fd) rescue nil
+          LibC.close(exec_result.stderr_fd) rescue nil
+          ExecTeardown.terminate_child(exec_result.child_pid, TEARDOWN_GRACE)
+          Logger.info("Exec aborted before it started: user=#{username} pid=#{exec_result.child_pid}")
+          return
+        end
+
+        Logger.info("Exec started: user=#{username} pid=#{exec_result.child_pid} cmd=#{argv.join(' ')}")
 
         exec_proxy(channel, transport, @socket, exec_result)
       end
@@ -140,23 +206,28 @@ module AgeSh
           loop do
             break unless read_socket_record(reader, dst, pty_io, master_fd)
           end
-        rescue IO::Error
+        rescue ex
+          Logger.debug("Socket->PTY fiber error: #{ex.message}")
         ensure
           done.send(nil) rescue nil
         end
 
         # When either direction stops, tear the session down instead of returning
-        # with a fiber still using the PTY: closing pty_io stops the PTY reader and
-        # the socket's read side stops the other fiber, so both are joined before
-        # the fds are released and possibly reused by the next connection.
+        # with a fiber still using the PTY. Closing both ends is what unblocks the
+        # other fiber: closing the PTY stops the reader, and closing the whole
+        # socket (not just its read side) is what fails a write parked inside
+        # Framer.write_frame. With only close_read that write never returns, so
+        # the second wait below would hang and the fds would leak.
         done.receive
-        pty_io.close
-        socket.close_read rescue nil
-        done.receive
+        pty_io.close rescue nil
+        socket.close rescue nil
+        unless ExecTeardown.receive_within(done, TEARDOWN_GRACE)
+          Logger.debug("Proxy fiber did not stop within the teardown grace")
+        end
         Logger.debug("Proxy loop ended")
       ensure
         pty_io.try(&.close) rescue nil
-        UserSession.wait(child_pid) rescue nil
+        ExecTeardown.terminate_child(child_pid, TEARDOWN_GRACE)
       end
 
       # Proxy for exec sessions (pipes, no PTY, no window resize).
@@ -164,8 +235,9 @@ module AgeSh
       #
       # Flow: Fiber 2 closes child stdin when the client sends TAG_SESSION_END (EOF),
       # which lets the child finish and close its stdout/stderr. The stdout and stderr
-      # fibers then read EOF and each signal done. Once both have drained, we send the
-      # exit code. stdout (TAG_DATA) carries the binary protocol stream and stderr
+      # fibers then read EOF and each signal done. The child is reaped on its own
+      # fiber, and the exit code goes out once the pumps have drained and the child
+      # has exited. stdout (TAG_DATA) carries the binary protocol stream and stderr
       # (TAG_STDERR) is forwarded separately so it can't corrupt that stream.
       private def exec_proxy(
         channel : DataChannel,
@@ -196,18 +268,25 @@ module AgeSh
         # On TAG_SESSION_END or error, closes child stdin so the child gets EOF.
         pump_input(transport, socket, stdin_io)
 
-        # Block until both stdout and stderr are fully drained. The stdin pump is
-        # not joined: a command can exit while the client still has data to send,
-        # and closing the IO below is what stops its next write. Every fiber here
-        # works through IO objects this method owns (and closes), so a pump that
-        # outlives the connection can never close an fd number the OS handed to
-        # the next connection.
-        2.times { done.receive }
+        # Reap the child on its own fiber so its exit can end the teardown even
+        # while a pump is still parked on a pipe that a grandchild inherited.
+        exited = Channel(Int32?).new(1)
+        spawn do
+          exited.send(UserSession.wait(exec_result.child_pid))
+        rescue ex
+          Logger.debug("Exec wait fiber error: #{ex.message}")
+          exited.send(nil)
+        end
+
+        status = ExecTeardown.await_exec_end(done, exited, exec_result.child_pid, grace: TEARDOWN_GRACE)
         Logger.debug("Exec proxy loop ended")
       ensure
+        # Closing a pump's IO is what stops one that had to be abandoned: the
+        # read wakes with IO::Error, so no pump can keep using an fd number the
+        # next connection may have been given.
         stdout_io.try(&.close) rescue nil
         stderr_io.try(&.close) rescue nil
-        status = UserSession.wait(exec_result.child_pid) rescue nil
+        stdin_io.try(&.close) rescue nil
         report_exit_code(status, send_locked)
       end
 
@@ -231,12 +310,13 @@ module AgeSh
 
       private def pump_input(transport, socket : TCPSocket, stdin_io : IO::FileDescriptor) : Nil
         spawn do
-          ciphertext = Bytes.new(Constants::MAX_RECORD_SIZE)
-          fill = ->(buffer : Bytes) { read_exec_socket_payload(transport, socket, ciphertext, buffer) }
+          reader = RecordReader.new(transport, socket)
+          fill = ->(buffer : Bytes) { read_exec_socket_payload(reader, buffer) }
           Pipeline.run_filled(fill) do |chunk|
             stdin_io.write(chunk)
           end
-        rescue IO::Error
+        rescue ex
+          Logger.debug("Exec stdin pump error: #{ex.message}")
         ensure
           # The pump owns this IO: closing it here is what gives the child EOF.
           stdin_io.close rescue nil
@@ -269,7 +349,7 @@ module AgeSh
         when Constants::TAG_DATA
           pty_io.write(payload)
         when Constants::TAG_WINDOW_RESIZE
-          handle_resize(payload, master_fd)
+          handle_resize(payload, master_fd) unless pty_io.closed?
         when Constants::TAG_SESSION_END
           return false
         else
@@ -278,42 +358,37 @@ module AgeSh
         true
       end
 
-      # Read one decrypted exec data record into `dst`, returning its payload as
-      # a slice of `dst`, or nil on EOF or session end. `ciphertext` holds the
-      # wire record and must be MAX_RECORD_SIZE bytes; `dst` must hold a whole
-      # plaintext record, tag byte included.
-      private def read_exec_socket_payload(
-        transport,
-        io : IO,
-        ciphertext : Bytes,
-        dst : Bytes,
-      ) : Bytes?
-        return unless Framer.read_exact(io, ciphertext[0, 4])
-        length = IO::ByteFormat::BigEndian.decode(UInt32, ciphertext[0, 4])
-        return if length == 0 || length > Constants::MAX_RECORD_SIZE
+      # Reads decrypted exec data records into `dst` (a whole plaintext record)
+      # and returns the next payload, or nil at session end. A clean EOF from
+      # the client ends the stream too; a truncated or failed record raises
+      # `Error`, which the pump logs and treats as the end. A record carrying
+      # any other tag is logged and skipped, never handed on as an empty chunk.
+      private def read_exec_socket_payload(reader : RecordReader, dst : Bytes) : Bytes?
+        loop do
+          record = reader.next(dst)
+          return unless record
+          tag, payload = record
 
-        record = ciphertext[0, length]
-        return unless Framer.read_exact(io, record)
-
-        tag, payload = transport.recv_record(record, dst)
-
-        case tag
-        when Constants::TAG_DATA
-          payload
-        when Constants::TAG_SESSION_END
-          nil
-        else
-          Logger.warn("Unknown data channel tag in exec mode: #{tag}")
-          dst[0, 0]
+          case tag
+          when Constants::TAG_DATA
+            return payload
+          when Constants::TAG_SESSION_END
+            return
+          else
+            Logger.warn("Unknown data channel tag in exec mode: #{tag}")
+          end
         end
       end
 
+      # Applies a resize frame. A short payload and values outside the UInt16
+      # range are ignored or clamped: a resize is advisory, so a malformed
+      # frame must not end the session.
       private def handle_resize(payload : Bytes, master_fd : Int32) : Nil
-        raise Error.new("Resize payload too small") if payload.size < 8
-        rows = IO::ByteFormat::BigEndian.decode(UInt32, payload[0, 4])
-        cols = IO::ByteFormat::BigEndian.decode(UInt32, payload[4, 4])
-        PTY.set_winsize(master_fd, rows, cols)
-        Logger.debug("Window resize: #{rows}x#{cols}")
+        size = PTY.apply_resize_payload(master_fd, payload)
+        return unless size
+        Logger.debug("Window resize: #{size[0]}x#{size[1]}")
+      rescue ex : Error
+        Logger.debug("Ignoring failed window resize: #{ex.message}")
       end
     end
   end

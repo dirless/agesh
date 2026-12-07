@@ -1,19 +1,41 @@
 require "../support/minitest_helper"
 
 describe AgeSh::Crypto::AuthWrap do
-  it "wraps and unwraps a challenge" do
+  it "wraps and unwraps the challenge and transcript payload" do
     keypair = Age.keygen
-    challenge = Random::Secure.random_bytes(32)
+    payload = Random::Secure.random_bytes(AgeSh::Constants::CHALLENGE_SIZE + AgeSh::Crypto::Transcript::DIGEST_SIZE)
 
     _, recipient_pub_bytes = Age::Bech32.decode(keypair.public_key.value)
     _, secret_key_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
 
-    ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(challenge, recipient_pub_bytes)
+    ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(payload, recipient_pub_bytes)
     assert_equal 32, ephem_pub.size
-    assert_equal 48, wrapped.size # 32 + 16 tag
+    assert_equal 64 + 16, wrapped.size # payload + tag
 
     recovered = AgeSh::Crypto::AuthWrap.unwrap(ephem_pub, wrapped, secret_key_bytes, recipient_pub_bytes)
-    assert_equal challenge, recovered
+    assert_equal payload, recovered
+  end
+
+  it "wraps payloads of any length" do
+    keypair = Age.keygen
+    _, recipient_pub_bytes = Age::Bech32.decode(keypair.public_key.value)
+    _, secret_key_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
+
+    [1, 32, 100].each do |size|
+      payload = Random::Secure.random_bytes(size)
+      ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(payload, recipient_pub_bytes)
+      assert_equal size + 16, wrapped.size
+      assert_equal payload, AgeSh::Crypto::AuthWrap.unwrap(ephem_pub, wrapped, secret_key_bytes, recipient_pub_bytes)
+    end
+  end
+
+  it "rejects an empty payload" do
+    keypair = Age.keygen
+    _, recipient_pub_bytes = Age::Bech32.decode(keypair.public_key.value)
+
+    assert_raises(AgeSh::Error) do
+      AgeSh::Crypto::AuthWrap.wrap(Bytes.new(0), recipient_pub_bytes)
+    end
   end
 
   it "fails to unwrap with wrong secret key" do
@@ -27,8 +49,20 @@ describe AgeSh::Crypto::AuthWrap do
 
     ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(challenge, recipient_pub_bytes)
 
-    assert_raises(Age::Error) do
+    assert_raises(AgeSh::Error) do
       AgeSh::Crypto::AuthWrap.unwrap(ephem_pub, wrapped, wrong_sec_bytes, wrong_pub_bytes)
+    end
+  end
+
+  it "fails to unwrap a wrapped payload that is shorter than a tag" do
+    keypair = Age.keygen
+    _, recipient_pub_bytes = Age::Bech32.decode(keypair.public_key.value)
+    _, secret_key_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
+
+    ephem_pub, _ = AgeSh::Crypto::AuthWrap.wrap(Random::Secure.random_bytes(32), recipient_pub_bytes)
+
+    assert_raises(AgeSh::Error) do
+      AgeSh::Crypto::AuthWrap.unwrap(ephem_pub, Bytes.new(16), secret_key_bytes, recipient_pub_bytes)
     end
   end
 
