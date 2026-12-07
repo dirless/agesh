@@ -108,8 +108,10 @@ module AgeSh
 
       # Fiber 2: socket -> stdout
       spawn do
+        reader = RecordReader.new(transport, socket)
+        dst = Bytes.new(Constants::MAX_RECORD_SIZE)
         loop do
-          if !read_socket_record(transport, socket, stdout)
+          if !read_socket_record(reader, dst, stdout)
             done.send(nil) rescue nil
             break
           end
@@ -132,16 +134,10 @@ module AgeSh
       Logger.debug("Proxy ended")
     end
 
-    private def self.read_socket_record(transport, socket : IO, stdout : IO::FileDescriptor) : Bool
-      len_buf = Bytes.new(4)
-      return false unless Framer.read_exact(socket, len_buf)
-      length = IO::ByteFormat::BigEndian.decode(UInt32, len_buf)
-      return false if length == 0 || length > Constants::MAX_RECORD_SIZE
-
-      record = Bytes.new(length)
-      return false unless Framer.read_exact(socket, record)
-
-      tag, payload = transport.recv_record(record)
+    private def self.read_socket_record(reader : RecordReader, dst : Bytes, stdout : IO::FileDescriptor) : Bool
+      record = reader.next(dst)
+      return false unless record
+      tag, payload = record
 
       case tag
       when Constants::TAG_DATA

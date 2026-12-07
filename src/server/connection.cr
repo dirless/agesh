@@ -71,6 +71,9 @@ module AgeSh
         Logger.info("Session started: user=#{username} pid=#{child_pid} term=#{term_type} #{rows}x#{cols}")
 
         pty_io = IO::FileDescriptor.new(master_fd)
+        # Keystrokes are a few bytes at a time: buffered writes would sit in the
+        # 8 KiB buffer and the shell would never see them.
+        pty_io.sync = true
         proxy(transport, @socket, pty_io, master_fd, child_pid)
       end
 
@@ -129,8 +132,10 @@ module AgeSh
 
         # Fiber 2: Socket -> PTY (client input)
         spawn do
+          reader = RecordReader.new(transport, socket)
+          dst = Bytes.new(Constants::MAX_RECORD_SIZE)
           loop do
-            break unless read_socket_record(transport, socket, pty_io, master_fd)
+            break unless read_socket_record(reader, dst, pty_io, master_fd)
           end
         rescue IO::Error
         ensure
@@ -252,20 +257,14 @@ module AgeSh
       end
 
       private def read_socket_record(
-        transport,
-        io : IO,
+        reader : RecordReader,
+        dst : Bytes,
         pty_io : IO::FileDescriptor,
         master_fd : Int32,
       ) : Bool
-        len_buf = Bytes.new(4)
-        return false unless Framer.read_exact(io, len_buf)
-        length = IO::ByteFormat::BigEndian.decode(UInt32, len_buf)
-        return false if length == 0 || length > Constants::MAX_RECORD_SIZE
-
-        record = Bytes.new(length)
-        return false unless Framer.read_exact(io, record)
-
-        tag, payload = transport.recv_record(record)
+        record = reader.next(dst)
+        return false unless record
+        tag, payload = record
 
         case tag
         when Constants::TAG_DATA
