@@ -69,4 +69,4 @@ git config core.hooksPath .githooks   # enable the ameba/warnings pre-commit gat
 
 ## License
 
-MIT
+Apache-2.0
