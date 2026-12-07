@@ -1,0 +1,134 @@
+require "socket"
+require "../support/minitest_helper"
+
+# A server/client transport pair: the data channel seals with the server
+# session and the client reads the records back.
+private def data_channel_transports
+  key = Random::Secure.random_bytes(32)
+  {
+    AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Server),
+    AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Client),
+  }
+end
+
+private def data_channel_dst
+  Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE)
+end
+
+# `Server::DataChannel` writes to a real TCPSocket, so the pair is a real TCP
+# connection over a loopback listener rather than a fake. The listener is closed
+# as soon as the connection is accepted, and both sockets at the end of the
+# block, so a side blocked on a read cannot hang the suite.
+private def with_tcp_pair(&block : (TCPSocket, TCPSocket ->)) : Nil
+  listener = TCPServer.new("127.0.0.1", 0)
+  client = TCPSocket.new("127.0.0.1", listener.local_address.port)
+  server = listener.accept
+  begin
+    block.call(server, client)
+  ensure
+    server.close rescue nil
+    client.close rescue nil
+    listener.close rescue nil
+  end
+end
+
+describe AgeSh::Server::DataChannel do
+  it "writes a framed record the client's reader decrypts" do
+    server_transport, client_transport = data_channel_transports
+
+    with_tcp_pair do |server_socket, client_socket|
+      channel = AgeSh::Server::DataChannel.new(server_transport, server_socket)
+      channel.send_frame(AgeSh::Constants::TAG_DATA, "terminal output".to_slice)
+
+      reader = AgeSh::RecordReader.new(client_transport, client_socket)
+      record = reader.next(data_channel_dst) || flunk "expected one record"
+      tag, payload = record
+
+      assert_equal AgeSh::Constants::TAG_DATA, tag
+      assert_equal "terminal output", String.new(payload)
+    end
+  end
+
+  it "seals a prefaced buffer without copying the tag out of it" do
+    server_transport, client_transport = data_channel_transports
+
+    with_tcp_pair do |server_socket, client_socket|
+      channel = AgeSh::Server::DataChannel.new(server_transport, server_socket)
+
+      framed = Bytes.new(1 + "command failed".bytesize)
+      framed[0] = AgeSh::Constants::TAG_STDERR
+      "command failed".to_slice.copy_to(framed[1, "command failed".bytesize])
+      channel.send_prefaced(framed)
+
+      reader = AgeSh::RecordReader.new(client_transport, client_socket)
+      record = reader.next(data_channel_dst) || flunk "expected one record"
+      tag, payload = record
+
+      assert_equal AgeSh::Constants::TAG_STDERR, tag
+      assert_equal "command failed", String.new(payload)
+    end
+  end
+
+  it "keeps the records in the order they were sent" do
+    server_transport, client_transport = data_channel_transports
+
+    with_tcp_pair do |server_socket, client_socket|
+      channel = AgeSh::Server::DataChannel.new(server_transport, server_socket)
+      channel.send_frame(AgeSh::Constants::TAG_DATA, "one".to_slice)
+      channel.send_frame(AgeSh::Constants::TAG_WINDOW_RESIZE, Bytes[0, 40, 0, 120])
+      channel.send_frame(AgeSh::Constants::TAG_EXIT_CODE, Bytes[7])
+
+      reader = AgeSh::RecordReader.new(client_transport, client_socket)
+
+      # A record sealed under the wrong nonce counter would not decrypt, so
+      # reading them in order is the check that the channel serialised them.
+      first = reader.next(data_channel_dst) || flunk "expected a data record"
+      tag, payload = first
+      assert_equal AgeSh::Constants::TAG_DATA, tag
+      assert_equal "one", String.new(payload)
+
+      second = reader.next(data_channel_dst) || flunk "expected a resize record"
+      tag, payload = second
+      assert_equal AgeSh::Constants::TAG_WINDOW_RESIZE, tag
+      assert_equal Bytes[0, 40, 0, 120], payload
+
+      third = reader.next(data_channel_dst) || flunk "expected an exit code record"
+      tag, payload = third
+      assert_equal AgeSh::Constants::TAG_EXIT_CODE, tag
+      assert_equal Bytes[7], payload
+    end
+  end
+
+  it "carries a payload far larger than one socket buffer write" do
+    server_transport, client_transport = data_channel_transports
+
+    with_tcp_pair do |server_socket, client_socket|
+      channel = AgeSh::Server::DataChannel.new(server_transport, server_socket)
+      body = "x" * 4096
+      # The peer reads in a fiber so a full socket buffer cannot block the
+      # writer before the record is complete.
+      read = Channel(Bytes).new(1)
+      spawn do
+        reader = AgeSh::RecordReader.new(client_transport, client_socket)
+        record = reader.next(data_channel_dst)
+        read.send(record ? record[1] : Bytes.new(0))
+      end
+
+      channel.send_frame(AgeSh::Constants::TAG_DATA, body.to_slice)
+
+      assert_equal body, String.new(read.receive)
+    end
+  end
+
+  it "raises for a payload that does not fit a record" do
+    server_transport, _client_transport = data_channel_transports
+
+    with_tcp_pair do |server_socket, _client_socket|
+      channel = AgeSh::Server::DataChannel.new(server_transport, server_socket)
+
+      assert_raises(AgeSh::Error) do
+        channel.send_frame(AgeSh::Constants::TAG_DATA, Bytes.new(AgeSh::Constants::MAX_PAYLOAD_SIZE + 1))
+      end
+    end
+  end
+end

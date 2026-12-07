@@ -20,6 +20,8 @@ targets:
     main: src/cli/client.cr
   agesh-server:
     main: src/cli/server.cr
+  age-cp:
+    main: src/cli/copy_main.cr
 
 development_dependencies:
   ameba:

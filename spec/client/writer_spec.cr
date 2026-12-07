@@ -1,0 +1,154 @@
+require "../support/minitest_helper"
+
+# A client/server transport pair: the writer seals with the client session and
+# the reader opens with the server one, exactly as the two ends of a proxy do.
+private def writer_transports
+  key = Random::Secure.random_bytes(32)
+  {
+    AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Client),
+    AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Server),
+  }
+end
+
+private def writer_dst
+  Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE)
+end
+
+describe AgeSh::Client::Writer do
+  it "writes a framed record the peer's reader decrypts" do
+    client, server = writer_transports
+    io = IO::Memory.new
+    writer = AgeSh::Client::Writer.new(client, io)
+
+    writer.send_frame(AgeSh::Constants::TAG_DATA, "hello world".to_slice)
+
+    io.rewind
+    reader = AgeSh::RecordReader.new(server, io)
+    record = reader.next(writer_dst) || flunk "expected one record"
+    tag, payload = record
+
+    assert_equal AgeSh::Constants::TAG_DATA, tag
+    assert_equal "hello world", String.new(payload)
+    # One send is one record: nothing is left behind in the stream.
+    assert_nil reader.next(writer_dst)
+  end
+
+  it "keeps the records in the order they were sent" do
+    client, server = writer_transports
+    io = IO::Memory.new
+    writer = AgeSh::Client::Writer.new(client, io)
+
+    %w[first second third].each do |payload|
+      writer.send_frame(AgeSh::Constants::TAG_DATA, payload.to_slice)
+    end
+
+    io.rewind
+    reader = AgeSh::RecordReader.new(server, io)
+    seen = [] of String
+    3.times do
+      # A record encrypted under the wrong nonce counter would fail to decrypt
+      # here, so reading them in order is the check that sends were serialised.
+      record = reader.next(writer_dst) || flunk "expected another record"
+      _tag, payload = record
+      seen << String.new(payload)
+    end
+
+    assert_equal ["first", "second", "third"], seen
+  end
+
+  it "seals a prefaced buffer without copying the tag out of it" do
+    client, server = writer_transports
+    io = IO::Memory.new
+    writer = AgeSh::Client::Writer.new(client, io)
+
+    framed = Bytes.new(1 + "bulk payload".bytesize)
+    framed[0] = AgeSh::Constants::TAG_STDERR
+    "bulk payload".to_slice.copy_to(framed[1, "bulk payload".bytesize])
+    writer.send_prefaced(framed)
+
+    io.rewind
+    reader = AgeSh::RecordReader.new(server, io)
+    record = reader.next(writer_dst) || flunk "expected one record"
+    tag, payload = record
+
+    assert_equal AgeSh::Constants::TAG_STDERR, tag
+    assert_equal "bulk payload", String.new(payload)
+  end
+
+  it "ends the session with an empty session-end record" do
+    client, server = writer_transports
+    io = IO::Memory.new
+    writer = AgeSh::Client::Writer.new(client, io)
+
+    writer.send_session_end
+
+    io.rewind
+    reader = AgeSh::RecordReader.new(server, io)
+    record = reader.next(writer_dst) || flunk "expected a session-end record"
+    tag, payload = record
+
+    assert_equal AgeSh::Constants::TAG_SESSION_END, tag
+    assert_equal 0, payload.size
+  end
+
+  it "swallows a session end that the dead socket cannot take" do
+    client, _server = writer_transports
+    io = IO::Memory.new
+    writer = AgeSh::Client::Writer.new(client, io)
+
+    # Best effort: a peer that already hung up must not turn the end of the
+    # session into an error.
+    io.close
+    writer.send_session_end
+  end
+
+  it "raises for a payload that does not fit a record and keeps writing afterwards" do
+    client, server = writer_transports
+    io = IO::Memory.new
+    writer = AgeSh::Client::Writer.new(client, io)
+
+    assert_raises(AgeSh::Error) do
+      writer.send_frame(AgeSh::Constants::TAG_DATA, Bytes.new(AgeSh::Constants::MAX_PAYLOAD_SIZE + 1))
+    end
+
+    # The failed send must leave the writer's mutex and the transport's counter
+    # usable, or the session would be broken by one oversized payload.
+    writer.send_frame(AgeSh::Constants::TAG_DATA, "still usable".to_slice)
+
+    io.rewind
+    reader = AgeSh::RecordReader.new(server, io)
+    record = reader.next(writer_dst) || flunk "expected one record"
+    _tag, payload = record
+    assert_equal "still usable", String.new(payload)
+  end
+
+  it "serialises writes from several fibers into intact records" do
+    client, server = writer_transports
+    io = IO::Memory.new
+    writer = AgeSh::Client::Writer.new(client, io)
+    sent = Channel(Nil).new(8)
+
+    8.times do |index|
+      payload = "fiber-#{index}"
+      spawn do
+        writer.send_frame(AgeSh::Constants::TAG_DATA, payload.to_slice)
+        sent.send(nil)
+      end
+    end
+    8.times { sent.receive }
+
+    io.rewind
+    reader = AgeSh::RecordReader.new(server, io)
+    seen = [] of String
+    8.times do
+      # Two fibers encrypting at once would interleave records and break every
+      # one after them, so all eight have to decrypt.
+      record = reader.next(writer_dst) || flunk "expected another record"
+      _tag, payload = record
+      seen << String.new(payload)
+    end
+
+    assert_equal 8, seen.size
+    assert_equal (0...8).map { |index| "fiber-#{index}" }.sort!, seen.sort
+  end
+end

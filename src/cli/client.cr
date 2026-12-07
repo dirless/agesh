@@ -33,7 +33,7 @@ module AgeSh
       end
 
       config = begin
-        parse_args(args)
+        Client::ArgParser.parse(args)
       rescue ex : UsageError
         STDERR.puts "Error: #{ex.message}"
         print_help(STDERR)
@@ -179,79 +179,6 @@ module AgeSh
       IO::ByteFormat::BigEndian.encode(rows, payload[0, 4])
       IO::ByteFormat::BigEndian.encode(cols, payload[4, 4])
       writer.send_frame(Constants::TAG_WINDOW_RESIZE, payload)
-    end
-
-    private def self.parse_args(args : Array(String)) : Client::Config
-      host = ""
-      port = Constants::DEFAULT_PORT
-      identity = File.expand_path(Constants::DEFAULT_IDENTITY_FILE, home: true)
-      known_hosts = Client::KnownHosts.default_path
-      username = ENV["USER"]? || raise UsageError.new("cannot determine username (USER not set); specify user@host explicitly")
-
-      options, positionals = Args.split_end_of_options(args)
-
-      i = 0
-      while i < options.size
-        arg = options[i]
-        if arg.starts_with?("-")
-          i, port, identity, known_hosts = consume_option(options, i, port, identity, known_hosts)
-        else
-          username, host, port = parse_host_arg(arg, username, port)
-        end
-        i += 1
-      end
-
-      # Everything after a bare "--" is a host, even when it starts with "-".
-      # There is exactly one of them: a second operand is a typo, and silently
-      # connecting to the last one would go somewhere the user did not ask for.
-      unless positionals.empty?
-        raise UsageError.new("unexpected argument: #{positionals[1]}") if positionals.size > 1
-        username, host, port = parse_host_arg(positionals[0], username, port)
-      end
-
-      raise UsageError.new("no host specified") if host.empty?
-
-      Client::Config.new(host, port, username, identity, known_hosts)
-    end
-
-    # Handle one "-x" option, returning the index of its last consumed token
-    # plus the possibly updated port, identity and known_hosts path.
-    private def self.consume_option(
-      args : Array(String),
-      index : Int32,
-      port : Int32,
-      identity : String,
-      known_hosts : String,
-    ) : {Int32, Int32, String, String}
-      arg = args[index]
-      case arg
-      when "-p", "--port"
-        index += 1
-        port = Args.require_port(arg, args[index]?)
-      when "-i", "--identity"
-        index += 1
-        identity = Args.require_value(arg, args[index]?)
-      when "-H", "--known-hosts"
-        index += 1
-        known_hosts = Args.require_value(arg, args[index]?)
-      else
-        raise UsageError.new("Unknown option: #{arg}")
-      end
-      {index, port, identity, known_hosts}
-    end
-
-    # Split a positional "[user@]host[:port]" argument. The user separator only
-    # counts before the first ':', and a bracketed IPv6 host is unwrapped, so a
-    # bare literal such as "::1" keeps all of its colons. A suffix that is not a
-    # usable port is a usage error: the default port is never silently used.
-    def self.parse_host_arg(arg : String, username : String, port : Int32) : {String, String, Int32}
-      split = Address.split(arg)
-      host_port = port
-      if remainder = split.remainder
-        host_port = Args.parse_port(remainder) ||
-                    raise UsageError.new("invalid port in #{arg.inspect} (expected #{Args::MIN_PORT}..#{Args::MAX_PORT})")
-      end
-      {split.username || username, split.host, host_port}
     end
 
     private def self.run_keygen(args : Array(String)) : Nil

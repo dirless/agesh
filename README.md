@@ -9,23 +9,22 @@ Three binaries: `agesh-server` (server), `agesh` (shell client), `age-cp` (file 
 ## Build
 
 ```sh
-just build                                    # agesh-server + agesh (release)
-crystal build src/cli/copy_main.cr -o bin/age-cp   # age-cp
+just build                                          # agesh-server + agesh (release)
+shards build age-cp                                 # age-cp; or: crystal build src/cli/copy_main.cr -o bin/age-cp
 ```
 
-Requires Crystal >= 1.20.0 and the `age-crystal` shard (see `shard.yml`).
+Requires Crystal >= 1.20.0 and the `age-crystal` shard (see `shard.yml`). `just build-static` and `just build-static-with-docker` produce statically linked binaries; the `justfile` header lists their prerequisites.
 
 ## Setup
 
 ```sh
-agesh keygen                                  # client: creates ~/.age/identity{,.pub}
+agesh keygen                                   # client: creates ~/.age/identity{,.pub}
 echo "age1..." >> ~/.age/authorized_keys       # server: authorize a client key
 ```
 
-`authorized_keys` is one `age1...` key per line; `#` comments allowed. The server refuses
-an `authorized_keys` file, or a `~/.age` directory, that another user could edit (the same
-rule as `sshd`'s `StrictModes`), so tighten them if an upgrade starts rejecting a key that
-used to work:
+`agesh keygen -f` overwrites an existing identity. `authorized_keys` is one `age1...` key per line; `#` comments are allowed, and the same key matches in either bech32 case.
+
+The server refuses an `authorized_keys` file, a `~/.age` directory, or a home directory that another user could write to (the same rule as `sshd`'s `StrictModes`). The key file and its directory must also belong to the user, root, or the account the server runs as. Since an upgrade may start enforcing this on a file that used to work, tighten the permissions:
 
 ```sh
 chmod 700 ~/.age && chmod 600 ~/.age/authorized_keys
@@ -36,41 +35,48 @@ chmod 700 ~/.age && chmod 600 ~/.age/authorized_keys
 ### Server
 
 ```sh
-agesh-server [-b 0.0.0.0] [-p 2202] [-k ~/.age/host_key]
+agesh-server [-b 0.0.0.0] [-p 2202] [-k ~/.age/host_key] [-- bind-address]
 ```
 
-On first start the server generates a long-term host key (`~/.age/host_key`, 0600).
-Clients pin its public half, so the key must stay stable across restarts.
+On first start the server generates a long-term host key (`~/.age/host_key`, created 0600). Clients pin its public half, so the key must stay stable across restarts; replacing it makes every client refuse the server until its pin is updated. `-v`/`-h` print the version and the help text.
 
 ### Shell client
 
 ```sh
-agesh user@host [-p 2202] [-i ~/.age/identity] [-H ~/.age/known_hosts]
+agesh [user@host[:port]] [-p 2202] [-i ~/.age/identity] [-H ~/.age/known_hosts]
 ```
 
-Authenticates with your identity over the encrypted channel and opens a remote shell in raw terminal mode. The first connection to a server pins its host key in `~/.age/known_hosts`; a later connection that presents a different key is refused.
+The user defaults to `$USER` and the port to 2202. A host that starts with `-` can follow a bare `--`. The client authenticates with your identity over the encrypted channel and opens a remote shell in raw terminal mode, forwarding window resizes. The first connection to a server pins its host key in `~/.age/known_hosts` (created 0600; `AGESH_KNOWN_HOSTS` overrides the path). A later connection that presents a different key is refused, and so is a pin file that is group or world writable.
 
 ### File copy
 
 ```sh
 age-cp [-l user] [-p 2202] [-i ~/.age/identity] [--progress] [--debug] SRC user@host:DEST
+age-cp [options] host -- command [args...]     # tunnel mode, the form rsync runs as --rsh
 ```
 
-Wraps `rsync` (required on both ends), tunneling it over an authenticated agesh session. Unrecognized flags pass through to rsync; `--progress` shows a transfer bar. A bare `--` ends age-cp's own flags, and everything after it runs as the remote command, word for word. `~/` in `DEST` resolves relative to the remote home.
+Wraps `rsync` (required on both ends), tunneling it over an authenticated agesh session. Flags age-cp does not recognize pass through to rsync; `--progress` adds rsync's `--info=progress2 -h`, and `--debug` turns on connection logging, including for the tunnel child. A bare `--` ends age-cp's own flags, and everything after it runs as the remote command, word for word.
+
+`~/` in `DEST` is rewritten to a home-relative path, because commands run without a remote shell and `~` is not expanded; `~user` cannot be resolved and is warned about. age-cp exits with the remote command's status.
 
 ## Protocol
 
-The wire protocol is version 4, and either side refuses a peer that announces another. Each connection runs five phases: **version exchange** → **authenticated X25519 key exchange** (HKDF transport key, server host key proof) → **challenge-response auth** → **session setup** (PTY + shell, or a command's argv for `age-cp`) → **encrypted data channel** (per-record ChaCha20-Poly1305, separate counter per direction).
+The wire protocol is version 4, and either side refuses a peer that announces another. Each connection runs five phases: **version exchange** → **authenticated X25519 key exchange** (HKDF transport key, server host key proof) → **challenge-response auth** → **session setup** (PTY + shell, or a command's argv for `age-cp`) → **encrypted data channel** (per-record ChaCha20-Poly1305, a separate counter per direction, 64 KiB records).
 
-The exchange is committed to before anything else: both sides hash the protocol version, both ephemeral public keys, the server's host key and a client nonce into a transcript. The server announces its long-term host key and must then unwrap a challenge addressed to it, so only the real server can answer; the client pins that key. The auth challenge never travels in the clear, and the client's proof is an HMAC keyed by the AGE-wrap shared secret, so it needs the AGE secret key rather than just the public values. A relay that splices two handshakes fails, since each leg has its own transcript.
+The exchange is committed to before anything else: both sides hash the protocol version, both ephemeral public keys, the server's host key and a client nonce into a transcript. The server announces its long-term host key and must then unwrap a challenge addressed to it, so only the real server can answer; the client pins that key. The auth challenge never travels in the clear, and the client's proof is an HMAC keyed by the AGE-wrap shared secret, so it needs the AGE secret key rather than just the public values. The server replies with a key confirmation MACed under the transport key, so both ends know the session keys match before any session data is trusted. A relay that splices two handshakes fails, since each leg has its own transcript.
+
+Data-channel records carry a tag: stdin/stdout, a window resize, a separate stderr and the exit code for exec sessions, and an end-of-session marker. An unknown tag is logged and ignored rather than ending the session.
 
 ## Security
 
 - **No shell.** The server `fork`s and calls raw `LibC.execve`; a command's arguments arrive as a list and are never re-tokenized, so a path with spaces or quotes survives. No `system()`, backticks or `Process.run`.
-- **Fork-safe child.** All Crystal allocations happen pre-fork; the child uses only `LibC`. It closes every inherited descriptor above 2, the descriptors it creates are close-on-exec, and SIGPIPE is reset before `execve`.
+- **Fork-safe child.** All Crystal allocations happen pre-fork; the child uses only `LibC`, starting with `prctl(PR_SET_PDEATHSIG)` so it dies with the server. It closes every inherited descriptor above 2, the descriptors it creates are close-on-exec, and SIGPIPE is reset before `execve`.
+- **Dropped privileges.** Both session types run as the authenticated user: supplementary groups, gid and uid, then the user's home directory. A shell also gets a 022 umask.
+- **Filtered environment.** The client cannot set `HOME`, `PATH`, `SHELL`, `LD_*`, `BASH_FUNC_*` or the other loader and shell hooks; those come from the user's passwd entry and the server's own environment.
 - **Both ends authenticated.** The client proves possession of its AGE secret key with a keyed proof over a challenge it must unwrap, and the server proves possession of its pinned host key by unwrapping a challenge the client wraps to it. Comparisons are constant-time and **per-direction counters** prevent replay.
-- **Bounded resources.** Connecting gives up after 10 seconds, a peer that stalls before the session starts is dropped (30 s per read, 120 s in total), and the server serves 64 connections at a time, at most 8 of them from one address.
-- **Minimal surface.** No OpenSSL, no certificates, no SSH daemon.
+- **Bounded resources.** Connecting gives up after 10 seconds, a peer that stalls before the session starts is dropped (30 s per read, 120 s in total), and the server serves 64 connections at a time, at most 8 of them from one address. On teardown, waits of 2 s each bound the exit, a stuck process group is sent SIGTERM and then SIGKILL, and an unresponsive one is abandoned.
+- **Session limits.** Before `execve` the child lowers both the soft and the hard limit, so a session cannot raise them again: 4 GiB of address space, 24 h of CPU time, 1024 processes.
+- **Minimal surface.** No OpenSSL, no certificates, no SSH daemon. `SECURITY.md` has the threat model and the private reporting channel.
 
 ## Tests
 
@@ -79,6 +85,8 @@ crystal spec   # or: just spec
 just lint      # format check + ameba
 git config core.hooksPath .githooks   # enable the ameba/warnings pre-commit gate
 ```
+
+Specs live under `spec/`, mirroring `src/`. Unit specs cover the codecs, framing, crypto and argument rules; the protocol entry points are also driven against each other over real socket pairs, and the PTY and exec paths run with a real forked child.
 
 ## License
 
