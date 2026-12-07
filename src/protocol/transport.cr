@@ -107,22 +107,26 @@ module AgeSh
         end
 
         @seal_inner = Bytes.new(Constants::MAX_PAYLOAD_SIZE + 1)
-        @seal_out = Bytes.new(Constants::MAX_RECORD_SIZE)
+        @seal_out = Bytes.new(Framer::FRAME_HEADER_SIZE + Constants::MAX_RECORD_SIZE)
       end
 
-      # Encrypt a framed message through the send direction.
-      # Wire format: encrypted [1 byte tag][payload] + tag
+      # Seal a record and frame it, ready for `Framer.write_frame`.
+      # Wire format: [4-byte BE length][encrypted [1-byte tag][payload] + tag]
       #
       # The returned slice points into this session's scratch space, so it has to
-      # be written to the wire before the next record is sent.
-      def send_record(tag : UInt8, payload : Bytes) : Bytes
+      # be written to the wire before the next record is sent. Sealing straight
+      # into the scratch buffer at the frame header's offset is what lets the
+      # whole frame go out in one write instead of a header write plus a record
+      # write.
+      def send_frame(tag : UInt8, payload : Bytes) : Bytes
         if payload.size > Constants::MAX_PAYLOAD_SIZE
           raise Error.new("Payload too large: #{payload.size} > #{Constants::MAX_PAYLOAD_SIZE}")
         end
         inner = @seal_inner[0, 1 + payload.size]
         inner[0] = tag
         payload.copy_to(inner[1, payload.size])
-        @send.encrypt(inner, @seal_out)
+        sealed = @send.encrypt(inner, @seal_out[Framer::FRAME_HEADER_SIZE, @seal_out.size - Framer::FRAME_HEADER_SIZE])
+        Framer.frame(@seal_out, sealed.size)
       end
 
       # Decrypt a received record. Returns {tag, payload}.

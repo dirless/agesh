@@ -285,8 +285,7 @@ module AgeSh
       # Fiber 1: stdin -> socket. Sends TAG_SESSION_END on EOF.
       spawn do
         Pipeline.run(stdin_io) do |chunk|
-          encrypted = transport.send_record(Constants::TAG_DATA, chunk)
-          Framer.write_record(socket, encrypted)
+          Framer.write_frame(socket, transport.send_frame(Constants::TAG_DATA, chunk))
         end
         send_end(transport, socket)
       rescue
@@ -374,8 +373,7 @@ module AgeSh
     end
 
     private def self.send_end(transport, socket : IO) : Nil
-      encrypted = transport.send_record(Constants::TAG_SESSION_END, Bytes.new(0))
-      Framer.write_record(socket, encrypted) rescue nil
+      Framer.write_frame(socket, transport.send_frame(Constants::TAG_SESSION_END, Bytes.new(0))) rescue nil
     end
 
     # Parse tunnel-mode arguments: -l user, -p port, -i identity, host.

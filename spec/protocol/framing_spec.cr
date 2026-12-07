@@ -46,6 +46,37 @@ describe AgeSh::Framer do
     end
   end
 
+  describe ".frame / .write_frame" do
+    it "prefixes a record already sitting in a buffer and writes it as one frame" do
+      payload = Random::Secure.random_bytes(1024)
+      buffer = Bytes.new(AgeSh::Framer::FRAME_HEADER_SIZE + payload.size)
+      payload.copy_to(buffer[AgeSh::Framer::FRAME_HEADER_SIZE, payload.size])
+
+      frame = AgeSh::Framer.frame(buffer, payload.size)
+      assert_equal AgeSh::Framer::FRAME_HEADER_SIZE + payload.size, frame.size
+      assert_equal payload.size.to_u32, IO::ByteFormat::BigEndian.decode(UInt32, frame[0, 4])
+
+      io = IO::Memory.new
+      AgeSh::Framer.write_frame(io, frame)
+      io.rewind
+      assert_equal payload, AgeSh::Framer.read_message(io)
+    end
+
+    it "round-trips several frames in a row" do
+      payloads = [Bytes[0x01], Bytes[0xFF, 0xFE], Bytes.new(0)]
+      io = IO::Memory.new
+      payloads.each do |payload|
+        buffer = Bytes.new(AgeSh::Framer::FRAME_HEADER_SIZE + payload.size)
+        payload.copy_to(buffer[AgeSh::Framer::FRAME_HEADER_SIZE, payload.size])
+        AgeSh::Framer.write_frame(io, AgeSh::Framer.frame(buffer, payload.size))
+      end
+      io.rewind
+      payloads.each do |expected|
+        assert_equal expected, AgeSh::Framer.read_message(io)
+      end
+    end
+  end
+
   describe ".read_message" do
     it "raises on unexpected EOF" do
       io = IO::Memory.new(Bytes[0x00, 0x00, 0x01, 0x00]) # length=256 but no data

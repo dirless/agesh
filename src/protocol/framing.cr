@@ -4,18 +4,12 @@ module AgeSh
   # Used for pre-session protocol messages (raise on error) and the data
   # channel proxy (return bool for clean EOF handling).
   module Framer
-    @@header_buf = Bytes.new(4)
+    FRAME_HEADER_SIZE = 4
 
-    # Write a length-prefixed message to the IO.
-    def self.write_message(io : IO, payload : Bytes) : Nil
-      raise Error.new("Payload too large: #{payload.size} > #{Constants::MAX_RECORD_SIZE}") if payload.size > Constants::MAX_RECORD_SIZE
-      write_record(io, payload)
-    end
-
-    # Read a length-prefixed message from the IO.
+    # Reads a length-prefixed message from the IO.
     # Raises Error on EOF or oversized frame.
     def self.read_message(io : IO) : Bytes
-      buf = @@header_buf
+      buf = Bytes.new(FRAME_HEADER_SIZE)
       unless read_exact(io, buf)
         raise Error.new("Unexpected EOF reading frame header")
       end
@@ -30,12 +24,32 @@ module AgeSh
       payload
     end
 
-    # Write a raw length-prefixed record: [4-byte BE length][data].
-    # Used by the data channel proxy (and by write_message).
-    def self.write_record(io : IO, data : Bytes) : Nil
-      IO::ByteFormat::BigEndian.encode(data.size.to_u32, @@header_buf)
-      io.write(@@header_buf)
-      io.write(data)
+    # Encodes the length prefix in front of a record already sitting in `buffer`
+    # and returns the whole frame as one slice, so that it can go to the wire in
+    # a single write. `buffer` must have FRAME_HEADER_SIZE bytes of room before
+    # the record at offset 0. Nothing is copied.
+    def self.frame(buffer : Bytes, payload_size : Int32) : Bytes
+      frame = buffer[0, FRAME_HEADER_SIZE + payload_size]
+      IO::ByteFormat::BigEndian.encode(payload_size.to_u32, frame[0, FRAME_HEADER_SIZE])
+      frame
+    end
+
+    # Writes a frame produced by `frame` (or any already framed bytes) as-is.
+    def self.write_frame(io : IO, frame : Bytes) : Nil
+      io.write(frame)
+      io.flush
+    end
+
+    # Writes a length-prefixed message. Used before a transport exists, so there
+    # is no scratch buffer to frame into and the header goes out on its own.
+    def self.write_message(io : IO, payload : Bytes) : Nil
+      if payload.size > Constants::MAX_RECORD_SIZE
+        raise Error.new("Payload too large: #{payload.size} > #{Constants::MAX_RECORD_SIZE}")
+      end
+      header = Bytes.new(FRAME_HEADER_SIZE)
+      IO::ByteFormat::BigEndian.encode(payload.size.to_u32, header)
+      io.write(header)
+      io.write(payload)
       io.flush
     end
 

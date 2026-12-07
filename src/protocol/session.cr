@@ -15,8 +15,7 @@ module AgeSh
       env : Hash(String, String) = {} of String => String,
     ) : Nil
       setup = Messages.write_session_setup(term_type, rows, cols, env)
-      encrypted = transport.send_record(Constants::TAG_DATA, setup)
-      Framer.write_message(io, encrypted)
+      Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, setup))
 
       # Read session ready
       encrypted_ready = Framer.read_message(io)
@@ -38,8 +37,7 @@ module AgeSh
 
       # Confirm readiness
       ready = Messages.write_session_ready(true)
-      encrypted_ready = transport.send_record(Constants::TAG_DATA, ready)
-      Framer.write_message(io, encrypted_ready)
+      Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, ready))
 
       {term_type, rows, cols, env}
     end
@@ -52,8 +50,7 @@ module AgeSh
       env : Hash(String, String) = {} of String => String,
     ) : Nil
       setup = Messages.write_exec_setup(command, env)
-      encrypted = transport.send_record(Constants::TAG_DATA, setup)
-      Framer.write_message(io, encrypted)
+      Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, setup))
 
       # Read session ready (may contain error if command check failed)
       encrypted_ready = Framer.read_message(io)
@@ -75,8 +72,7 @@ module AgeSh
 
       # Confirm readiness
       ready = Messages.write_session_ready(true)
-      encrypted_ready = transport.send_record(Constants::TAG_DATA, ready)
-      Framer.write_message(io, encrypted_ready)
+      Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, ready))
 
       {command, env}
     end

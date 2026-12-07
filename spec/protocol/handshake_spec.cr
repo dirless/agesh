@@ -20,14 +20,14 @@ describe AgeSh::Handshake do
     server = AgeSh::Transport::Session.new(transport_key, AgeSh::Transport::Role::Server)
 
     # Client -> Server
-    record = client.send_record(AgeSh::Constants::TAG_DATA, "hello".to_slice)
-    tag, payload = server.recv_record(record)
+    record = client.send_frame(AgeSh::Constants::TAG_DATA, "hello".to_slice)
+    tag, payload = server.recv_record(record[AgeSh::Framer::FRAME_HEADER_SIZE, record.size - AgeSh::Framer::FRAME_HEADER_SIZE])
     assert_equal AgeSh::Constants::TAG_DATA, tag
     assert_equal "hello", String.new(payload)
 
     # Server -> Client
-    record = server.send_record(AgeSh::Constants::TAG_DATA, "world".to_slice)
-    tag, payload = client.recv_record(record)
+    record = server.send_frame(AgeSh::Constants::TAG_DATA, "world".to_slice)
+    tag, payload = client.recv_record(record[AgeSh::Framer::FRAME_HEADER_SIZE, record.size - AgeSh::Framer::FRAME_HEADER_SIZE])
     assert_equal AgeSh::Constants::TAG_DATA, tag
     assert_equal "world", String.new(payload)
   end

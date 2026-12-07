@@ -55,8 +55,7 @@ module AgeSh
 
         # Confirm readiness
         ready = Messages.write_session_ready(true)
-        encrypted_ready = transport.send_record(Constants::TAG_DATA, ready)
-        Framer.write_message(@socket, encrypted_ready)
+        Framer.write_frame(@socket, transport.send_frame(Constants::TAG_DATA, ready))
 
         # Allocate PTY and spawn shell
         master_fd, slave_path = PTY.allocate
@@ -88,16 +87,14 @@ module AgeSh
         cmd_name = command.split(' ', 2)[0]?
         if cmd_name && !ExecSession.command_exists?(cmd_name)
           ready = Messages.write_session_ready(false, "#{cmd_name}: command not found")
-          encrypted_ready = transport.send_record(Constants::TAG_DATA, ready)
-          Framer.write_message(@socket, encrypted_ready)
+          Framer.write_frame(@socket, transport.send_frame(Constants::TAG_DATA, ready))
           Logger.info("Exec rejected: #{cmd_name} not found for user=#{username}")
           return
         end
 
         # Confirm readiness
         ready = Messages.write_session_ready(true)
-        encrypted_ready = transport.send_record(Constants::TAG_DATA, ready)
-        Framer.write_message(@socket, encrypted_ready)
+        Framer.write_frame(@socket, transport.send_frame(Constants::TAG_DATA, ready))
 
         exec_result = ExecSession.spawn_with_pipes(command, user_info, env)
         Logger.info("Exec started: user=#{username} pid=#{exec_result.child_pid} cmd=#{command}")
@@ -122,8 +119,7 @@ module AgeSh
             count = pty_io.read(buf)
             break if count == 0
             payload = buf[0, count]
-            encrypted = transport.send_record(Constants::TAG_DATA, payload)
-            Framer.write_record(socket, encrypted)
+            Framer.write_frame(socket, transport.send_frame(Constants::TAG_DATA, payload))
           end
         rescue ex
           Logger.debug("PTY->Socket fiber error: #{ex.message}")
@@ -180,18 +176,17 @@ module AgeSh
         # and write under one lock so the transport counter order matches the wire
         # order — otherwise the client decrypts records against the wrong nonce.
         write_mutex = Mutex.new
-        send_frame = ->(tag : UInt8, payload : Bytes) do
+        send_locked = ->(tag : UInt8, payload : Bytes) do
           write_mutex.synchronize do
-            encrypted = transport.send_record(tag, payload)
-            Framer.write_record(socket, encrypted)
+            Framer.write_frame(socket, transport.send_frame(tag, payload))
           end
         end
 
         # Fiber 1: child stdout -> Socket (binary protocol stream). Signals done on EOF.
-        pump_output(stdout_io, Constants::TAG_DATA, done, send_frame, "Exec stdout->Socket")
+        pump_output(stdout_io, Constants::TAG_DATA, done, send_locked, "Exec stdout->Socket")
 
         # Fiber 1b: child stderr -> Socket (separate channel). Signals done on EOF.
-        pump_output(stderr_io, Constants::TAG_STDERR, done, send_frame, "Exec stderr->Socket")
+        pump_output(stderr_io, Constants::TAG_STDERR, done, send_locked, "Exec stderr->Socket")
 
         # Fiber 2: Socket -> child stdin.
         # On TAG_SESSION_END or error, closes child stdin so the child gets EOF.
@@ -209,19 +204,19 @@ module AgeSh
         stdout_io.try(&.close) rescue nil
         stderr_io.try(&.close) rescue nil
         status = UserSession.wait(exec_result.child_pid) rescue nil
-        report_exit_code(status, send_frame)
+        report_exit_code(status, send_locked)
       end
 
       private def pump_output(
         io : IO::FileDescriptor,
         tag : UInt8,
         done : Channel(Nil),
-        send_frame : Proc(UInt8, Bytes, Nil),
+        send_locked : Proc(UInt8, Bytes, Nil),
         label : String,
       ) : Nil
         spawn do
           Pipeline.run(io) do |chunk|
-            send_frame.call(tag, chunk)
+            send_locked.call(tag, chunk)
           end
         rescue ex
           Logger.debug("#{label} fiber error: #{ex.message}")
@@ -244,14 +239,14 @@ module AgeSh
         end
       end
 
-      private def report_exit_code(status : Int32?, send_frame : Proc(UInt8, Bytes, Nil)?) : Nil
+      private def report_exit_code(status : Int32?, send_locked : Proc(UInt8, Bytes, Nil)?) : Nil
         return unless status
 
         code = UserSession.exit_code(status)
         Logger.debug("Exec exited with code #{code}")
         payload = Bytes.new(1)
         payload[0] = code.to_u8
-        if sf = send_frame
+        if sf = send_locked
           sf.call(Constants::TAG_EXIT_CODE, payload) rescue nil
         end
       end

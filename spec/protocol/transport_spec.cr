@@ -1,5 +1,10 @@
 require "../support/minitest_helper"
 
+# Drops the length prefix a sent frame starts with, leaving the record itself.
+def unframe(frame : Bytes) : Bytes
+  frame[AgeSh::Framer::FRAME_HEADER_SIZE, frame.size - AgeSh::Framer::FRAME_HEADER_SIZE]
+end
+
 describe AgeSh::Transport do
   describe "Direction" do
     it "encrypts and decrypts a single record" do
@@ -60,14 +65,14 @@ describe AgeSh::Transport do
       server = AgeSh::Transport::Session.new(transport_key, AgeSh::Transport::Role::Server)
 
       # Client -> Server
-      client_record = client.send_record(AgeSh::Constants::TAG_DATA, "hello server".to_slice)
-      tag, payload = server.recv_record(client_record)
+      client_record = client.send_frame(AgeSh::Constants::TAG_DATA, "hello server".to_slice)
+      tag, payload = server.recv_record(unframe(client_record))
       assert_equal AgeSh::Constants::TAG_DATA, tag
       assert_equal "hello server", String.new(payload)
 
       # Server -> Client
-      server_record = server.send_record(AgeSh::Constants::TAG_DATA, "hello client".to_slice)
-      tag, payload = client.recv_record(server_record)
+      server_record = server.send_frame(AgeSh::Constants::TAG_DATA, "hello client".to_slice)
+      tag, payload = client.recv_record(unframe(server_record))
       assert_equal AgeSh::Constants::TAG_DATA, tag
       assert_equal "hello client", String.new(payload)
     end
@@ -78,7 +83,7 @@ describe AgeSh::Transport do
       _server = AgeSh::Transport::Session.new(transport_key, AgeSh::Transport::Role::Server)
 
       # Client encrypts for server
-      record = client.send_record(AgeSh::Constants::TAG_DATA, "test".to_slice)
+      record = unframe(client.send_frame(AgeSh::Constants::TAG_DATA, "test".to_slice))
 
       # Client tries to decrypt its own record — should fail because
       # client.recv has different key than server.recv
@@ -94,7 +99,7 @@ describe AgeSh::Transport do
 
       100.times do |index|
         msg = "message #{index}".to_slice
-        record = sender.send_record(AgeSh::Constants::TAG_DATA, msg)
+        record = unframe(sender.send_frame(AgeSh::Constants::TAG_DATA, msg))
         tag, payload = receiver.recv_record(record)
         assert_equal AgeSh::Constants::TAG_DATA, tag
         assert_equal msg, payload

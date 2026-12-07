@@ -102,8 +102,7 @@ module AgeSh
             break
           end
           payload = buf[0, count]
-          encrypted = transport.send_record(Constants::TAG_DATA, payload)
-          Framer.write_record(socket, encrypted)
+          Framer.write_frame(socket, transport.send_frame(Constants::TAG_DATA, payload))
         end
       end
 
@@ -160,13 +159,11 @@ module AgeSh
       payload = Bytes.new(8)
       IO::ByteFormat::BigEndian.encode(rows, payload[0, 4])
       IO::ByteFormat::BigEndian.encode(cols, payload[4, 4])
-      encrypted = transport.send_record(Constants::TAG_WINDOW_RESIZE, payload)
-      Framer.write_record(socket, encrypted)
+      Framer.write_frame(socket, transport.send_frame(Constants::TAG_WINDOW_RESIZE, payload))
     end
 
     private def self.send_end(transport, socket : IO) : Nil
-      encrypted = transport.send_record(Constants::TAG_SESSION_END, Bytes.new(0))
-      Framer.write_record(socket, encrypted) rescue nil
+      Framer.write_frame(socket, transport.send_frame(Constants::TAG_SESSION_END, Bytes.new(0))) rescue nil
     end
 
     private def self.parse_args(args : Array(String)) : Client::Config

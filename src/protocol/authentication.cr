@@ -19,8 +19,7 @@ module AgeSh
     ) : Nil
       # Send auth request
       request = Messages.write_auth_request(username, pubkey_str)
-      encrypted_request = transport.send_record(Constants::TAG_DATA, request)
-      Framer.write_message(io, encrypted_request)
+      Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, request))
 
       # Read auth challenge (or rejection if key is unauthorized)
       encrypted_challenge = Framer.read_message(io)
@@ -39,8 +38,7 @@ module AgeSh
 
       # Send the decrypted challenge as proof
       response = Messages.write_auth_response(decrypted)
-      encrypted_response = transport.send_record(Constants::TAG_DATA, response)
-      Framer.write_message(io, encrypted_response)
+      Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, response))
 
       # Read auth result
       encrypted_result = Framer.read_message(io)
@@ -91,8 +89,7 @@ module AgeSh
 
       # Send challenge
       challenge_msg = Messages.write_auth_challenge(challenge, ephemeral_pub, wrapped)
-      encrypted_challenge = transport.send_record(Constants::TAG_DATA, challenge_msg)
-      Framer.write_message(io, encrypted_challenge)
+      Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, challenge_msg))
 
       # Read response
       encrypted_response = Framer.read_message(io)
@@ -112,8 +109,7 @@ module AgeSh
 
     private def self.send_auth_result(transport, io, success, message = "")
       result = Messages.write_auth_result(success, message)
-      encrypted = transport.send_record(Constants::TAG_DATA, result)
-      Framer.write_message(io, encrypted)
+      Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, result))
     end
 
     private def self.constant_time_eq(a : Bytes, b : Bytes) : Bool
