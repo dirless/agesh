@@ -27,6 +27,7 @@ lib LibC
   fun ioctl(fd : Int32, request : Long, ...) : Int32
 
   # Constants that may not be in Crystal's stdlib
+  O_NOCTTY         =  0o400
   PR_SET_PDEATHSIG =      1
   TIOCSCTTY        = 0x540E
   TIOCGWINSZ       = 0x5413

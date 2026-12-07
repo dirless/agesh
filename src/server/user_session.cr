@@ -23,7 +23,12 @@ module AgeSh
       envp = build_env(user_info, term_type, env)         # Array(Pointer(UInt8)), null-terminated
       c_argv = [shell_str.to_unsafe, Pointer(UInt8).null] # null-terminated argv
 
-      slave_fd = LibC.open(slave_path, LibC::O_RDWR)
+      # O_NOCTTY matters: the server usually runs without a controlling terminal
+      # (daemon, systemd), and then a plain open() would make this pty the
+      # server's own controlling terminal. The child's TIOCSCTTY would fail with
+      # EPERM, the child would _exit(1), and every shell session would die
+      # before it printed a prompt.
+      slave_fd = LibC.open(slave_path, LibC::O_RDWR | LibC::O_NOCTTY)
       raise Error.new("Failed to open slave PTY: #{Errno.value}") if slave_fd < 0
 
       pid = LibC.fork
