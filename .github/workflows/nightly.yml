@@ -27,3 +27,18 @@ jobs:
         run: |
           crystal build src/cli/server.cr -o /tmp/agesh-server --release --no-debug
           crystal build src/cli/client.cr -o /tmp/agesh --release --no-debug
+
+  # The wire parser is driven by unauthenticated peers, so it gets a much larger
+  # randomized corpus than the per-push run. The spec keeps its own budget small
+  # enough for every CI job, and its seed makes any failure reproducible.
+  wire-parser-fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
+        with:
+          crystal: latest
+      - run: shards install
+      - name: Parser corpus
+        run: AGESH_FUZZ_ITERATIONS=50000 crystal spec spec/protocol/fuzz_spec.cr
