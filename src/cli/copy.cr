@@ -280,8 +280,10 @@ module AgeSh
     ) : Int32
       result_ch = Channel(Int32).new(1)
 
-      stdin_io = IO::FileDescriptor.new(0)
-      stdout_io = IO::FileDescriptor.new(1)
+      # close_on_finalize: false - these wrap the process's own stdio; a
+      # finalizer closing them would hand fd 0/1 back to the OS.
+      stdin_io = IO::FileDescriptor.new(0, close_on_finalize: false)
+      stdout_io = IO::FileDescriptor.new(1, close_on_finalize: false)
 
       # Fiber 1: stdin -> socket. Sends TAG_SESSION_END on EOF.
       spawn do

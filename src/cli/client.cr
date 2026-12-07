@@ -65,8 +65,11 @@ module AgeSh
         Logger.debug("Session established: term=#{term_type} #{rows}x#{cols}")
 
         # Phase 4: Data channel proxy — put terminal in raw mode for the session
-        stdin_io = IO::FileDescriptor.new(0)
-        stdout_io = IO::FileDescriptor.new(1)
+        # close_on_finalize: false - these wrap the process's own stdio, whose
+        # fds the runtime closed nothing of; letting a finalizer close them
+        # would hand fd 0/1 back to the OS while the process still uses them.
+        stdin_io = IO::FileDescriptor.new(0, close_on_finalize: false)
+        stdout_io = IO::FileDescriptor.new(1, close_on_finalize: false)
         AgeSh::Client::Terminal.raw do
           proxy(transport, socket, stdin_io, stdout_io)
         end
