@@ -54,8 +54,9 @@ module AgeSh
         term_type, rows, cols, env = Messages.read_session_setup(setup_data)
 
         # Confirm readiness
+        channel = DataChannel.new(transport, @socket)
         ready = Messages.write_session_ready(true)
-        Framer.write_frame(@socket, transport.send_frame(Constants::TAG_DATA, ready))
+        channel.send_frame(Constants::TAG_DATA, ready)
 
         # Allocate PTY and spawn shell
         master_fd, slave_path = PTY.allocate
@@ -74,7 +75,7 @@ module AgeSh
         # Keystrokes are a few bytes at a time: buffered writes would sit in the
         # 8 KiB buffer and the shell would never see them.
         pty_io.sync = true
-        proxy(transport, @socket, pty_io, master_fd, child_pid)
+        proxy(channel, transport, @socket, pty_io, master_fd, child_pid)
       end
 
       # Command execution session: pipes + exec (no PTY).
@@ -90,23 +91,25 @@ module AgeSh
         cmd_name = command.split(' ', 2)[0]?
         if cmd_name && !ExecSession.command_exists?(cmd_name)
           ready = Messages.write_session_ready(false, "#{cmd_name}: command not found")
-          Framer.write_frame(@socket, transport.send_frame(Constants::TAG_DATA, ready))
+          DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
           Logger.info("Exec rejected: #{cmd_name} not found for user=#{username}")
           return
         end
 
         # Confirm readiness
+        channel = DataChannel.new(transport, @socket)
         ready = Messages.write_session_ready(true)
-        Framer.write_frame(@socket, transport.send_frame(Constants::TAG_DATA, ready))
+        channel.send_frame(Constants::TAG_DATA, ready)
 
         exec_result = ExecSession.spawn_with_pipes(command, user_info, env)
         Logger.info("Exec started: user=#{username} pid=#{exec_result.child_pid} cmd=#{command}")
 
-        exec_proxy(transport, @socket, exec_result)
+        exec_proxy(channel, transport, @socket, exec_result)
       end
 
       # Two-fiber proxy for PTY sessions.
       private def proxy(
+        channel : DataChannel,
         transport : Transport::Session,
         socket : TCPSocket,
         pty_io : IO::FileDescriptor,
@@ -122,7 +125,7 @@ module AgeSh
             count = pty_io.read(buf)
             break if count == 0
             payload = buf[0, count]
-            Framer.write_frame(socket, transport.send_frame(Constants::TAG_DATA, payload))
+            channel.send_frame(Constants::TAG_DATA, payload)
           end
         rescue ex
           Logger.debug("PTY->Socket fiber error: #{ex.message}")
@@ -165,6 +168,7 @@ module AgeSh
       # exit code. stdout (TAG_DATA) carries the binary protocol stream and stderr
       # (TAG_STDERR) is forwarded separately so it can't corrupt that stream.
       private def exec_proxy(
+        channel : DataChannel,
         transport : Transport::Session,
         socket : TCPSocket,
         exec_result : ExecSession::ExecResult,
@@ -177,15 +181,10 @@ module AgeSh
         # would hold small writes back until the buffer fills.
         stdin_io.sync = true
 
-        # Multiple fibers (stdout, stderr, exit code) write to the socket. Encrypt
-        # and write under one lock so the transport counter order matches the wire
-        # order — otherwise the client decrypts records against the wrong nonce.
-        write_mutex = Mutex.new
-        send_locked = ->(tag : UInt8, payload : Bytes) do
-          write_mutex.synchronize do
-            Framer.write_frame(socket, transport.send_frame(tag, payload))
-          end
-        end
+        # Multiple fibers (stdout, stderr, exit code) write to the socket, and
+        # the channel serialises them so the transport counter order matches the
+        # wire order — otherwise the client decrypts records with the wrong nonce.
+        send_locked = ->(tag : UInt8, payload : Bytes) { channel.send_frame(tag, payload) }
 
         # Fiber 1: child stdout -> Socket (binary protocol stream). Signals done on EOF.
         pump_output(stdout_io, Constants::TAG_DATA, done, send_locked, "Exec stdout->Socket")

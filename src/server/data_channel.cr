@@ -1,0 +1,21 @@
+module AgeSh
+  module Server
+    # Serialises everything the server writes on one connection's data channel.
+    #
+    # The transport's counter and its seal scratch buffers belong to the session,
+    # so two fibers encrypting at the same time would interleave records and
+    # break every record after them. Both the PTY and the exec proxy write
+    # through here, which keeps that rule in one place instead of in each proxy.
+    class DataChannel
+      def initialize(@transport : Transport::Session, @socket : TCPSocket)
+        @write_mutex = Mutex.new
+      end
+
+      def send_frame(tag : UInt8, payload : Bytes) : Nil
+        @write_mutex.synchronize do
+          Framer.write_frame(@socket, @transport.send_frame(tag, payload))
+        end
+      end
+    end
+  end
+end
