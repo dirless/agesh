@@ -21,8 +21,10 @@ module AgeSh
       @counter : UInt32
       @nonce_buf : Bytes
 
-      def initialize(@key : Bytes)
-        @counter = 0_u32
+      # `counter` is the first nonce counter to use. Sessions start at zero;
+      # specs use it to start a direction at the end of the 32-bit range.
+      def initialize(@key : Bytes, counter : UInt32 = 0_u32)
+        @counter = counter
         @nonce_buf = Bytes.new(NONCE_SIZE)
       end
 
@@ -129,6 +131,23 @@ module AgeSh
         inner = @seal_inner[0, 1 + payload.size]
         inner[0] = tag
         payload.copy_to(inner[1, payload.size])
+        seal(inner)
+      end
+
+      # Seal a record whose plaintext is already laid out as the wire wants it:
+      # `framed[0]` is the channel tag and `framed[1, ..]` the payload. This is
+      # the bulk path: a reader can fill the payload straight into a buffer with
+      # one byte of headroom for the tag, so nothing is copied on the way in.
+      # `framed` must not alias this session's scratch space, and the returned
+      # slice follows the same rule as `send_frame`'s.
+      def send_prefaced(framed : Bytes) : Bytes
+        if framed.size < 1 || framed.size - 1 > Constants::MAX_PAYLOAD_SIZE
+          raise Error.new("Payload too large: #{framed.size - 1} > #{Constants::MAX_PAYLOAD_SIZE}")
+        end
+        seal(framed)
+      end
+
+      private def seal(inner : Bytes) : Bytes
         sealed = @send.encrypt(inner, @seal_out[Framer::FRAME_HEADER_SIZE, @seal_out.size - Framer::FRAME_HEADER_SIZE])
         Framer.frame(@seal_out, sealed.size)
       end

@@ -65,6 +65,27 @@ describe AgeSh::Pipeline do
       assert_equal payloads, seen
     end
 
+    it "leaves room for a prefix and yields it in front of the payload" do
+      source = ChunkedReader.new([Bytes[1, 2], Bytes[3]])
+      chunks = [] of Array(UInt8)
+
+      AgeSh::Pipeline.run(source, window: 1, prefix: 1) do |chunk|
+        chunks << chunk.to_a
+      end
+
+      # A zeroed byte of headroom in front of every payload, ready for a tag.
+      assert_equal [[0, 1, 2], [0, 3]], chunks
+    end
+
+    it "keeps the prefix out of the payload it reads" do
+      source = ChunkedReader.new([Bytes[9, 9, 9]])
+      seen = [] of Int32
+
+      AgeSh::Pipeline.run(source, window: 1, prefix: 2) { |chunk| seen << chunk.size - 2 }
+
+      assert_equal [3], seen
+    end
+
     it "yields nothing when the source is empty" do
       seen = [] of Bytes
 

@@ -21,17 +21,7 @@ module AgeSh
           raise Error.new("Failed to get terminal attributes")
         end
 
-        # Enter raw mode: cfmakeraw's flag clearing, so no control character
-        # (^C, ^V/LNEXT, ^O/VDISCARD, ^S) is eaten by the local line discipline.
-        raw = original
-        raw.c_iflag &= ~(LibC::IGNBRK | LibC::BRKINT | LibC::PARMRK | LibC::ISTRIP |
-                         LibC::INLCR | LibC::IGNCR | LibC::ICRNL | LibC::IXON)
-        raw.c_oflag &= ~LibC::OPOST
-        raw.c_lflag &= ~(LibC::ECHO | LibC::ECHONL | LibC::ICANON | LibC::ISIG | LibC::IEXTEN)
-        raw.c_cflag &= ~(LibC::CSIZE | LibC::PARENB)
-        raw.c_cflag |= LibC::CS8
-        raw.c_cc[LibC::VMIN] = 1
-        raw.c_cc[LibC::VTIME] = 0
+        raw = raw_flags(original)
 
         if LibC.tcsetattr(0, LibC::TCSANOW, pointerof(raw)) != 0
           raise Error.new("Failed to set terminal to raw mode")
@@ -54,6 +44,24 @@ module AgeSh
           Signal::INT.reset
           Signal::QUIT.reset
         end
+      end
+
+      # The raw-mode attributes built from `original`: cfmakeraw's flag
+      # clearing, so no control character (^C, ^V/LNEXT, ^O/VDISCARD, ^S) is
+      # eaten by the local line discipline, plus VMIN/VTIME so a read returns
+      # as soon as one byte is there. Pure, so the flags are checkable without
+      # a terminal.
+      def self.raw_flags(original : LibC::Termios) : LibC::Termios
+        raw = original
+        raw.c_iflag &= ~(LibC::IGNBRK | LibC::BRKINT | LibC::PARMRK | LibC::ISTRIP |
+                         LibC::INLCR | LibC::IGNCR | LibC::ICRNL | LibC::IXON)
+        raw.c_oflag &= ~LibC::OPOST
+        raw.c_lflag &= ~(LibC::ECHO | LibC::ECHONL | LibC::ICANON | LibC::ISIG | LibC::IEXTEN)
+        raw.c_cflag &= ~(LibC::CSIZE | LibC::PARENB)
+        raw.c_cflag |= LibC::CS8
+        raw.c_cc[LibC::VMIN] = 1
+        raw.c_cc[LibC::VTIME] = 0
+        raw
       end
 
       # Exit status the shell reports for a process killed by `signal_number`.

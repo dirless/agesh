@@ -186,12 +186,12 @@ module AgeSh
 
         # Fiber 1: PTY -> Socket (shell output)
         spawn do
-          buf = Bytes.new(Constants::MAX_PAYLOAD_SIZE)
+          buf = Bytes.new(1 + Constants::MAX_PAYLOAD_SIZE)
+          buf[0] = Constants::TAG_DATA
           loop do
-            count = pty_io.read(buf)
+            count = pty_io.read(buf[1, buf.size - 1])
             break if count == 0
-            payload = buf[0, count]
-            channel.send_frame(Constants::TAG_DATA, payload)
+            channel.send_prefaced(buf[0, 1 + count])
           end
         rescue ex
           Logger.debug("PTY->Socket fiber error: #{ex.message}")
@@ -257,12 +257,13 @@ module AgeSh
         # the channel serialises them so the transport counter order matches the
         # wire order — otherwise the client decrypts records with the wrong nonce.
         send_locked = ->(tag : UInt8, payload : Bytes) { channel.send_frame(tag, payload) }
+        send_prefaced_locked = ->(framed : Bytes) { channel.send_prefaced(framed) }
 
         # Fiber 1: child stdout -> Socket (binary protocol stream). Signals done on EOF.
-        pump_output(stdout_io, Constants::TAG_DATA, done, send_locked, "Exec stdout->Socket")
+        pump_output(stdout_io, Constants::TAG_DATA, done, send_prefaced_locked, "Exec stdout->Socket")
 
         # Fiber 1b: child stderr -> Socket (separate channel). Signals done on EOF.
-        pump_output(stderr_io, Constants::TAG_STDERR, done, send_locked, "Exec stderr->Socket")
+        pump_output(stderr_io, Constants::TAG_STDERR, done, send_prefaced_locked, "Exec stderr->Socket")
 
         # Fiber 2: Socket -> child stdin.
         # On TAG_SESSION_END or error, closes child stdin so the child gets EOF.
@@ -294,12 +295,13 @@ module AgeSh
         io : IO::FileDescriptor,
         tag : UInt8,
         done : Channel(Nil),
-        send_locked : Proc(UInt8, Bytes, Nil),
+        send_prefaced : Proc(Bytes, Nil),
         label : String,
       ) : Nil
         spawn do
-          Pipeline.run(io) do |chunk|
-            send_locked.call(tag, chunk)
+          Pipeline.run(io, prefix: 1) do |chunk|
+            chunk[0] = tag
+            send_prefaced.call(chunk)
           end
         rescue ex
           Logger.debug("#{label} fiber error: #{ex.message}")
@@ -345,17 +347,9 @@ module AgeSh
         return false unless record
         tag, payload = record
 
-        case tag
-        when Constants::TAG_DATA
-          pty_io.write(payload)
-        when Constants::TAG_WINDOW_RESIZE
-          handle_resize(payload, master_fd) unless pty_io.closed?
-        when Constants::TAG_SESSION_END
-          return false
-        else
-          Logger.warn("Unknown data channel tag: #{tag}")
-        end
-        true
+        # A resize for a PTY that is already gone has nothing to apply.
+        resize = ->(bytes : Bytes) { handle_resize(bytes, master_fd) unless pty_io.closed? }
+        DataTags.dispatch(tag, payload, pty_io, resize)
       end
 
       # Reads decrypted exec data records into `dst` (a whole plaintext record)

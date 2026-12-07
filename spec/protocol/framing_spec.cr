@@ -85,5 +85,45 @@ describe AgeSh::Framer do
         AgeSh::Framer.read_message(io)
       end
     end
+
+    it "raises when the declared length exceeds the record limit and names the limit" do
+      limit = AgeSh::Constants::MAX_RECORD_SIZE
+      {limit + 1, UInt32::MAX}.each do |length|
+        io = IO::Memory.new
+        header = Bytes.new(AgeSh::Framer::FRAME_HEADER_SIZE)
+        IO::ByteFormat::BigEndian.encode(length.to_u32, header)
+        io.write(header)
+        io.rewind
+
+        error = assert_raises_message(AgeSh::Error, /Frame too large: #{length} > #{limit}/) do
+          AgeSh::Framer.read_message(io)
+        end
+        assert_includes error.message.to_s, limit.to_s
+      end
+    end
+
+    it "accepts a length of exactly the record limit with a complete payload" do
+      limit = AgeSh::Constants::MAX_RECORD_SIZE
+      payload = Random::Secure.random_bytes(limit)
+      io = IO::Memory.new
+      header = Bytes.new(AgeSh::Framer::FRAME_HEADER_SIZE)
+      IO::ByteFormat::BigEndian.encode(limit.to_u32, header)
+      io.write(header)
+      io.write(payload)
+      io.rewind
+
+      assert_equal payload, AgeSh::Framer.read_message(io)
+    end
+
+    it "returns an empty payload for a zero-length frame and reads nothing more" do
+      io = IO::Memory.new
+      header = Bytes.new(AgeSh::Framer::FRAME_HEADER_SIZE)
+      io.write(header)
+      io.write_byte(0x7F_u8)
+      io.rewind
+
+      assert_equal 0, AgeSh::Framer.read_message(io).size
+      assert_equal 0x7F_u8, io.read_byte
+    end
   end
 end

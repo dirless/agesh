@@ -335,8 +335,9 @@ module AgeSh
       # Fiber 1: stdin -> socket. Sends TAG_SESSION_END once stdin is done, or
       # as a best effort if the pump stops for another reason.
       spawn do
-        Pipeline.run(stdin_io) do |chunk|
-          writer.send_frame(Constants::TAG_DATA, chunk)
+        Pipeline.run(stdin_io, prefix: 1) do |chunk|
+          chunk[0] = Constants::TAG_DATA
+          writer.send_prefaced(chunk)
         end
       rescue ex
         Logger.debug("stdin pump stopped: #{ex.message}")

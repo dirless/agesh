@@ -56,6 +56,31 @@ describe AgeSh::Transport do
       ct = sender.encrypt(Bytes.new(0))
       assert_equal Bytes.new(0), receiver.decrypt(ct)
     end
+
+    it "refuses to encrypt or decrypt once the counter is exhausted" do
+      key = Random::Secure.random_bytes(32)
+      direction = AgeSh::Transport::Direction.new(key, UInt32::MAX)
+
+      assert_raises_message(AgeSh::Error, "Transport counter exhausted") do
+        direction.encrypt("one too many".to_slice)
+      end
+      assert_raises_message(AgeSh::Error, "Transport counter exhausted") do
+        direction.decrypt(Random::Secure.random_bytes(AgeSh::Transport::TAG_SIZE + 1))
+      end
+    end
+
+    it "uses the counter it starts at and stops at the last nonce" do
+      key = Random::Secure.random_bytes(32)
+      sender = AgeSh::Transport::Direction.new(key, UInt32::MAX - 1)
+      receiver = AgeSh::Transport::Direction.new(key, UInt32::MAX - 1)
+
+      record = sender.encrypt("the last nonce".to_slice)
+      assert_equal "the last nonce".to_slice, receiver.decrypt(record)
+
+      assert_raises_message(AgeSh::Error, "Transport counter exhausted") do
+        sender.encrypt("one too many".to_slice)
+      end
+    end
   end
 
   describe "Session" do
@@ -104,6 +129,73 @@ describe AgeSh::Transport do
         assert_equal AgeSh::Constants::TAG_DATA, tag
         assert_equal msg, payload
       end
+    end
+
+    it "rejects a payload larger than the maximum and names the limit" do
+      transport_key = Random::Secure.random_bytes(32)
+      sender = AgeSh::Transport::Session.new(transport_key, AgeSh::Transport::Role::Client)
+      limit = AgeSh::Constants::MAX_PAYLOAD_SIZE
+      payload = Bytes.new(limit + 1)
+
+      error = assert_raises_message(AgeSh::Error, /Payload too large: #{limit + 1} > #{limit}/) do
+        sender.send_frame(AgeSh::Constants::TAG_DATA, payload)
+      end
+      assert_includes error.message.to_s, limit.to_s
+    end
+
+    it "seals a record whose plaintext is already prefaced with its tag" do
+      transport_key = Random::Secure.random_bytes(32)
+      sender = AgeSh::Transport::Session.new(transport_key, AgeSh::Transport::Role::Client)
+      receiver = AgeSh::Transport::Session.new(transport_key, AgeSh::Transport::Role::Server)
+
+      framed = Bytes.new(1 + 5)
+      framed[0] = AgeSh::Constants::TAG_DATA
+      "hello".to_slice.copy_to(framed[1, 5])
+
+      tag, payload = receiver.recv_record(unframe(sender.send_prefaced(framed)))
+      assert_equal AgeSh::Constants::TAG_DATA, tag
+      assert_equal "hello", String.new(payload)
+    end
+
+    it "produces the same wire records as send_frame for the same input" do
+      transport_key = Random::Secure.random_bytes(32)
+      by_frame = AgeSh::Transport::Session.new(transport_key, AgeSh::Transport::Role::Client)
+      by_prefaced = AgeSh::Transport::Session.new(transport_key, AgeSh::Transport::Role::Client)
+
+      payload = "same bytes".to_slice
+      framed = Bytes.new(1 + payload.size)
+      framed[0] = AgeSh::Constants::TAG_WINDOW_RESIZE
+      payload.copy_to(framed[1, payload.size])
+
+      assert_equal by_frame.send_frame(AgeSh::Constants::TAG_WINDOW_RESIZE, payload),
+        by_prefaced.send_prefaced(framed)
+    end
+
+    it "rejects a prefaced record that is empty or too large" do
+      transport_key = Random::Secure.random_bytes(32)
+      sender = AgeSh::Transport::Session.new(transport_key, AgeSh::Transport::Role::Client)
+      limit = AgeSh::Constants::MAX_PAYLOAD_SIZE
+
+      assert_raises(AgeSh::Error) { sender.send_prefaced(Bytes.new(0)) }
+      assert_raises_message(AgeSh::Error, /Payload too large/) do
+        sender.send_prefaced(Bytes.new(2 + limit))
+      end
+      # Exactly the limit, tag included, is fine.
+      assert sender.send_prefaced(Bytes.new(1 + limit)).size > 0
+    end
+
+    it "accepts a payload of exactly the maximum" do
+      transport_key = Random::Secure.random_bytes(32)
+      sender = AgeSh::Transport::Session.new(transport_key, AgeSh::Transport::Role::Client)
+      receiver = AgeSh::Transport::Session.new(transport_key, AgeSh::Transport::Role::Server)
+      payload = Random::Secure.random_bytes(AgeSh::Constants::MAX_PAYLOAD_SIZE)
+
+      frame = sender.send_frame(AgeSh::Constants::TAG_DATA, payload)
+      assert_equal AgeSh::Constants::MAX_RECORD_SIZE, frame.size - AgeSh::Framer::FRAME_HEADER_SIZE
+
+      tag, received = receiver.recv_record(unframe(frame))
+      assert_equal AgeSh::Constants::TAG_DATA, tag
+      assert_equal payload, received
     end
   end
 end

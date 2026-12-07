@@ -21,14 +21,24 @@ module AgeSh
     # The chunk is only valid until the block returns: it is one of `window`
     # recycled buffers, so a sink that keeps the slice (rather than consuming it)
     # must copy it first.
-    def self.run(source : IO, window : Int32 = DEFAULT_WINDOW, &consume : Bytes -> Nil) : Nil
+    #
+    # `prefix` reserves that many bytes in front of the payload, zeroed for every
+    # chunk and not counted in the bytes read. A sink that puts a header byte
+    # there (the transport's channel tag) can then encrypt the chunk in place
+    # instead of copying it, which is what the bulk paths do.
+    def self.run(source : IO, window : Int32 = DEFAULT_WINDOW, prefix : Int32 = 0, &consume : Bytes -> Nil) : Nil
       recycle = Channel(Bytes).new(window)
-      window.times { recycle.send(Bytes.new(Constants::MAX_PAYLOAD_SIZE)) }
+      window.times { recycle.send(Bytes.new(prefix + Constants::MAX_PAYLOAD_SIZE)) }
 
       produce = -> : Chunk? do
         buffer = recycle.receive
-        count = source.read(buffer)
-        count == 0 ? nil : Chunk.new(buffer, buffer[0, count])
+        count = source.read(buffer[prefix, buffer.size - prefix])
+        if count == 0
+          nil
+        else
+          buffer.fill(0u8, 0, prefix)
+          Chunk.new(buffer, buffer[0, prefix + count])
+        end
       end
 
       run(produce, window, recycle, &consume)

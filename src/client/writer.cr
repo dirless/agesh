@@ -18,6 +18,14 @@ module AgeSh
         end
       end
 
+      # The bulk path: `framed[0]` is already the tag and `framed[1, ..]` the
+      # payload, so the transport can seal it without copying it first.
+      def send_prefaced(framed : Bytes) : Nil
+        @mutex.synchronize do
+          Framer.write_frame(@io, @transport.send_prefaced(framed))
+        end
+      end
+
       # Ends the session: sent when stdin reaches EOF, and as a best effort when
       # a proxy stops for another reason, so a dead socket is not an error here.
       def send_session_end : Nil

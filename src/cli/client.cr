@@ -102,11 +102,12 @@ module AgeSh
 
       # Fiber 1: stdin -> socket
       spawn do
-        buf = Bytes.new(Constants::MAX_PAYLOAD_SIZE)
+        buf = Bytes.new(1 + Constants::MAX_PAYLOAD_SIZE)
+        buf[0] = Constants::TAG_DATA
         loop do
-          count = stdin.read(buf)
+          count = stdin.read(buf[1, buf.size - 1])
           break if count == 0
-          writer.send_frame(Constants::TAG_DATA, buf[0, count])
+          writer.send_prefaced(buf[0, 1 + count])
         end
       rescue ex
         failure.record(ex) unless ex.is_a?(IO::Error)

@@ -16,6 +16,14 @@ module AgeSh
           Framer.write_frame(@socket, @transport.send_frame(tag, payload))
         end
       end
+
+      # The bulk path: `framed[0]` is already the tag and `framed[1, ..]` the
+      # payload, so the transport can seal it without copying it first.
+      def send_prefaced(framed : Bytes) : Nil
+        @write_mutex.synchronize do
+          Framer.write_frame(@socket, @transport.send_prefaced(framed))
+        end
+      end
     end
   end
 end
