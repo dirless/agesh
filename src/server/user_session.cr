@@ -72,11 +72,16 @@ module AgeSh
       LibC._exit(1) if LibC.setuid(user_info.uid) < 0
     end
 
-    # Wait for a child process to exit. Returns exit status.
+    # Wait for a child process to exit. Returns the raw wait status.
+    #
+    # Crystal traps SIGCHLD for the whole process and reaps every child with
+    # waitpid(-1, WNOHANG), including the ones this server forks itself, so a
+    # plain waitpid(pid) usually loses that race: it returns -1/ECHILD, leaves
+    # the status at 0, and a failing command is reported as a success. The
+    # channel Crystal keeps for its own children reports the status whether the
+    # child was reaped before or after this call.
     def self.wait(pid : Int32) : Int32
-      status = 0
-      LibC.waitpid(pid, pointerof(status), 0)
-      status
+      Crystal::System::SignalChildHandler.wait(pid).receive
     end
 
     # Extract exit code from raw waitpid status (POSIX macro equivalents).
