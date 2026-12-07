@@ -47,6 +47,7 @@ module AgeSh
 
       # Connect
       socket = TCPSocket.new(config.host, config.port)
+      socket.tcp_nodelay = true
 
       begin
         # Phase 1: Handshake

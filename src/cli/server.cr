@@ -27,6 +27,9 @@ module AgeSh
 
       loop do
         client = server.accept
+        # Records are written whole, so Nagle only ever holds back a small
+        # control record (a resize, an exit code) behind an unacknowledged one.
+        client.tcp_nodelay = true
         client_addr = client.remote_address
         Logger.info("New connection from #{client_addr}")
 

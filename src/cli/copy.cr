@@ -83,6 +83,7 @@ module AgeSh
       begin
         # Connect
         socket = TCPSocket.new(host, port)
+        socket.tcp_nodelay = true
 
         # Ignore SIGPIPE — prevents broken-pipe signals during socket writes
         LibC.signal(LibC::SIGPIPE, LibC::SIG_IGN)
