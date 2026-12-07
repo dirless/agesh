@@ -72,14 +72,15 @@ module AgeSh
     end
 
     # Server-side authentication. Returns the username on success.
-    # key_resolver is called with the username and returns the authorized_keys path
-    # to check. A nil path denies authentication.
+    # key_resolver is called with the username and returns the authorized_keys
+    # path to check together with the uid that must own it, which is the uid the
+    # session would run as. A nil result denies authentication.
     # Raises Error on auth failure.
     def self.server(
       transport : Transport::Session,
       io : IO,
       transcript : Bytes,
-      key_resolver : Proc(String, String?),
+      key_resolver : Proc(String, {String, LibC::UidT}?),
     ) : String
       # Read auth request
       encrypted_request = Framer.read_message(io)
@@ -102,13 +103,14 @@ module AgeSh
         raise Error.new("Invalid public key format from #{Sanitize.text(username)}")
       end
 
-      # Check authorized_keys using the per-user path returned by the resolver
-      path = key_resolver.call(username)
-      if path.nil?
+      # Check authorized_keys using the per-user path and uid from the resolver
+      target = key_resolver.call(username)
+      if target.nil?
         send_auth_result(transport, io, false, "Authentication failed")
         raise Error.new("No authorized_keys path for #{Sanitize.text(username)}")
       end
-      unless AuthorizedKeys.authorized?(path, pubkey_str)
+      path, target_uid = target
+      unless AuthorizedKeys.authorized?(path, pubkey_str, target_uid)
         send_auth_result(transport, io, false, "Authentication failed")
         raise Error.new("Unauthorized key for #{Sanitize.text(username)}")
       end

@@ -46,8 +46,8 @@ module AuthFlow
     end
   end
 
-  def fixed_resolver(path : String) : Proc(String, String?)
-    Proc(String, String?).new { |_username| path }
+  def fixed_resolver(path : String) : Proc(String, {String, LibC::UidT}?)
+    Proc(String, {String, LibC::UidT}?).new { |_username| {path, LibC.getuid} }
   end
 
   def index_of(haystack : Bytes, needle : Bytes) : Int32?

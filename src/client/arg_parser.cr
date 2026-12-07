@@ -18,21 +18,28 @@ module AgeSh
 
         options, positionals = ::AgeSh::Args.split_end_of_options(args)
 
+        # Only one operand is a host. Any further one is a typo or an argument
+        # a wrapper appended, and silently connecting to the last one would go
+        # somewhere the user did not ask for.
+        host_supplied = false
         i = 0
         while i < options.size
           arg = options[i]
           if arg.starts_with?("-")
             i, port, identity, known_hosts = consume_option(options, i, port, identity, known_hosts)
           else
+            raise UsageError.new("unexpected argument: #{arg}") if host_supplied
             username, host, port = parse_host_arg(arg, username, port)
+            host_supplied = true
           end
           i += 1
         end
 
         # Everything after a bare "--" is a host, even when it starts with "-".
-        # There is exactly one of them: a second operand is a typo, and silently
-        # connecting to the last one would go somewhere the user did not ask for.
         unless positionals.empty?
+          if host_supplied
+            raise UsageError.new("unexpected argument: #{positionals[0]}")
+          end
           raise UsageError.new("unexpected argument: #{positionals[1]}") if positionals.size > 1
           username, host, port = parse_host_arg(positionals[0], username, port)
         end

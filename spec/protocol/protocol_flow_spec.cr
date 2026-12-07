@@ -77,8 +77,8 @@ module ProtocolFlow
     end
   end
 
-  def fixed_resolver(path : String) : Proc(String, String?)
-    Proc(String, String?).new { |_username| path }
+  def fixed_resolver(path : String) : Proc(String, {String, LibC::UidT}?)
+    Proc(String, {String, LibC::UidT}?).new { |_username| {path, LibC.getuid} }
   end
 end
 
@@ -250,7 +250,7 @@ describe "protocol flow" do
     transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
 
     server_side = Channel(ProtocolFlow::Side(String)).new(1)
-    resolver = Proc(String, String?).new { |_username| nil }
+    resolver = Proc(String, {String, LibC::UidT}?).new { |_username| nil }
     ProtocolFlow.in_fiber(server_side) do
       AgeSh::Authentication.server(server_transport, server_io, transcript, resolver)
     end

@@ -51,6 +51,19 @@ describe AgeSh::Server::ExecTeardown do
 
       assert_equal 0x300, status
     end
+    it "returns no status when the client disconnects instead of ending the session" do
+      # No pump and no child event ever arrives, only the disconnect. The wait
+      # must end rather than pin the connection on a child that may keep
+      # running, and no status comes back because nobody could receive one.
+      # Pid 0 names no signallable group, so the escalation touches nothing.
+      disconnected = Channel(Nil).new(1)
+      disconnected.send(nil)
+
+      status = AgeSh::Server::ExecTeardown.await_exec_end(
+        Channel(Nil).new(1), running_child, 0, disconnected: disconnected, grace: 1.millisecond)
+
+      assert_nil status
+    end
   end
 
   describe ".await_child_exit" do
@@ -149,6 +162,52 @@ describe AgeSh::Server::ExecTeardown do
       AgeSh::UserSession.wait(pid)
 
       AgeSh::Server::ExecTeardown.signal_group(pid, LibC::SIGKILL)
+    end
+  end
+
+  describe ".group_leader?" do
+    it "is true for a session child that called setsid" do
+      info = AgeSh::UserInfo.new(ENV["USER"]? || "nobody", LibC.getuid, LibC.getgid, "/", nil)
+      child = AgeSh::ExecSession.spawn_with_pipes(["sleep", "30"], info)
+      pid = child.child_pid
+
+      begin
+        # The child has to reach its setsid before it leads a group of its own,
+        # so the check is retried for a moment instead of racing the fork.
+        deadline = Time.instant + 2.seconds
+        until AgeSh::Server::ExecTeardown.group_leader?(pid) || Time.instant > deadline
+          sleep 1.millisecond
+        end
+
+        assert AgeSh::Server::ExecTeardown.group_leader?(pid)
+      ensure
+        LibC.close(child.stdin_fd)
+        LibC.close(child.stdout_fd)
+        LibC.close(child.stderr_fd)
+        AgeSh::Server::ExecTeardown.terminate_child(pid, grace: 50.milliseconds)
+      end
+    end
+
+    it "is false for a process that is not its own group leader" do
+      # A plain fork stays in the spec process's group, so its pid and its group
+      # id differ: a recycled pid in that state must never be signalled.
+      pid = LibC.fork
+      if pid == 0
+        LibC.kill(LibC.getpid, LibC::SIGSTOP)
+        LibC._exit(0)
+      end
+
+      begin
+        refute AgeSh::Server::ExecTeardown.group_leader?(pid)
+      ensure
+        LibC.kill(pid, LibC::SIGKILL) rescue nil
+        AgeSh::UserSession.wait(pid) rescue nil
+      end
+    end
+
+    it "is false for a pid that cannot name a group" do
+      refute AgeSh::Server::ExecTeardown.group_leader?(0)
+      refute AgeSh::Server::ExecTeardown.group_leader?(-1)
     end
   end
 end

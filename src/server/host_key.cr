@@ -48,6 +48,7 @@ module AgeSh
 
       def self.load(path : String) : Key
         raise Error.new("host key not found: #{path}") unless File.exists?(path)
+        tighten(path)
         secret = secret_key_line(path)
         begin
           hrp, secret_bytes = Age::Bech32.decode(secret)
@@ -62,6 +63,16 @@ module AgeSh
         rescue ex : Age::Error
           raise Error.new("invalid host key in #{path}: #{ex.message}")
         end
+      end
+
+      # An existing key left readable by other users is tightened to 0600, and
+      # the server refuses to start if that fails: this key is what every client
+      # pins, so a readable copy is a forgery tool, not just a tidiness issue.
+      private def self.tighten(path : String) : Nil
+        return if (File.info(path).permissions.value.to_i32 & 0o077) == 0
+        File.chmod(path, 0o600)
+      rescue ex : File::Error
+        raise Error.new("host key #{path} is readable by other users and cannot be tightened: #{ex.message}")
       end
 
       private def self.keypair_to_key(keypair) : Key

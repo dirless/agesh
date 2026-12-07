@@ -11,16 +11,17 @@ module AgeSh
     # Mode bits that let somebody other than the owner write.
     GROUP_OR_WORLD_WRITE = 0o022
 
-    # Whether `pubkey_str` is authorized by the file at `path`. A missing or
-    # unreadable file authorizes nobody, and neither does one that another local
-    # user could have written: see `insecure_path_reason`.
+    # Whether `pubkey_str` is authorized by the file at `path` for the account
+    # whose uid is `target_uid`, which is the account the session would run as.
+    # A missing or unreadable file authorizes nobody, and neither does one that
+    # another local user could have written: see `insecure_path_reason`.
     #
     # A line matches when it spells the key exactly (the fast path, and what
     # the client sends) or when it decodes to the same public-key bytes: age
     # keys are bech32, which is case-insensitive, so the same key may be
     # written in either case.
-    def self.authorized?(path : String, pubkey_str : String) : Bool
-      if reason = insecure_path_reason(path)
+    def self.authorized?(path : String, pubkey_str : String, target_uid : LibC::UidT) : Bool
+      if reason = insecure_path_reason(path, target_uid)
         Logger.error("Refusing #{path}: #{reason}")
         return false
       end
@@ -41,14 +42,13 @@ module AgeSh
 
     # The sshd StrictModes check, applied at read time: the key file and the
     # .age directory holding it must not be writable by group or other, and must
-    # belong to the user whose home directory holds them (root and the server's
-    # own user are accepted, as sshd accepts root). Without it a local user who
-    # can write anywhere in a home directory can plant a key there and log in as
-    # its owner.
+    # belong to the account the session is for or to root, as sshd accepts a key
+    # file root provisioned. Without it a local user who can write anywhere in a
+    # home directory can plant a key there and log in as its owner.
     #
     # nil means the path is acceptable; anything else is the reason it is not.
     # A path that does not exist is not "insecure", it just authorizes nobody.
-    def self.insecure_path_reason(path : String) : String?
+    def self.insecure_path_reason(path : String, target_uid : LibC::UidT) : String?
       file = File.info?(path)
       return unless file
 
@@ -68,7 +68,7 @@ module AgeSh
         return reason if reason
       end
 
-      ownership_reason(path, dir_path, file, dir, home)
+      ownership_reason(path, dir_path, file, dir, target_uid)
     end
 
     # A path other users can write to is a path they can plant a key in. A
@@ -80,16 +80,15 @@ module AgeSh
       "#{path} is writable by group or other"
     end
 
-    # The key file and its .age directory have to belong to the account they are
-    # read for: the owner of the home directory holding them, root for a key the
-    # administrator provisioned, or the user this server itself runs as, which is
-    # the only account it can start a session for anyway. A file planted by
-    # another local user fails all three.
-    private def self.ownership_reason(path : String, dir_path : String, file : File::Info, dir : File::Info, home : File::Info?) : String?
-      expected = [LibC.getuid.to_s, "0"]
-      expected << home.owner_id if home && home.directory?
+    # The key file and its .age directory have to belong to the account the
+    # session is for, or to root for a key the administrator provisioned. The
+    # owner of the home directory is deliberately not accepted in their place:
+    # two accounts can share an attacker-owned home, and a key planted there
+    # would then authorize a session as the other account.
+    private def self.ownership_reason(path : String, dir_path : String, file : File::Info, dir : File::Info, target_uid : LibC::UidT) : String?
+      expected = [target_uid.to_s, "0"]
       return if expected.includes?(file.owner_id) && expected.includes?(dir.owner_id)
-      "#{path} or #{dir_path} is not owned by the user it belongs to"
+      "#{path} or #{dir_path} is not owned by the account it is read for"
     end
 
     private def self.writable_by_others?(info : File::Info) : Bool

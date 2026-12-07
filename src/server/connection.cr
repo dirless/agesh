@@ -8,7 +8,15 @@ module AgeSh
 
       @session_started = Atomic(Int32).new(0)
 
-      def initialize(@socket : TCPSocket, @config : Config, @host_key : HostKey::Key)
+      # `key_paths` overrides where a user's authorized_keys is looked up. The
+      # default reads it from the account's own home; a spec supplies its own so
+      # it can authenticate without touching a real ~/.age.
+      def initialize(
+        @socket : TCPSocket,
+        @config : Config,
+        @host_key : HostKey::Key,
+        @key_paths : Proc(String, {String, LibC::UidT}?)? = nil,
+      )
       end
 
       # True once the data channel is running. The accept loop's pre-session
@@ -22,6 +30,17 @@ module AgeSh
         @session_started.set(1)
       end
 
+      # The authorized_keys file and owning uid of the account a session would
+      # run as, or nil for an account with no home directory.
+      private def default_key_paths : Proc(String, {String, LibC::UidT}?)
+        Proc(String, {String, LibC::UidT}?).new do |uname|
+          info = UserInfo.lookup(uname)
+          home = info.try(&.home)
+          next unless info && home
+          {File.join(home, Constants::AUTHORIZED_KEYS_DIR, Constants::AUTHORIZED_KEYS_FILE), info.uid}
+        end
+      end
+
       def run : Nil
         # Phase 1: Handshake, which also makes the server prove it holds its
         # long-term host key to the client.
@@ -31,14 +50,11 @@ module AgeSh
           handshake.client_pub, handshake.server_pub, @host_key.public_bytes, handshake.nonce
         )
 
-        # Phase 2: Authentication
-        key_resolver = Proc(String, String?).new do |uname|
-          info = UserInfo.lookup(uname)
-          home = info.try(&.home)
-          next unless home
-          File.join(home, Constants::AUTHORIZED_KEYS_DIR, Constants::AUTHORIZED_KEYS_FILE)
-        end
-        username = Authentication.server(transport, @socket, transcript, key_resolver)
+        # Phase 2: Authentication. The resolver hands back the key file and the
+        # uid of the account it belongs to, so authorization binds to the
+        # account the session would run as rather than to whoever owns the home.
+        key_paths = @key_paths || default_key_paths
+        username = Authentication.server(transport, @socket, transcript, key_paths)
 
         # Look up the user
         user_info = UserInfo.lookup(username)
@@ -63,7 +79,7 @@ module AgeSh
           raise Error.new("Unknown session setup type: #{msg_type ? "0x#{msg_type.to_s(16)}" : "empty"}")
         end
       rescue ex : Exception
-        Logger.error("Connection error: #{ex.message}")
+        Logger.error("Connection error: #{Sanitize.text(ex.message || "")}")
       ensure
         @socket.close rescue nil
       end
@@ -86,7 +102,7 @@ module AgeSh
         rescue ex : Error
           ready = Messages.write_session_ready(false, "Malformed session setup")
           channel.send_frame(Constants::TAG_DATA, ready) rescue nil
-          Logger.info("Session rejected: malformed setup for user=#{Sanitize.text(username)}: #{ex.message}")
+          Logger.info("Session rejected: malformed setup for user=#{Sanitize.text(username)}: #{Sanitize.text(ex.message || "")}")
           return
         end
 
@@ -103,7 +119,7 @@ module AgeSh
           LibC.close(master_fd) if master_fd >= 0
           ready = Messages.write_session_ready(false, "Failed to start shell")
           channel.send_frame(Constants::TAG_DATA, ready) rescue nil
-          Logger.error("Shell spawn failed for user=#{Sanitize.text(username)}: #{ex.message}")
+          Logger.error("Shell spawn failed for user=#{Sanitize.text(username)}: #{Sanitize.text(ex.message || "")}")
           raise ex
         end
 
@@ -119,11 +135,11 @@ module AgeSh
           # started yet and its ensure is the only other place that does it.
           LibC.close(master_fd) rescue nil
           ExecTeardown.terminate_child(child_pid, TEARDOWN_GRACE)
-          Logger.info("Session aborted before it started: user=#{username} pid=#{child_pid}")
+          Logger.info("Session aborted before it started: user=#{Sanitize.text(username)} pid=#{child_pid}")
           return
         end
 
-        Logger.info("Session started: user=#{Sanitize.text(username)} pid=#{child_pid} term=#{term_type} #{rows16}x#{cols16}")
+        Logger.info("Session started: user=#{Sanitize.text(username)} pid=#{child_pid} term=#{Sanitize.text(term_type)} #{rows16}x#{cols16}")
 
         mark_session_started
 
@@ -151,7 +167,7 @@ module AgeSh
         rescue ex : Error
           ready = Messages.write_session_ready(false, "Malformed exec setup")
           channel.send_frame(Constants::TAG_DATA, ready)
-          Logger.info("Exec rejected: malformed setup for user=#{Sanitize.text(username)}: #{ex.message}")
+          Logger.info("Exec rejected: malformed setup for user=#{Sanitize.text(username)}: #{Sanitize.text(ex.message || "")}")
           return
         end
 
@@ -171,7 +187,7 @@ module AgeSh
         rescue ex
           ready = Messages.write_session_ready(false, "Failed to start command")
           channel.send_frame(Constants::TAG_DATA, ready) rescue nil
-          Logger.error("Exec failed: user=#{Sanitize.text(username)} error=#{ex.message}")
+          Logger.error("Exec failed: user=#{Sanitize.text(username)} error=#{Sanitize.text(ex.message || "")}")
           return
         end
 
@@ -187,7 +203,7 @@ module AgeSh
           LibC.close(exec_result.stdout_fd) rescue nil
           LibC.close(exec_result.stderr_fd) rescue nil
           ExecTeardown.terminate_child(exec_result.child_pid, TEARDOWN_GRACE)
-          Logger.info("Exec aborted before it started: user=#{username} pid=#{exec_result.child_pid}")
+          Logger.info("Exec aborted before it started: user=#{Sanitize.text(username)} pid=#{exec_result.child_pid}")
           return
         end
 
@@ -292,7 +308,11 @@ module AgeSh
 
         # Fiber 2: Socket -> child stdin.
         # On TAG_SESSION_END or error, closes child stdin so the child gets EOF.
-        pump_input(transport, socket, stdin_io)
+        # An end that is not the client's explicit session end is a disconnect,
+        # and is reported so the teardown does not wait on a session nobody is
+        # left to read: see `ExecTeardown.abandon_after_disconnect`.
+        disconnected = Channel(Nil).new(1)
+        pump_input(transport, socket, stdin_io, disconnected)
 
         # Reap the child on its own fiber so its exit can end the teardown even
         # while a pump is still parked on a pipe that a grandchild inherited.
@@ -304,7 +324,9 @@ module AgeSh
           exited.send(nil)
         end
 
-        status = ExecTeardown.await_exec_end(done, exited, exec_result.child_pid, grace: TEARDOWN_GRACE)
+        status = ExecTeardown.await_exec_end(
+          done, exited, exec_result.child_pid, grace: TEARDOWN_GRACE, disconnected: disconnected
+        )
         Logger.debug("Exec proxy loop ended")
       ensure
         # Closing a pump's IO is what stops one that had to be abandoned: the
@@ -335,18 +357,35 @@ module AgeSh
         end
       end
 
-      private def pump_input(transport, socket : TCPSocket, stdin_io : IO::FileDescriptor) : Nil
+      private def pump_input(
+        transport,
+        socket : TCPSocket,
+        stdin_io : IO::FileDescriptor,
+        disconnected : Channel(Nil),
+      ) : Nil
         spawn do
           reader = RecordReader.new(transport, socket)
-          fill = ->(buffer : Bytes) { read_exec_socket_payload(reader, buffer) }
+          clean_end = true
+          fill = ->(buffer : Bytes) do
+            payload, clean = read_exec_socket_payload(reader, buffer)
+            clean_end = clean
+            payload
+          end
           Pipeline.run_filled(fill) do |chunk|
             stdin_io.write(chunk)
           end
         rescue ex
           Logger.debug("Exec stdin pump error: #{ex.message}")
+          clean_end = false
         ensure
           # The pump owns this IO: closing it here is what gives the child EOF.
           stdin_io.close rescue nil
+          # A pump that stopped for any reason other than the client's own
+          # session end means the socket is gone: the session cannot finish on
+          # its own once the child stops reading, so teardown has to be told.
+          unless clean_end
+            disconnected.send(nil) rescue nil
+          end
         end
       end
 
@@ -378,21 +417,22 @@ module AgeSh
       end
 
       # Reads decrypted exec data records into `dst` (a whole plaintext record)
-      # and returns the next payload, or nil at session end. A clean EOF from
-      # the client ends the stream too; a truncated or failed record raises
-      # `Error`, which the pump logs and treats as the end. A record carrying
-      # any other tag is logged and skipped, never handed on as an empty chunk.
-      private def read_exec_socket_payload(reader : RecordReader, dst : Bytes) : Bytes?
+      # and returns the next payload together with whether the stream ended the
+      # way the client asked it to. A nil payload means the pump stops: `true`
+      # is a TAG_SESSION_END, `false` is a disconnect (clean EOF, a truncated or
+      # failed record, or a tag the pump cannot use). A record carrying any other
+      # tag is logged and skipped, never handed on as an empty chunk.
+      private def read_exec_socket_payload(reader : RecordReader, dst : Bytes) : {Bytes?, Bool}
         loop do
           record = reader.next(dst)
-          return unless record
+          return {nil, false} unless record
           tag, payload = record
 
           case tag
           when Constants::TAG_DATA
-            return payload
+            return {payload, false}
           when Constants::TAG_SESSION_END
-            return
+            return {nil, true}
           else
             Logger.warn("Unknown data channel tag in exec mode: #{tag}")
           end
@@ -408,6 +448,78 @@ module AgeSh
         Logger.debug("Window resize: #{size[0]}x#{size[1]}")
       rescue ex : Error
         Logger.debug("Ignoring failed window resize: #{ex.message}")
+      end
+    end
+
+    # Closes connections that have not reached a session by their deadline.
+    #
+    # One monitor fiber serves every connection instead of one sleeper per
+    # connection. A peer that connects and drops would otherwise leave its
+    # sleeper alive for the whole deadline, holding the connection and socket it
+    # captured, so a churning client could accumulate sleepers at
+    # connections-per-second times the deadline while the connection limits only
+    # ever counted the live ones.
+    class PreSessionWatchdog
+      # How often expiry is checked. It bounds how late a close can be, not how
+      # long a stuck connection is given.
+      SWEEP_INTERVAL = 1.second
+
+      private record Waiter,
+        connection : Connection,
+        socket : TCPSocket,
+        label : String,
+        expires_at : Time::Instant
+
+      @waiters = [] of Waiter
+      @mutex = Mutex.new
+
+      def initialize(@deadline : Time::Span, @sweep : Time::Span = SWEEP_INTERVAL)
+      end
+
+      # Number of connections still waiting for a session. A connection that
+      # finished, or that has been swept, is no longer kept, so this stays
+      # bounded by the number of connections actually in flight.
+      def size : Int32
+        @mutex.synchronize { @waiters.size }
+      end
+
+      # Starts watching `connection`: after `deadline` it is closed unless a
+      # session has started or `unwatch` has removed it.
+      def watch(connection : Connection, socket : TCPSocket, label : String) : Nil
+        expires_at = Time.instant + @deadline
+        @mutex.synchronize { @waiters << Waiter.new(connection, socket, label, expires_at) }
+      end
+
+      # Stops watching `connection`; call this whenever it stops, so a failed
+      # connection does not stay registered until its deadline.
+      def unwatch(connection : Connection) : Nil
+        @mutex.synchronize { @waiters.reject!(&.connection.same?(connection)) }
+      end
+
+      # Sweeps forever. One of these runs per listener, for the life of the
+      # process.
+      def run : Nil
+        loop do
+          sleep @sweep
+          close_expired
+        end
+      end
+
+      # Closes the connections whose deadline has passed, unless they got a
+      # session in the meantime: an idle session is legitimate and never timed.
+      def close_expired : Nil
+        now = Time.instant
+        expired = @mutex.synchronize do
+          due, waiting = @waiters.partition { |waiter| waiter.expires_at <= now }
+          @waiters = waiting
+          due
+        end
+
+        expired.each do |waiter|
+          next if waiter.connection.session_started?
+          Logger.warn("Closing connection from #{waiter.label}: no session within #{@deadline}")
+          waiter.socket.close rescue nil
+        end
       end
     end
   end

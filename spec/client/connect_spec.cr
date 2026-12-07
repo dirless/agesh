@@ -13,7 +13,8 @@ end
 # A scratch known_hosts path, removed even when an assertion fails.
 private def with_connection_known_hosts(&block : String ->) : Nil
   dir = File.tempname("agesh-connect-spec")
-  Dir.mkdir_p(dir)
+  # 0700 so the known_hosts directory check does not depend on the umask.
+  Dir.mkdir_p(dir, mode: 0o700)
   begin
     block.call(File.join(dir, "known_hosts"))
   ensure
@@ -184,6 +185,23 @@ describe AgeSh::Client::Connect do
         end
 
         assert_includes File.read(path), entry
+      end
+    end
+
+    it "refuses to use a pin file another local user could rewrite" do
+      host_key = connection_host_key
+
+      with_connection_known_hosts do |path|
+        known_hosts = AgeSh::Client::KnownHosts.new(path)
+        known_hosts.record("example.com", 2202, AgeSh::Handshake.host_key_string(host_key.public_bytes))
+        File.chmod(File.dirname(path), 0o777)
+
+        with_connection(host_key) do |io, _results|
+          error = assert_raises(AgeSh::Error) do
+            AgeSh::Client::Connect.establish(io, "example.com", 2202, known_hosts, IO::Memory.new)
+          end
+          assert_includes error.message.to_s, "writable"
+        end
       end
     end
 

@@ -155,20 +155,26 @@ module AgeSh
     end
 
     # The supplementary groups for `user_info`, or nil when this server does not
-    # need to install any: only a root server drops to another user.
+    # need to install any: only a server with effective root drops to another
+    # user. Effective, not real: a setuid/setgid launch can hold root
+    # effective privileges while its real ids name somebody else.
     def self.root_groups(user_info : UserInfo) : GroupList?
-      return unless LibC.getuid == 0
+      return unless LibC.geteuid == 0
       GroupList.resolve(user_info)
     end
 
-    # Drop to the target user's uid/gid. As root this is setgid, setgroups and
-    # setuid while the effective uid is still 0. As an unprivileged server it is
-    # only a no-op when the server already runs as exactly that user.
+    # Drop to the target user's uid/gid. With effective root this is setgid,
+    # setgroups and setuid while the effective uid is still 0; an unprivileged
+    # server is only left alone when its real *and* effective ids already name
+    # the target, because real ids alone can hide an effective privilege.
     # LibC-only: safe to call in the forked child before execve.
     def self.drop_privileges(user_info : UserInfo, groups : GroupList? = nil) : Nil
-      if LibC.getuid != 0
-        return if LibC.getuid == user_info.uid && LibC.getgid == user_info.gid
+      return if runs_as?(user_info)
 
+      # Effective root can still give every id up. A split-id launch whose
+      # effective uid is not 0 has no privilege to drop and cannot be trusted to
+      # be the requested user either, so it fails instead of running on.
+      unless LibC.geteuid == 0
         # A non-root server can read another user's authorized_keys, so without
         # this check a key holder would get a shell as whoever the server runs
         # as instead of as themselves.
@@ -185,13 +191,26 @@ module AgeSh
       else
         LibC._exit(1) if LibC.initgroups(user_info.username, user_info.gid) < 0
       end
-      return if LibC.setuid(user_info.uid) >= 0
+
+      # As root this sets the real, effective and saved uid together, so no
+      # privilege survives the call.
+      if LibC.setuid(user_info.uid) >= 0 && runs_as?(user_info)
+        return
+      end
 
       # The child has no logging left after the fork, so the failure goes
       # straight to stderr: the user would otherwise see a session that exits
       # with no explanation.
       LibC.write(2, PRIVILEGE_DROP_FAILED.to_unsafe, PRIVILEGE_DROP_FAILED_SIZE)
       LibC._exit(1)
+    end
+
+    # Whether the process runs as exactly `user_info` with nothing privileged
+    # left over. Both id pairs must match: a setuid/setgid launch leaves the
+    # effective ids privileged while the real ones name the target.
+    private def self.runs_as?(user_info : UserInfo) : Bool
+      LibC.getuid == user_info.uid && LibC.geteuid == user_info.uid &&
+        LibC.getgid == user_info.gid && LibC.getegid == user_info.gid
     end
 
     # Wait for a child process to exit. Returns the raw wait status.
@@ -383,4 +402,8 @@ lib LibC
   fun setgroups(size : SizeT, grouplist : GidT*) : Int
   fun getgrouplist(user : Char*, group : GidT, groups : GidT*, ngroups : Int32*) : Int
   fun getgid : GidT
+  # Crystal's stdlib declares the real ids only; a dropped-privilege check has
+  # to look at the effective ones as well.
+  fun geteuid : UidT
+  fun getegid : GidT
 end

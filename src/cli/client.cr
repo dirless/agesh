@@ -12,6 +12,12 @@ module AgeSh
     # the user is, and must never be killed for it.
     PROTOCOL_TIMEOUT = 30.seconds
 
+    # How long the whole pre-session exchange may take. Per-read timeouts alone
+    # do not bound it: a peer can send one byte just inside each of them and keep
+    # the handshake open indefinitely, so handshake, authentication and session
+    # setup share one absolute deadline instead.
+    HANDSHAKE_TIMEOUT = 60.seconds
+
     def self.run(args : Array(String)) : Nil
       # Only a leading flag belongs to this program: later ones are operands.
       case args[0]?
@@ -48,20 +54,26 @@ module AgeSh
         socket.tcp_nodelay = true
         socket.read_timeout = PROTOCOL_TIMEOUT
 
-        # Phase 1: Handshake, with the server's host key pinned in known_hosts.
-        # A host key that changed aborts here, before any credentials are sent.
-        known_hosts = Client::KnownHosts.new(File.expand_path(config.known_hosts_file))
-        transport, transcript = Client::Connect.establish(socket, config.host, config.port, known_hosts)
+        # Phases 1-3 run under one absolute deadline: a peer that dribbles bytes
+        # just inside every per-read timeout still cannot hold the client for
+        # longer than HANDSHAKE_TIMEOUT, because the watchdog closes the socket.
+        transport, term_type, rows, cols = Deadline.run(socket, HANDSHAKE_TIMEOUT) do
+          # Phase 1: Handshake, with the server's host key pinned in known_hosts.
+          # A host key that changed aborts here, before any credentials are sent.
+          known_hosts = Client::KnownHosts.new(File.expand_path(config.known_hosts_file))
+          session, transcript = Client::Connect.establish(socket, config.host, config.port, known_hosts)
 
-        # Phase 2: Authenticate
-        Authentication.client(transport, socket, transcript, config.username,
-          identity.public_key, identity.secret_bytes, identity.public_bytes)
+          # Phase 2: Authenticate
+          Authentication.client(session, socket, transcript, config.username,
+            identity.public_key, identity.secret_bytes, identity.public_bytes)
 
-        # Phase 3: Session setup
-        AgeSh::Client::Terminal.update_winsize
-        rows, cols = AgeSh::Client::Terminal.winsize
-        term_type = AgeSh::Client::Terminal.term_type
-        Session.client_setup(transport, socket, term_type, rows, cols)
+          # Phase 3: Session setup
+          AgeSh::Client::Terminal.update_winsize
+          terminal_rows, terminal_cols = AgeSh::Client::Terminal.winsize
+          terminal_type = AgeSh::Client::Terminal.term_type
+          Session.client_setup(session, socket, terminal_type, terminal_rows, terminal_cols)
+          {session, terminal_type, terminal_rows, terminal_cols}
+        end
 
         Logger.debug("Session established: term=#{term_type} #{rows}x#{cols}")
 
@@ -182,43 +194,37 @@ module AgeSh
     end
 
     private def self.run_keygen(args : Array(String)) : Nil
+      force = args.includes?("-f") || args.includes?("--force")
       identity_dir = File.expand_path(Constants::IDENTITY_DIR, home: true)
       identity_file = File.join(identity_dir, "identity")
+      pubkey_file = File.join(identity_dir, "identity.pub")
 
-      if args.includes?("-f") || args.includes?("--force") || !File.exists?(identity_file)
-        Dir.mkdir_p(identity_dir, mode: 0o700)
-
-        keypair = Age.keygen
-
-        write_secret_file(identity_file, keypair.secret_key.value)
-
-        pubkey_file = File.join(identity_dir, "identity.pub")
-        File.write(pubkey_file, "#{keypair.public_key.value}\n")
-        File.chmod(pubkey_file, 0o644)
-
-        puts "Generated AGE identity:"
-        puts "  Secret: #{identity_file}"
-        puts "  Public: #{pubkey_file}"
-        puts ""
-        puts "Your public key (add this to the server's ~/.age/authorized_keys):"
-        puts "  #{keypair.public_key.value}"
-      else
+      if File.exists?(identity_file) && !force
         STDERR.puts "Identity file already exists: #{identity_file}"
         STDERR.puts "Use -f to overwrite."
         LibC.exit(1)
       end
-    end
 
-    # Writes the secret key readable only by its owner, from the moment the file
-    # exists: creating it 0644 and chmod-ing afterwards leaves a window in which
-    # another user can open it. With -f the file already exists, and the mode
-    # given to `open` does not apply to an existing file, so it is tightened to
-    # 0600 before the key is written into it.
-    private def self.write_secret_file(path : String, secret : String) : Nil
-      File.open(path, "w", perm: 0o600) do |file|
-        File.chmod(path, 0o600)
-        file.puts(secret)
+      # A key written through a link the user did not plant would land on some
+      # other file, so the directory and the target are validated first and a
+      # refusal is reported as one line, not a backtrace.
+      keypair = begin
+        Client::Identity.prepare_directory(identity_dir)
+        pair = Age.keygen
+        Client::Identity.write_secret(identity_file, pair.secret_key.value)
+        Client::Identity.write_public(pubkey_file, pair.public_key.value, force)
+        pair
+      rescue ex : AgeSh::Error
+        STDERR.puts "Error: #{ex.message}"
+        LibC.exit(1)
       end
+
+      puts "Generated AGE identity:"
+      puts "  Secret: #{identity_file}"
+      puts "  Public: #{pubkey_file}"
+      puts ""
+      puts "Your public key (add this to the server's ~/.age/authorized_keys):"
+      puts "  #{keypair.public_key.value}"
     end
 
     private def self.print_help(io : IO) : Nil

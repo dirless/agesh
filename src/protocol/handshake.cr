@@ -92,7 +92,7 @@ module AgeSh
         raise Error.new("Host key confirmation failed: the server could not unwrap the challenge")
       end
 
-      shared_secret = Age::X25519.shared_secret(ephem_priv, server_pub)
+      shared_secret = shared_secret(ephem_priv, server_pub)
       transport_key = Crypto::SessionKey.derive(shared_secret, ephem_pub, server_pub)
       transport = Transport::Session.new(transport_key, Transport::Role::Client)
 
@@ -125,12 +125,22 @@ module AgeSh
       end
       Framer.write_message(io, Messages.write_host_confirm(opened))
 
-      shared_secret = Age::X25519.shared_secret(ephem_priv, client_pub)
+      shared_secret = shared_secret(ephem_priv, client_pub)
       transport_key = Crypto::SessionKey.derive(shared_secret, client_pub, ephem_pub)
       transport = Transport::Session.new(transport_key, Transport::Role::Server)
 
       Logger.debug("Server handshake complete")
       ServerResult.new(client_pub, ephem_pub, nonce, transport)
+    end
+
+    # A peer's ephemeral key can be a low-order point, which the shard rejects
+    # by raising its own Age::Error. That is a hostile handshake value rather
+    # than an internal bug, so it becomes this project's error and a caller
+    # reports one clean protocol failure instead of a backtrace.
+    private def self.shared_secret(private_key : Bytes, peer_public : Bytes) : Bytes
+      Age::X25519.shared_secret(private_key, peer_public)
+    rescue ex : Age::Error
+      raise Error.new("X25519 key exchange rejected: #{ex.message}")
     end
   end
 end

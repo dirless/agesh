@@ -7,7 +7,12 @@ private def with_temp_dir(&)
   begin
     yield dir
   ensure
-    Dir.children(dir).each { |name| File.delete(File.join(dir, name)) rescue nil }
+    Dir.children(dir).each do |name|
+      path = File.join(dir, name)
+      # A test that left a subdirectory or a link gets the same cleanup.
+      Dir.delete(path) rescue nil
+      File.delete(path) rescue nil
+    end
     Dir.delete(dir) rescue nil
   end
 end
@@ -202,6 +207,146 @@ describe AgeSh::Client::Identity do
       _, error = capture_io { AgeSh::Client::Identity.load(path) }
 
       assert_equal "", error
+    end
+  end
+
+  it "tightens an exposed identity file after warning about it" do
+    with_temp_dir do |dir|
+      keypair = Age.keygen
+      path = File.join(dir, "identity")
+      write_identity(path, "#{keypair.secret_key.value}\n")
+      File.chmod(path, 0o644)
+
+      _, error = capture_io do
+        assert_equal keypair.public_key.value, AgeSh::Client::Identity.load(path).public_key
+      end
+
+      # The warning is advice; loading must also make it true.
+      assert_includes error, "Warning:"
+      assert_equal 0o600, File.info(path).permissions.value & 0o777
+    end
+  end
+
+  describe ".prepare_directory" do
+    it "creates a missing key directory 0700" do
+      with_temp_dir do |dir|
+        path = File.join(dir, "keys")
+        AgeSh::Client::Identity.prepare_directory(path)
+
+        assert_equal 0o700, File.info(path).permissions.value & 0o777
+      end
+    end
+
+    it "refuses a key directory writable by other users" do
+      with_temp_dir do |dir|
+        File.chmod(dir, 0o777)
+
+        error = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.prepare_directory(dir) }
+        assert_includes error.message.to_s, "writable"
+      end
+    end
+
+    it "refuses a key directory reached through a symlink" do
+      with_temp_dir do |dir|
+        real = File.join(dir, "real")
+        Dir.mkdir(real, 0o700)
+        link = File.join(dir, "link")
+        File.symlink(real, link)
+
+        error = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.prepare_directory(link) }
+        assert_includes error.message.to_s, "symbolic link"
+      end
+    end
+  end
+
+  # Key generation must never follow a link someone else planted in ~/.age:
+  # the write would land on whichever file the link points at.
+  describe ".write_secret" do
+    it "writes a new identity readable only by its owner" do
+      with_temp_dir do |dir|
+        path = File.join(dir, "identity")
+        AgeSh::Client::Identity.write_secret(path, "AGE-SECRET-KEY-TEST")
+
+        assert_equal "AGE-SECRET-KEY-TEST\n", File.read(path)
+        assert_equal 0o600, File.info(path).permissions.value & 0o777
+      end
+    end
+
+    it "refuses to write through a symlink and leaves its target alone" do
+      with_temp_dir do |dir|
+        target = File.join(dir, "target")
+        File.write(target, "untouched\n")
+        path = File.join(dir, "identity")
+        File.symlink(target, path)
+
+        error = assert_raises(AgeSh::Error) do
+          AgeSh::Client::Identity.write_secret(path, "AGE-SECRET-KEY-TEST")
+        end
+        assert_includes error.message.to_s, "symbolic link"
+        assert_equal "untouched\n", File.read(target)
+      end
+    end
+
+    it "replaces an existing regular identity, leaving no temporary file" do
+      with_temp_dir do |dir|
+        path = File.join(dir, "identity")
+        File.write(path, "old\n")
+
+        AgeSh::Client::Identity.write_secret(path, "AGE-SECRET-KEY-NEW")
+
+        assert_equal "AGE-SECRET-KEY-NEW\n", File.read(path)
+        assert_equal ["identity"], Dir.children(dir)
+      end
+    end
+  end
+
+  describe ".write_public" do
+    it "writes a new public key" do
+      with_temp_dir do |dir|
+        path = File.join(dir, "identity.pub")
+        AgeSh::Client::Identity.write_public(path, "age1pub", force: false)
+
+        assert_equal "age1pub\n", File.read(path)
+      end
+    end
+
+    it "refuses to overwrite an existing file without force" do
+      with_temp_dir do |dir|
+        path = File.join(dir, "identity.pub")
+        File.write(path, "age1old\n")
+
+        error = assert_raises(AgeSh::Error) do
+          AgeSh::Client::Identity.write_public(path, "age1new", force: false)
+        end
+        assert_includes error.message.to_s, "already exists"
+        assert_equal "age1old\n", File.read(path)
+      end
+    end
+
+    it "replaces an existing regular file with force" do
+      with_temp_dir do |dir|
+        path = File.join(dir, "identity.pub")
+        File.write(path, "age1old\n")
+
+        AgeSh::Client::Identity.write_public(path, "age1new", force: true)
+
+        assert_equal "age1new\n", File.read(path)
+      end
+    end
+
+    it "refuses a symlink even with force" do
+      with_temp_dir do |dir|
+        target = File.join(dir, "target")
+        File.write(target, "untouched\n")
+        path = File.join(dir, "identity.pub")
+        File.symlink(target, path)
+
+        error = assert_raises(AgeSh::Error) do
+          AgeSh::Client::Identity.write_public(path, "age1new", force: true)
+        end
+        assert_includes error.message.to_s, "symbolic link"
+        assert_equal "untouched\n", File.read(target)
+      end
     end
   end
 end

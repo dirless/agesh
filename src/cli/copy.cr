@@ -9,6 +9,12 @@ module AgeSh
     CONNECT_TIMEOUT  = 10.seconds
     PROTOCOL_TIMEOUT = 30.seconds
 
+    # How long the whole pre-session exchange may take. Per-read timeouts alone
+    # do not bound it: a peer can send one byte just inside each of them and keep
+    # the tunnel open indefinitely, so handshake, authentication and exec setup
+    # share one absolute deadline instead.
+    HANDSHAKE_TIMEOUT = 60.seconds
+
     def self.run(args : Array(String)) : Nil
       # Only treat -v/-h as age-cp's own flags when they lead the command line.
       # Mid-command they belong to the wrapped rsync (e.g. -h = human-readable,
@@ -103,17 +109,23 @@ module AgeSh
         socket.tcp_nodelay = true
         socket.read_timeout = PROTOCOL_TIMEOUT
 
-        # Phase 1: Handshake, with the server's host key pinned in known_hosts.
-        # A host key that changed aborts here, before any credentials are sent.
-        known_hosts = Client::KnownHosts.new(Client::KnownHosts.default_path)
-        transport, transcript = Client::Connect.establish(socket, host, port, known_hosts)
+        # Phases 1-3 run under one absolute deadline: a peer that dribbles bytes
+        # just inside every per-read timeout still cannot hold the tunnel for
+        # longer than HANDSHAKE_TIMEOUT, because the watchdog closes the socket.
+        transport = Deadline.run(socket, HANDSHAKE_TIMEOUT, "connection setup") do
+          # Phase 1: Handshake, with the server's host key pinned in known_hosts.
+          # A host key that changed aborts here, before any credentials are sent.
+          known_hosts = Client::KnownHosts.new(Client::KnownHosts.default_path)
+          session, transcript = Client::Connect.establish(socket, host, port, known_hosts)
 
-        # Phase 2: Authenticate
-        Authentication.client(transport, socket, transcript, username,
-          ident.public_key, ident.secret_bytes, ident.public_bytes)
+          # Phase 2: Authenticate
+          Authentication.client(session, socket, transcript, username,
+            ident.public_key, ident.secret_bytes, ident.public_bytes)
 
-        # Phase 3: Exec setup
-        Session.client_exec_setup(transport, socket, command)
+          # Phase 3: Exec setup
+          Session.client_exec_setup(session, socket, command)
+          session
+        end
 
         # Phase 4: Proxy stdin/stdout (no terminal raw mode)
         socket.read_timeout = nil
@@ -154,9 +166,14 @@ module AgeSh
 
       # Build rsync command. Any pass-through flags (e.g. --progress) go before
       # the --rsh argument and the file operands.
+      #
+      # --protect-args: the remote command runs without a shell, which is why the
+      # remote path reaches rsync as one argument. Without it rsync shell-escapes
+      # that path, and the backslashes it adds arrive literally: "/tmp/a b;c"
+      # would create or overwrite "/tmp/a\ b\;c" instead of the file asked for.
       rsh_words = [age_cp_path, "-l", username, "-p", options.port.to_s, "-i", options.identity]
       rsh_words << "--debug" if debug
-      rsync_argv = ["rsync", "-az"]
+      rsync_argv = ["rsync", "-az", "--protect-args"]
       rsync_argv.concat(rsync_flags)
       rsync_argv << "--rsh=#{rsh_words.map { |word| rsh_quote(word) }.join(' ')}"
       rsync_argv << source
@@ -312,72 +329,63 @@ module AgeSh
     end
 
     # Proxy stdin/stdout through the encrypted channel.
-    # Returns the remote exit code (0 on success).
+    # Returns the remote exit code (0 on success), or Pipeline::LOCAL_FAILURE
+    # when a local pump failed.
     #
-    # Fiber 1 sends stdin to the server then sends TAG_SESSION_END on EOF.
-    # Fiber 2 reads server output until it receives TAG_EXIT_CODE or a clean end
-    # of stream, then reports the final exit code. The main fiber blocks on that
-    # single code, so it can never hang waiting for a code the server didn't
-    # send, and a stream that stops mid-record is reported as an error rather
-    # than as success.
+    # One pump sends stdin to the server and then TAG_SESSION_END; the other
+    # reads server output until it receives TAG_EXIT_CODE or a clean end of
+    # stream. The record pump runs on this fiber, so it can never hang waiting
+    # for a code the server didn't send, and a stream that stops mid-record is
+    # reported as an error rather than as success. A failure on the local side,
+    # reading stdin or writing stdout, is recorded instead of discarded and
+    # overrides the remote code: the data it lost is gone even if the server
+    # still reported 0.
     private def self.tunnel_proxy(
       transport : Transport::Session,
       socket : TCPSocket,
     ) : Int32
-      result_ch = Channel(Int32).new(1)
       writer = Client::Writer.new(transport, socket)
-      failure = Client::Failure.new
+      reader = TunnelReader.new(transport, socket)
 
       # close_on_finalize: false - these wrap the process's own stdio; a
       # finalizer closing them would hand fd 0/1 back to the OS.
       stdin_io = IO::FileDescriptor.new(0, close_on_finalize: false)
       stdout_io = IO::FileDescriptor.new(1, close_on_finalize: false)
 
-      # Fiber 1: stdin -> socket. Sends TAG_SESSION_END once stdin is done, or
-      # as a best effort if the pump stops for another reason.
-      spawn do
+      # stdin -> socket. Only a stdin that ended cleanly is announced as the end
+      # of the session; a failed read must not pass for end of file, or the
+      # remote command would finish as though it had all of the input.
+      forward = -> : Nil do
         Pipeline.run(stdin_io, prefix: 1) do |chunk|
           chunk[0] = Constants::TAG_DATA
           writer.send_prefaced(chunk)
         end
-      rescue ex
-        Logger.debug("stdin pump stopped: #{ex.message}")
-      ensure
         writer.send_session_end
       end
 
-      # Fiber 2: socket -> stdout. Always reports exactly one exit code so the
-      # main fiber can never block. A stream that ends without a TAG_EXIT_CODE
-      # is reported as a failure, not as success, because the server sends one
-      # for every session it started.
-      spawn do
-        reader = TunnelReader.new(transport, socket)
-        fill = ->(buffer : Bytes) { reader.next_payload(buffer) }
-        begin
-          Pipeline.run_filled(fill) do |chunk|
-            stdout_io.write(chunk)
-            stdout_io.flush
-          end
-        rescue ex : AgeSh::Error
-          failure.record(ex)
-        rescue IO::Error
-          # The connection is gone; report what the server managed to send.
-        ensure
-          unless reader.exit_code_reported?
-            STDERR.puts "Warning: the remote command ended without reporting an exit status"
-          end
-          result_ch.send(reader.exit_code) rescue nil
+      # socket -> stdout.
+      fill = ->(buffer : Bytes) { reader.next_payload(buffer) }
+      deliver = -> : Nil do
+        Pipeline.run_filled(fill) do |chunk|
+          stdout_io.write(chunk)
+          stdout_io.flush
         end
       end
 
-      # Block until Fiber 2 reports the final exit code.
-      code = result_ch.receive
-      if ex = failure.get
-        STDERR.puts "Error: #{ex.message}"
-        LibC.exit(255)
+      # Closing the socket is what stops the pump that is parked on it.
+      cancel = -> : Nil do
+        socket.close rescue nil
+      end
+
+      failure = Pipeline.run_copy(forward, deliver, cancel)
+
+      if failure
+        STDERR.puts "Error: #{failure.message}"
+      elsif !reader.exit_code_reported?
+        STDERR.puts "Warning: the remote command ended without reporting an exit status"
       end
       Logger.debug("Tunnel proxy ended")
-      code
+      Pipeline.exit_status(reader.exit_code, failure)
     end
 
     # Reads the server's records in tunnel mode, handing out one data payload at
@@ -610,14 +618,16 @@ module AgeSh
           Commands run without a remote shell, so '~' is NOT expanded. Direct
           mode rewrites a leading '~/' to a home-relative path automatically;
           for the --rsh form, use an absolute path or one relative to the home
-          directory (e.g. host:dir instead of host:~/dir).
+          directory (e.g. host:dir instead of host:~/dir). Direct mode always
+          passes --protect-args (-s) so a space or ';' in a path stays part of
+          the path; pass -s too when you drive rsync through an age-cp tunnel.
 
         Examples:
           age-cp ./src user@host:/tmp/dest
           age-cp ./src user@host:dir          # lands in the home directory
 
           # Drive rsync yourself (verbose/progress, custom flags):
-          rsync -avz --progress \\
+          rsync -avzs --progress \\
             --rsh="age-cp -l user -p #{Constants::DEFAULT_PORT} -i /path/to/identity" \\
             ./src user@host:dir
         HELP

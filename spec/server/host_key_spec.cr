@@ -64,4 +64,31 @@ describe AgeSh::Server::HostKey do
       assert_includes error.message.to_s, "no AGE secret key"
     end
   end
+
+  # A host key readable by another local user can be copied and used to
+  # impersonate the server, so an old 0644 key is tightened instead of used.
+  it "tightens an existing host key readable by other users to 0600" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "host_key")
+      generated = AgeSh::Server::HostKey.load_or_generate(path)
+      File.chmod(path, 0o644)
+
+      reloaded = AgeSh::Server::HostKey.load(path)
+
+      assert_equal 0o600, File.info(path).permissions.value & 0o777
+      assert_equal generated.public_key, reloaded.public_key
+    end
+  end
+
+  it "tightens an existing host key when load_or_generate is called again" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "host_key")
+      AgeSh::Server::HostKey.load_or_generate(path)
+      File.chmod(path, 0o640)
+
+      AgeSh::Server::HostKey.load_or_generate(path)
+
+      assert_equal 0o600, File.info(path).permissions.value & 0o777
+    end
+  end
 end

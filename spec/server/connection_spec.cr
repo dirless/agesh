@@ -53,3 +53,94 @@ describe "window resize handling" do
     end
   end
 end
+
+# A host key in memory, so the watchdog spec never touches ~/.age.
+private def watchdog_host_key : AgeSh::Server::HostKey::Key
+  keypair = Age.keygen
+  _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
+  _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
+  AgeSh::Server::HostKey::Key.new(keypair.public_key.value, public_bytes, secret_bytes)
+end
+
+# The watchdog closes a real socket, so the pair below is a real TCP connection
+# over a loopback listener.
+private def with_watchdog_tcp_pair(&block : (TCPSocket, TCPSocket ->)) : Nil
+  listener = TCPServer.new("127.0.0.1", 0)
+  client = TCPSocket.new("127.0.0.1", listener.local_address.port)
+  server = listener.accept
+  begin
+    block.call(server, client)
+  ensure
+    server.close rescue nil
+    client.close rescue nil
+    listener.close rescue nil
+  end
+end
+
+describe AgeSh::Server::PreSessionWatchdog do
+  it "closes a connection that reaches no session before its deadline" do
+    with_watchdog_tcp_pair do |server_socket, _client_socket|
+      connection = AgeSh::Server::Connection.new(
+        server_socket, AgeSh::Server::Config.new, watchdog_host_key)
+      watchdog = AgeSh::Server::PreSessionWatchdog.new(1.millisecond, 1.millisecond)
+
+      watchdog.watch(connection, server_socket, "spec")
+      assert_equal 1, watchdog.size
+
+      sleep 5.milliseconds
+      watchdog.close_expired
+
+      assert_equal 0, watchdog.size
+      assert server_socket.closed?
+    end
+  end
+
+  it "does not keep a connection that stopped before its deadline" do
+    with_watchdog_tcp_pair do |server_socket, _client_socket|
+      connection = AgeSh::Server::Connection.new(
+        server_socket, AgeSh::Server::Config.new, watchdog_host_key)
+      watchdog = AgeSh::Server::PreSessionWatchdog.new(1.minute, 1.millisecond)
+
+      watchdog.watch(connection, server_socket, "spec")
+      watchdog.unwatch(connection)
+      sleep 5.milliseconds
+      watchdog.close_expired
+
+      assert_equal 0, watchdog.size
+      refute server_socket.closed?
+    end
+  end
+
+  it "does not accumulate waiters across repeated connects and disconnects" do
+    with_watchdog_tcp_pair do |server_socket, _client_socket|
+      connection = AgeSh::Server::Connection.new(
+        server_socket, AgeSh::Server::Config.new, watchdog_host_key)
+      watchdog = AgeSh::Server::PreSessionWatchdog.new(1.millisecond, 1.millisecond)
+
+      200.times do
+        watchdog.watch(connection, server_socket, "churn")
+        watchdog.unwatch(connection)
+      end
+
+      sleep 5.milliseconds
+      watchdog.close_expired
+
+      assert_equal 0, watchdog.size
+      refute server_socket.closed?
+    end
+  end
+
+  it "leaves a connection alone until its deadline" do
+    with_watchdog_tcp_pair do |server_socket, _client_socket|
+      connection = AgeSh::Server::Connection.new(
+        server_socket, AgeSh::Server::Config.new, watchdog_host_key)
+      watchdog = AgeSh::Server::PreSessionWatchdog.new(1.minute, 1.millisecond)
+
+      watchdog.watch(connection, server_socket, "spec")
+      watchdog.close_expired
+
+      assert_equal 1, watchdog.size
+      refute server_socket.closed?
+    end
+  end
+end

@@ -3,7 +3,8 @@ require "../support/minitest_helper"
 
 private def with_known_hosts(&block : String ->) : Nil
   dir = File.tempname("agesh-known-hosts-spec")
-  Dir.mkdir_p(dir)
+  # 0700 so the ownership check does not depend on the machine's umask.
+  Dir.mkdir_p(dir, mode: 0o700)
   begin
     block.call(File.join(dir, "known_hosts"))
   ensure
@@ -87,6 +88,74 @@ describe AgeSh::Client::KnownHosts do
       assert_equal 2, lines.size
       assert_equal "age1a", known.lookup("a.example", 2202)
       assert_equal "age1b", known.lookup("b.example", 2202)
+    end
+  end
+
+  # Another local user who can write the pin file, or the directory holding it,
+  # can choose which server key this client trusts, so both are refused instead
+  # of quietly used.
+  it "refuses a pin file that is a symlink" do
+    with_known_hosts do |path|
+      target = File.join(File.dirname(path), "elsewhere")
+      File.write(target, "example.com:2202 age1attacker\n")
+      File.chmod(target, 0o600)
+      File.symlink(target, path)
+
+      known = AgeSh::Client::KnownHosts.new(path)
+      error = assert_raises(AgeSh::Error) { known.lookup("example.com", 2202) }
+      assert_includes error.message.to_s, "symbolic link"
+      assert_includes error.message.to_s, path
+
+      # Recording would follow the same link, so it is refused too.
+      error = assert_raises(AgeSh::Error) { known.record("other.example", 2202, "age1new") }
+      assert_includes error.message.to_s, "symbolic link"
+      assert_equal "example.com:2202 age1attacker\n", File.read(target)
+    end
+  end
+
+  it "refuses a pin file inside a group or world writable directory" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      known.record("example.com", 2202, "age1first")
+      File.chmod(File.dirname(path), 0o777)
+
+      error = assert_raises(AgeSh::Error) { known.lookup("example.com", 2202) }
+      assert_includes error.message.to_s, "writable"
+
+      error = assert_raises(AgeSh::Error) { known.record("other.example", 2202, "age1new") }
+      assert_includes error.message.to_s, "writable"
+    end
+  end
+
+  # A file owned by another user can be rewritten by them at any time. Only root
+  # can create one, so the rule itself is checked directly here; the end-to-end
+  # path uses the same check.
+  it "trusts only this user and root as the owner of a pin file" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      known.record("example.com", 2202, "age1first")
+      info = File.info(path)
+
+      assert AgeSh::Client::SafePath.trusted_owner?(info)
+
+      foreign_uid = LibC.getuid.to_i32 + 1
+      refute AgeSh::Client::SafePath.trusted_owner?(info, foreign_uid)
+      error = assert_raises(AgeSh::Error) do
+        AgeSh::Client::SafePath.check_file(info, path, "known_hosts", foreign_uid)
+      end
+      assert_includes error.message.to_s, "owned by uid"
+    end
+  end
+
+  it "replaces the pin file atomically instead of appending to a link" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      known.record("example.com", 2202, "age1first")
+      known.record("example.com", 2202, "age1second")
+
+      # The rewrite leaves no temporary file behind and keeps the mode private.
+      assert_equal ["known_hosts"], Dir.children(File.dirname(path))
+      assert_equal 0o600, File.info(path).permissions.value & 0o777
     end
   end
 

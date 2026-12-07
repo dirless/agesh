@@ -19,6 +19,21 @@ private class ChunkedReader < IO
   end
 end
 
+# Fails like a local input does (a dropped terminal, an EIO on the pty), rather
+# than ending the stream the way a clean end of file would.
+private class FailingReader < IO
+  def initialize(@error : Exception)
+  end
+
+  def read(slice : Bytes) : Int32
+    raise @error
+  end
+
+  def write(slice : Bytes) : Nil
+    raise "read-only"
+  end
+end
+
 describe AgeSh::Pipeline do
   describe ".run" do
     it "yields every chunk from the source in order" do
@@ -130,6 +145,91 @@ describe AgeSh::Pipeline do
       settled = calls
       sleep 10.milliseconds
       assert_equal settled, calls
+    end
+  end
+
+  describe ".run_copy" do
+    it "reports a local output write failure instead of the remote exit 0" do
+      # The record pump reads ahead, so the remote status can already be stored
+      # when an earlier chunk fails to reach stdout.
+      remote_status = 0
+      stdin = Channel(Nil).new(1)
+      cancelled = false
+
+      deliver = -> : Nil do
+        AgeSh::Pipeline.run(ChunkedReader.new([Bytes[1, 2, 3]]), window: 1) do |_chunk|
+          raise IO::Error.new("No space left on device")
+        end
+      end
+      cancel = -> : Nil do
+        cancelled = true
+        stdin.close
+      end
+
+      failure = AgeSh::Pipeline.run_copy(-> : Nil { stdin.receive }, deliver, cancel)
+
+      assert_equal "No space left on device", failure.try(&.message)
+      assert cancelled, "the failing pump must cancel the other one"
+      assert_equal AgeSh::Pipeline::LOCAL_FAILURE,
+        AgeSh::Pipeline.exit_status(remote_status, failure)
+    end
+
+    it "reports a local input read failure instead of a clean end" do
+      cancelled = Channel(Nil).new(1)
+
+      forward = -> : Nil do
+        AgeSh::Pipeline.run(FailingReader.new(IO::Error.new("Input/output error"))) { }
+      end
+      # The record pump is parked on the socket; the failed input pump is what
+      # ends it, exactly as closing the socket does in the copy tunnel.
+      deliver = -> : Nil do
+        cancelled.receive
+        raise IO::Error.new("Closed stream")
+      end
+      cancel = -> : Nil do
+        cancelled.send(nil) rescue nil
+      end
+
+      failure = AgeSh::Pipeline.run_copy(forward, deliver, cancel)
+
+      assert_equal "Input/output error", failure.try(&.message)
+      assert_equal AgeSh::Pipeline::LOCAL_FAILURE, AgeSh::Pipeline.exit_status(0, failure)
+    end
+
+    it "leaves a clean copy alone and keeps the remote status" do
+      forwarded = [] of String
+      finished = Channel(Nil).new(1)
+      cancelled = false
+
+      forward = -> : Nil do
+        AgeSh::Pipeline.run(ChunkedReader.new(["ab".to_slice, "c".to_slice])) do |chunk|
+          forwarded << String.new(chunk)
+        end
+        finished.send(nil)
+      end
+      deliver = -> : Nil { finished.receive }
+      cancel = -> : Nil { cancelled = true }
+
+      failure = AgeSh::Pipeline.run_copy(forward, deliver, cancel)
+
+      assert_nil failure
+      refute cancelled, "a clean copy must not cancel its other pump"
+      assert_equal ["ab", "c"], forwarded
+      assert_equal 0, AgeSh::Pipeline.exit_status(0, nil)
+    end
+  end
+
+  describe ".exit_status" do
+    it "keeps the code the remote end reported" do
+      assert_equal 0, AgeSh::Pipeline.exit_status(0, nil)
+      assert_equal 3, AgeSh::Pipeline.exit_status(3, nil)
+    end
+
+    it "overrides a remote success with a local failure" do
+      error = IO::Error.new("write failed")
+
+      assert_equal AgeSh::Pipeline::LOCAL_FAILURE, AgeSh::Pipeline.exit_status(0, error)
+      assert AgeSh::Pipeline::LOCAL_FAILURE != 0
     end
   end
 end

@@ -1,10 +1,15 @@
 require "age-crystal"
+# `Server::Connection` names a TCPSocket in its public interface, and the
+# watchdog record below expands it at class-definition time, so the type has to
+# exist even for the CLI entry points that already require it themselves.
+require "socket"
 
 require "./util/constants"
 require "./util/logger"
 require "./util/sanitize"
 require "./util/libc_ext"
 require "./util/pipeline"
+require "./util/deadline"
 require "./protocol/messages"
 require "./protocol/framing"
 require "./protocol/transport"

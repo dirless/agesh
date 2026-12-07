@@ -151,6 +151,20 @@ describe AgeSh::Client::ArgParser do
       assert_includes error.message.to_s, "second.example.com"
     end
 
+    it "rejects a second positional host before the end of options too" do
+      error = assert_raises(AgeSh::UsageError) do
+        AgeSh::Client::ArgParser.parse(["first.example.com", "second.example.com"])
+      end
+      assert_includes error.message.to_s, "second.example.com"
+    end
+
+    it "rejects a host after a bare -- when one was already given" do
+      error = assert_raises(AgeSh::UsageError) do
+        AgeSh::Client::ArgParser.parse(["first.example.com", "--", "second.example.com"])
+      end
+      assert_includes error.message.to_s, "second.example.com"
+    end
+
     it "rejects an option left without its value" do
       assert_raises(AgeSh::UsageError) { AgeSh::Client::ArgParser.parse(["example.com", "-p"]) }
       assert_raises(AgeSh::UsageError) { AgeSh::Client::ArgParser.parse(["example.com", "-i"]) }

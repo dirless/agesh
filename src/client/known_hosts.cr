@@ -16,6 +16,10 @@ module AgeSh
       FILE_MODE = 0o600
       DIR_MODE  = 0o700
 
+      # A new pin file is built under a temporary name in the same directory and
+      # renamed over the old one, so a reader never sees a half-written file.
+      TEMP_PREFIX = ".known_hosts"
+
       getter path : String
 
       # `AGESH_KNOWN_HOSTS` overrides the default so both binaries (and tests)
@@ -31,11 +35,15 @@ module AgeSh
       end
 
       # The pinned key for `host:port`, or nil when this host was never seen.
+      #
+      # A pin read from a file another local user could have written, or through
+      # a link, is an `Error`: trusting it would defeat the pin entirely, so the
+      # connection is refused instead.
       def lookup(host : String, port : Int32) : String?
-        return unless File.exists?(@path)
-        check_permissions
+        return unless File.info?(@path, follow_symlinks: false)
+        SafePath.check_directory(File.dirname(@path), "known_hosts directory")
         label = label_for(host, port)
-        File.each_line(@path) do |line|
+        read_verified.each_line do |line|
           entry = line.strip
           next if entry.empty? || entry.starts_with?('#')
           fields = entry.split
@@ -49,24 +57,70 @@ module AgeSh
 
       # Records a new pin at the end of the file, creating it 0600 when needed.
       def record(host : String, port : Int32, public_key : String) : Nil
-        Dir.mkdir_p(File.dirname(@path), mode: DIR_MODE)
-        existed = File.exists?(@path)
-        File.open(@path, "a", perm: FILE_MODE) do |file|
-          File.chmod(@path, FILE_MODE) unless existed
-          file.puts("#{label_for(host, port)} #{public_key}")
-        end
+        dir = File.dirname(@path)
+        Dir.mkdir_p(dir, mode: DIR_MODE) unless Dir.exists?(dir)
+        SafePath.check_directory(dir, "known_hosts directory")
+
+        entry = "#{label_for(host, port)} #{public_key}"
+        content = File.info?(@path, follow_symlinks: false) ? read_verified : ""
+        content += "\n" unless content.empty? || content.ends_with?('\n')
+        write_atomically(dir, "#{content}#{entry}\n")
       rescue ex : File::Error
         raise Error.new("cannot write known_hosts #{@path}: #{ex.message}")
       end
 
-      private def check_permissions : Nil
-        mode = File.info(@path).permissions.value
+      # Reads the whole file through a descriptor opened no-follow.
+      private def read_verified : String
+        content = IO::Memory.new
+        open_verified { |io| IO.copy(io, content) }
+        content.to_s
+      end
+
+      # O_NOFOLLOW refuses a link planted at the path, and the checks run on the
+      # open descriptor's own stat, so a file swapped in between a path check and
+      # the open is still caught.
+      private def open_verified(& : IO::FileDescriptor ->) : Nil
+        fd = LibC.open(@path, LibC::O_RDONLY | LibC::O_NOFOLLOW | LibC::O_CLOEXEC)
+        if fd < 0
+          reason = Errno.value == Errno::ELOOP ? "is a symbolic link" : Errno.value.to_s
+          raise Error.new("cannot open known_hosts #{@path}: #{reason}")
+        end
+
+        io = IO::FileDescriptor.new(fd)
+        begin
+          check_file(io.info)
+          yield io
+        ensure
+          io.close
+        end
+      end
+
+      private def check_file(info : File::Info) : Nil
+        SafePath.check_file(info, @path, "known_hosts")
+        mode = info.permissions.value.to_i32
         if (mode & UNSAFE_MODE_BITS) != 0
           raise Error.new(
             "known_hosts #{@path} is group or world writable (mode 0#{mode.to_s(8)}); chmod 600 it before connecting")
         end
-      rescue ex : File::Error
-        raise Error.new("cannot stat known_hosts #{@path}: #{ex.message}")
+      end
+
+      # The temp file sits in the target's directory so the rename is atomic, and
+      # O_EXCL creation means a link planted at the temp name cannot be written
+      # through either.
+      private def write_atomically(dir : String, content : String) : Nil
+        temp = File.tempfile(TEMP_PREFIX, ".tmp", dir: dir)
+        temp_path = temp.path
+        raise Error.new("cannot create a temporary file next to #{@path}") unless temp_path
+        begin
+          temp.print(content)
+          temp.flush
+          temp.fsync
+          temp.chmod(FILE_MODE)
+          temp.close
+          File.rename(temp_path, @path)
+        ensure
+          File.delete(temp_path) if File.exists?(temp_path)
+        end
       end
 
       # A bracketed IPv6 host keeps the port separator unambiguous.

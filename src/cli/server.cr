@@ -54,6 +54,13 @@ module AgeSh
       limiter = Server::ConnectionLimiter.new(config.max_connections)
       address_limiter = Server::AddressLimiter.new(config.max_connections_per_address)
 
+      # One sweeper for the whole listener. Its per-connection deadline used to
+      # be a sleeper fiber per connection, which a peer that connects and drops
+      # could accumulate at will: those sleepers outlived the connections and
+      # kept them (and their sockets) reachable.
+      watchdog = Server::PreSessionWatchdog.new(config.protocol_deadline)
+      spawn watchdog.run
+
       loop do
         client = server.accept
         # Records are written whole, so Nagle only ever holds back a small
@@ -76,7 +83,7 @@ module AgeSh
         end
 
         Logger.info("New connection from #{client_addr}")
-        watch_connection(client, client_addr.to_s, address, config, host_key, limiter, address_limiter)
+        watch_connection(client, client_addr.to_s, address, config, host_key, limiter, address_limiter, watchdog)
       end
     end
 
@@ -89,24 +96,20 @@ module AgeSh
       host_key : Server::HostKey::Key,
       limiter : Server::ConnectionLimiter,
       address_limiter : Server::AddressLimiter,
+      watchdog : Server::PreSessionWatchdog,
     ) : Nil
       spawn do
+        conn = AgeSh::Server::Connection.new(client, config, host_key)
+
         # A peer that stops talking mid-handshake would otherwise hold a fiber
         # and an fd for as long as it likes; the connection clears this once
         # the session is up, so an idle session is never timed out.
         client.read_timeout = config.protocol_timeout
-        conn = AgeSh::Server::Connection.new(client, config, host_key)
 
         # A per-read timeout alone never fires on a peer that trickles a byte
         # just under it, so the whole pre-session phase gets an absolute
         # deadline as well. Once the session is up the watchdog does nothing.
-        spawn do
-          sleep config.protocol_deadline
-          unless conn.session_started?
-            Logger.warn("Closing connection from #{label}: no session within #{config.protocol_deadline}")
-            client.close rescue nil
-          end
-        end
+        watchdog.watch(conn, client, label)
 
         conn.run
         Logger.info("Connection closed from #{label}")
@@ -114,6 +117,9 @@ module AgeSh
         Logger.error("Connection handler error: #{ex.message}")
         client.close rescue nil
       ensure
+        # Deregistering here is what keeps the watchdog's list bounded by the
+        # connections in flight instead of the connections ever accepted.
+        watchdog.unwatch(conn) if conn
         address_limiter.release(address)
         limiter.release
       end

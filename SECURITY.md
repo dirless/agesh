@@ -54,3 +54,21 @@ Known limitation: pinning is trust-on-first-use. The very first connection to a
 server, made over a network an attacker fully controls, can be answered by that
 attacker, who then becomes the pinned key. Compare the host key out of band
 (`agesh-server` prints it at startup) if first contact is not trusted.
+
+## Copying files
+
+The copy path executes the remote command without a shell, so a remote path is
+one argument rather than shell text. rsync, however, shell-escapes the remote
+path when it builds a command line for a shell, and those backslashes reach the
+remote rsync literally: a request for `/tmp/a b;c` would create or overwrite a
+file named `/tmp/a\ b\;c`. Direct mode (`age-cp source user@host:dest`, which
+builds the remote `rsync` argument vector itself) therefore always passes
+`--protect-args` (`-s`). Pass `-s` yourself when you drive rsync through an
+`age-cp` tunnel (`rsync -s --rsh="age-cp ..."`), or a remote path holding a
+space, a glob character or a semicolon can name a file you did not ask for.
+
+A copy is only reported as successful when the local side succeeded too. If
+reading the local input or writing to local stdout or stderr fails, `age-cp`
+stops the transfer, cancels the other direction by closing the connection, and
+exits non-zero with an error — even when the remote command reported exit
+status 0 — because the bytes that could not be read or written were lost.

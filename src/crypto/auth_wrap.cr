@@ -26,7 +26,7 @@ module AgeSh
         raise Error.new("Recipient pubkey must be 32 bytes") unless recipient_pub_bytes.size == 32
 
         ephem_priv, ephem_pub = Age::X25519.generate_keypair
-        shared = Age::X25519.shared_secret(ephem_priv, recipient_pub_bytes)
+        shared = shared_secret(ephem_priv, recipient_pub_bytes)
 
         salt = Bytes.new(64)
         ephem_pub.copy_to(salt[0, 32])
@@ -64,7 +64,7 @@ module AgeSh
         raise Error.new("Secret key must be 32 bytes") unless secret_key_bytes.size == 32
         raise Error.new("Public key must be 32 bytes") unless pub_bytes.size == 32
 
-        shared = Age::X25519.shared_secret(secret_key_bytes, ephemeral_pub)
+        shared = shared_secret(secret_key_bytes, ephemeral_pub)
 
         salt = Bytes.new(64)
         ephemeral_pub.copy_to(salt[0, 32])
@@ -77,6 +77,16 @@ module AgeSh
           raise Error.new(ex.message)
         end
         {plaintext, shared}
+      end
+
+      # A peer key can be a low-order point, which the shard rejects by raising
+      # its own Age::Error. During a handshake that is a hostile protocol input,
+      # not an internal bug, so it is re-raised as this project's error that a
+      # CLI can print instead of escaping as a client backtrace.
+      private def self.shared_secret(private_key : Bytes, peer_public : Bytes) : Bytes
+        Age::X25519.shared_secret(private_key, peer_public)
+      rescue ex : Age::Error
+        raise Error.new("X25519 key exchange rejected: #{ex.message}")
       end
     end
   end

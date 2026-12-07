@@ -116,7 +116,7 @@ module AgeSh
         LibC.close(stdout_fds[1]) # close write end of stdout pipe
         LibC.close(stderr_fds[1]) # close write end of stderr pipe
 
-        Logger.debug("Exec spawned: pid=#{pid} cmd=#{argv.join(' ')}")
+        Logger.debug("Exec spawned: pid=#{pid} cmd=#{Sanitize.text(argv.join(' '))}")
         ExecResult.new(pid, stdin_fds[1], stdout_fds[0], stderr_fds[0])
       end
     end

@@ -14,15 +14,23 @@ module AgeSh
       # still holds the pipes open keeps the pumps blocked, so its exit starts
       # a grace period and the process group is signalled after it. Returns the
       # child's raw wait status, or nil when it had to be abandoned.
+      #
+      # `disconnected` fires when the client went away without asking for the
+      # session to end. That is not a session end: nobody is left to read an
+      # exit status and the child may never close its outputs, so the wait is
+      # bounded and the session is terminated instead (see
+      # `abandon_after_disconnect`).
       def self.await_exec_end(
         done : Channel(Nil),
         exited : Channel(Int32?),
         child_pid : Int32,
         pumps : Int32 = 2,
         grace : Time::Span = DEFAULT_GRACE,
+        disconnected : Channel(Nil)? = nil,
       ) : Int32?
         status : Int32? = nil
         child_exited = false
+        gone = disconnected || Channel(Nil).new(1)
 
         while pumps > 0 && !child_exited
           select
@@ -31,6 +39,8 @@ module AgeSh
           when result = exited.receive
             child_exited = true
             status = result
+          when gone.receive
+            return abandon_after_disconnect(done, exited, child_pid, pumps, grace)
           end
         end
 
@@ -41,6 +51,46 @@ module AgeSh
         end
 
         status
+      end
+
+      # The client left mid-session: the transport can no longer carry an exit
+      # status, and a child that keeps running with its outputs open would pin
+      # the connection forever. Terminate its process group within a bounded
+      # grace and report no status, so the caller does not write to a dead
+      # socket and the connection ends.
+      def self.abandon_after_disconnect(
+        done : Channel(Nil),
+        exited : Channel(Int32?),
+        child_pid : Int32,
+        pumps : Int32,
+        grace : Time::Span = DEFAULT_GRACE,
+      ) : Int32?
+        remaining = pumps
+        child_exited = false
+        kill_stage = 0
+
+        Logger.debug("Client disconnected, sending SIGTERM to exec child group #{child_pid}")
+        signal_group(child_pid, LibC::SIGTERM)
+
+        while remaining > 0 || !child_exited
+          select
+          when done.receive
+            remaining -= 1
+          when exited.receive
+            child_exited = true
+          when timeout(grace)
+            kill_stage += 1
+            if kill_stage == 1
+              Logger.debug("Exec session for pid=#{child_pid} survived SIGTERM, sending SIGKILL")
+              signal_group(child_pid, LibC::SIGKILL)
+            else
+              Logger.debug("Abandoning exec session for pid=#{child_pid} after client disconnect")
+              return
+            end
+          end
+        end
+
+        nil
       end
 
       # Every output pump drained but the child still runs: wait for it, and
@@ -130,15 +180,25 @@ module AgeSh
       # Sends a signal to a child's whole process group. Both session types
       # call setsid in the child, so its pid is also its process group id.
       #
-      # The signal only goes out while the pid still names our child. Once the
-      # runtime has reaped it the pid, and with it the group id, can belong to
-      # somebody else entirely, and the escalation must not fire blind. The check
-      # is itself a race, but it narrows the window from the whole grace period
-      # down to the two system calls.
+      # The signal only goes out while the pid still names our child's group.
+      # Once the runtime has reaped the child its pid, and with it the group id,
+      # can belong to somebody else entirely, so the escalation must not fire
+      # blind. A live pid that is not its own group leader is not our session
+      # either: the child we forked leads a group whose id is its own pid. Both
+      # checks are races in themselves, but together they narrow the window from
+      # the whole grace period down to two system calls.
       def self.signal_group(pid : Int32, signal : Int32) : Nil
-        return unless child_alive?(pid)
+        return unless child_alive?(pid) && group_leader?(pid)
         LibC.kill(-pid, signal)
         nil
+      end
+
+      # Whether `pid` still leads the process group named after it, which is
+      # what a session child does after setsid. A reused pid that belongs to
+      # somebody else's group fails the check.
+      def self.group_leader?(pid : Int32) : Bool
+        return false if pid <= 0
+        LibC.getpgid(pid) == pid
       end
 
       # Whether a process with `pid` still exists: kill(pid, 0) succeeds for a
