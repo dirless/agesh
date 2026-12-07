@@ -105,7 +105,7 @@ describe AgeSh::Server::ExecTeardown do
     end
 
     it "kills a real child that ignores its chance to exit" do
-      info = AgeSh::UserInfo.new(ENV["USER"]? || "nobody", LibC.getuid, 0_i32, nil, nil)
+      info = AgeSh::UserInfo.new(ENV["USER"]? || "nobody", LibC.getuid, LibC.getgid, "/", nil)
       child = AgeSh::ExecSession.spawn_with_pipes(["sleep", "30"], info)
       pid = child.child_pid
 
@@ -118,6 +118,37 @@ describe AgeSh::Server::ExecTeardown do
       # reaped by the runtime's SIGCHLD handler, so a signal to it is a no-op
       # and must not raise.
       AgeSh::Server::ExecTeardown.signal_group(pid, 0)
+    end
+  end
+
+  describe ".child_alive?" do
+    it "is true for a child that is still running" do
+      assert AgeSh::Server::ExecTeardown.child_alive?(Process.pid.to_i32)
+    end
+
+    it "is false for a pid that has already been reaped" do
+      pid = LibC.fork
+      LibC._exit(0) if pid == 0
+      AgeSh::UserSession.wait(pid)
+
+      refute AgeSh::Server::ExecTeardown.child_alive?(pid)
+    end
+
+    it "is false for a pid that was never a process" do
+      refute AgeSh::Server::ExecTeardown.child_alive?(0)
+      refute AgeSh::Server::ExecTeardown.child_alive?(-1)
+    end
+  end
+
+  describe ".signal_group" do
+    it "does nothing for a child that is already reaped" do
+      # A recycled pid would put the signal into somebody else's process group,
+      # so the escalation stops at a child that no longer exists.
+      pid = LibC.fork
+      LibC._exit(0) if pid == 0
+      AgeSh::UserSession.wait(pid)
+
+      AgeSh::Server::ExecTeardown.signal_group(pid, LibC::SIGKILL)
     end
   end
 end

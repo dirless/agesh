@@ -48,9 +48,10 @@ module AgeSh
         socket.tcp_nodelay = true
         socket.read_timeout = PROTOCOL_TIMEOUT
 
-        # Phase 1: Handshake
-        client_pub, server_pub, transport = Handshake.client(socket)
-        transcript = Crypto::Transcript.digest(client_pub, server_pub)
+        # Phase 1: Handshake, with the server's host key pinned in known_hosts.
+        # A host key that changed aborts here, before any credentials are sent.
+        known_hosts = Client::KnownHosts.new(File.expand_path(config.known_hosts_file))
+        transport, transcript = Client::Connect.establish(socket, config.host, config.port, known_hosts)
 
         # Phase 2: Authenticate
         Authentication.client(transport, socket, transcript, config.username,
@@ -130,12 +131,15 @@ module AgeSh
       end
 
       # SIGWINCH -> resize. Crystal runs a trap on a fiber of its own, so the
-      # handler can take the writer mutex like any other fiber.
+      # handler can take the writer mutex like any other fiber. A failing resize
+      # must not take the session down, but it is worth a line: a silent rescue
+      # would hide a real handler bug.
       Signal::WINCH.trap do
         AgeSh::Client::Terminal.update_winsize
         rows, cols = AgeSh::Client::Terminal.winsize
         send_resize(writer, rows, cols)
-      rescue
+      rescue ex
+        Logger.debug("SIGWINCH handler failed: #{ex.message}")
       end
 
       # Block until one direction signals done, then drop the trap and close the
@@ -181,6 +185,7 @@ module AgeSh
       host = ""
       port = Constants::DEFAULT_PORT
       identity = File.expand_path(Constants::DEFAULT_IDENTITY_FILE, home: true)
+      known_hosts = Client::KnownHosts.default_path
       username = ENV["USER"]? || raise UsageError.new("cannot determine username (USER not set); specify user@host explicitly")
 
       options, positionals = Args.split_end_of_options(args)
@@ -189,7 +194,7 @@ module AgeSh
       while i < options.size
         arg = options[i]
         if arg.starts_with?("-")
-          i, port, identity = consume_option(options, i, port, identity)
+          i, port, identity, known_hosts = consume_option(options, i, port, identity, known_hosts)
         else
           username, host, port = parse_host_arg(arg, username, port)
         end
@@ -206,17 +211,18 @@ module AgeSh
 
       raise UsageError.new("no host specified") if host.empty?
 
-      Client::Config.new(host, port, username, identity)
+      Client::Config.new(host, port, username, identity, known_hosts)
     end
 
     # Handle one "-x" option, returning the index of its last consumed token
-    # plus the possibly updated port and identity.
+    # plus the possibly updated port, identity and known_hosts path.
     private def self.consume_option(
       args : Array(String),
       index : Int32,
       port : Int32,
       identity : String,
-    ) : {Int32, Int32, String}
+      known_hosts : String,
+    ) : {Int32, Int32, String, String}
       arg = args[index]
       case arg
       when "-p", "--port"
@@ -225,10 +231,13 @@ module AgeSh
       when "-i", "--identity"
         index += 1
         identity = Args.require_value(arg, args[index]?)
+      when "-H", "--known-hosts"
+        index += 1
+        known_hosts = Args.require_value(arg, args[index]?)
       else
         raise UsageError.new("Unknown option: #{arg}")
       end
-      {index, port, identity}
+      {index, port, identity, known_hosts}
     end
 
     # Split a positional "[user@]host[:port]" argument. The user separator only
@@ -273,13 +282,16 @@ module AgeSh
       end
     end
 
-    # Writes the secret key readable only by its owner, from the moment the
-    # file exists: creating it 0644 and chmod-ing afterwards leaves a window in
-    # which another user can open it. The chmod also tightens a file left wider
-    # by an older version when -f overwrites it.
+    # Writes the secret key readable only by its owner, from the moment the file
+    # exists: creating it 0644 and chmod-ing afterwards leaves a window in which
+    # another user can open it. With -f the file already exists, and the mode
+    # given to `open` does not apply to an existing file, so it is tightened to
+    # 0600 before the key is written into it.
     private def self.write_secret_file(path : String, secret : String) : Nil
-      File.open(path, "w", perm: 0o600, &.puts(secret))
-      File.chmod(path, 0o600)
+      File.open(path, "w", perm: 0o600) do |file|
+        File.chmod(path, 0o600)
+        file.puts(secret)
+      end
     end
 
     private def self.print_help(io : IO) : Nil
@@ -293,6 +305,8 @@ module AgeSh
         Options:
           -p, --port PORT       Server port (default: #{Constants::DEFAULT_PORT})
           -i, --identity FILE   Identity file (default: ~/.age/identity)
+          -H, --known-hosts FILE
+                                Pinned server host keys (default: ~/.age/known_hosts)
           -v, --version         Show version
           -h, --help            Show this help
           --                    End of options; a host after it may start with '-'

@@ -5,6 +5,7 @@ module AgeSh
       @@winsize_rows : UInt32 = 24
       @@winsize_cols : UInt32 = 80
       @@saved_termios : LibC::Termios = LibC::Termios.new
+      @@saved_fd : Int32 = 0
       @@termios_saved : Bool = false
 
       # Signals that would otherwise kill the client with the terminal in raw
@@ -12,37 +13,54 @@ module AgeSh
       # status, so the signals are trapped here instead.
       TRAPPED_SIGNALS = [Signal::TERM, Signal::HUP, Signal::INT, Signal::QUIT] of Signal
 
-      # Save current terminal state and enter raw mode.
+      # TCSAFLUSH, not TCSANOW: switching a raw terminal back leaves whatever
+      # the user typed ahead in the input queue, and the shell that takes the
+      # terminal over next would read it as its own command line.
+      RESTORE_ACTION = LibC::TCSAFLUSH
+
+      # Steps `raw` took, appended only while `record_steps` is active. The
+      # order is invisible from outside the process, and it is the order that
+      # keeps a fatal signal from leaving the terminal raw, so the spec
+      # observes it from inside.
+      @@steps : Array(Symbol)?
+
+      # Save current terminal state and enter raw mode on `fd`.
       # Yields to the block, then restores the terminal on exit.
       # Also traps TERM/HUP/INT/QUIT so the terminal is always restored.
-      def self.raw(&)
+      def self.raw(fd : Int32 = 0, &)
         original = LibC::Termios.new
-        if LibC.tcgetattr(0, pointerof(original)) != 0
+        if LibC.tcgetattr(fd, pointerof(original)) != 0
           raise Error.new("Failed to get terminal attributes")
         end
 
-        raw = raw_flags(original)
-
-        if LibC.tcsetattr(0, LibC::TCSANOW, pointerof(raw)) != 0
-          raise Error.new("Failed to set terminal to raw mode")
-        end
-
+        # The state is saved before the switch so the handler can restore it
+        # from the first instant a handler exists. Restoring attributes that
+        # were never changed is a no-op.
         @@saved_termios = original
+        @@saved_fd = fd
         @@termios_saved = true
 
-        # Get initial window size
-        update_winsize
-
+        # Traps before the switch: a fatal signal landing in between would
+        # otherwise leave the terminal raw with no handler left to fix it.
         trap_termination_signals
+        step(:traps)
+
+        raw = raw_flags(original)
+        if LibC.tcsetattr(fd, LibC::TCSANOW, pointerof(raw)) != 0
+          @@termios_saved = false
+          reset_traps
+          raise Error.new("Failed to set terminal to raw mode")
+        end
+        step(:attributes)
+
+        # Get initial window size
+        update_winsize(fd)
 
         begin
           yield
         ensure
           restore
-          Signal::TERM.reset
-          Signal::HUP.reset
-          Signal::INT.reset
-          Signal::QUIT.reset
+          reset_traps
         end
       end
 
@@ -82,11 +100,34 @@ module AgeSh
         end
       end
 
+      private def self.reset_traps : Nil
+        TRAPPED_SIGNALS.each(&.reset)
+      end
+
+      # Runs the block with step recording on and returns the steps `raw` took,
+      # in order. Used by the spec to check that the signal traps are installed
+      # before the tty is switched.
+      def self.record_steps(&) : Array(Symbol)
+        steps = [] of Symbol
+        @@steps = steps
+        begin
+          yield
+        ensure
+          @@steps = nil
+        end
+        steps
+      end
+
+      private def self.step(name : Symbol) : Nil
+        @@steps.try &.<<(name)
+        nil
+      end
+
       # Restore saved terminal attributes (safe to call multiple times).
       def self.restore : Nil
         return unless @@termios_saved
         orig = @@saved_termios
-        LibC.tcsetattr(0, LibC::TCSANOW, pointerof(orig))
+        LibC.tcsetattr(@@saved_fd, RESTORE_ACTION, pointerof(orig))
         @@termios_saved = false
       end
 
@@ -96,9 +137,9 @@ module AgeSh
       end
 
       # Update cached window size from the actual terminal.
-      def self.update_winsize : Nil
+      def self.update_winsize(fd : Int32 = 0) : Nil
         ws = PTY::Winsize.new
-        if LibC.ioctl(0, LibC::TIOCGWINSZ, pointerof(ws).as(Void*)) == 0
+        if LibC.ioctl(fd, LibC::TIOCGWINSZ, pointerof(ws).as(Void*)) == 0
           @@winsize_rows = ws.ws_row.to_u32
           @@winsize_cols = ws.ws_col.to_u32
         end

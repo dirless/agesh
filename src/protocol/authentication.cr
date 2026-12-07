@@ -4,9 +4,11 @@ module AgeSh
   # Challenge-response authentication using AGE identity keys.
   #
   # The server wraps a random challenge using the client's AGE public key
-  # (same X25519+HKDF+ChaCha20Poly1305 flow as AGE file encryption).
-  # The client unwraps it to prove possession of the corresponding secret key.
-  # Both the wrapped plaintext and the response proof include the handshake
+  # (same X25519+HKDF+ChaCha20Poly1305 flow as AGE file encryption). The client
+  # unwraps it and answers with an HMAC keyed by the wrap's shared secret, which
+  # it can only compute with the AGE secret key it claims. The challenge is never
+  # sent in the clear, so the answer proves possession instead of echoing public
+  # data, and both the wrapped plaintext and the answer include the handshake
   # transcript, so a relay that splices two handshakes together cannot pass.
   module Authentication
     # Client-side authentication. Proves possession of the AGE secret key.
@@ -30,37 +32,41 @@ module AgeSh
       first = challenge_data[0]?
       raise Error.new("Auth failed: empty auth payload") unless first
       if first == Constants::MSG_AUTH_RESULT
-        success, message = Messages.read_auth_result(challenge_data)
-        raise Error.new("Auth failed: #{message}") unless success
+        success, message, _confirmation = Messages.read_auth_result(challenge_data)
+        raise Error.new("Auth failed: #{Sanitize.text(message)}") unless success
         raise Error.new("Auth failed: server sent a result instead of a challenge")
       elsif first != Constants::MSG_AUTH_CHALLENGE
         raise Error.new("Auth failed: unexpected message 0x#{first.to_s(16)} from server")
       end
-      challenge, ephemeral_pub, wrapped = Messages.read_auth_challenge(challenge_data)
 
-      # Unwrap the challenge and transcript (pass pub_bytes to skip redundant scalar mult)
-      decrypted = Crypto::AuthWrap.unwrap(ephemeral_pub, wrapped, secret_key_bytes, pub_bytes)
+      ephemeral_pub, wrapped = Messages.read_auth_challenge(challenge_data)
+      decrypted, wrap_secret = Crypto::AuthWrap.unwrap_with_shared(ephemeral_pub, wrapped, secret_key_bytes, pub_bytes)
       expected_size = Constants::CHALLENGE_SIZE + Crypto::Transcript::DIGEST_SIZE
       unless decrypted.size == expected_size
         raise Error.new("Auth failed: wrapped payload is #{decrypted.size} bytes, expected #{expected_size}")
       end
-      server_challenge = decrypted[0, Constants::CHALLENGE_SIZE]
+      challenge = decrypted[0, Constants::CHALLENGE_SIZE]
       server_transcript = decrypted[Constants::CHALLENGE_SIZE, Crypto::Transcript::DIGEST_SIZE]
 
-      # Verify the server issued this challenge and saw the same handshake
-      raise Error.new("Auth failed: challenge mismatch") unless constant_time_eq(server_challenge, challenge)
-      raise Error.new("Auth failed: transcript mismatch") unless constant_time_eq(server_transcript, transcript)
+      # The wrapped transcript proves the server saw the same handshake we did.
+      unless Age::ConstantTime.eq(server_transcript, transcript)
+        raise Error.new("Auth failed: transcript mismatch")
+      end
 
-      # Send the proof, bound to the challenge and the handshake transcript
-      response = Messages.write_auth_response(Crypto::Transcript.proof(challenge, transcript))
+      # Send a proof keyed by the wrap secret, so only a holder of the AGE
+      # secret key can produce it
+      response = Messages.write_auth_response(Crypto::Transcript.proof(wrap_secret, challenge, transcript))
       Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, response))
 
-      # Read auth result
+      # Read auth result and verify the server's key confirmation
       encrypted_result = Framer.read_message(io)
       _, result_data = transport.recv_record(encrypted_result)
-      success, message = Messages.read_auth_result(result_data)
-
-      raise Error.new("Auth failed: #{message}") unless success
+      success, message, confirmation = Messages.read_auth_result(result_data)
+      raise Error.new("Auth failed: #{Sanitize.text(message)}") unless success
+      expected_confirmation = Crypto::Transcript.confirmation(transport.recv, transcript)
+      unless confirmation && Age::ConstantTime.eq(confirmation, expected_confirmation)
+        raise Error.new("Auth failed: the server could not confirm the session keys")
+      end
 
       Logger.debug("Client authentication successful")
     end
@@ -78,9 +84,14 @@ module AgeSh
       # Read auth request
       encrypted_request = Framer.read_message(io)
       _, request_data = transport.recv_record(encrypted_request)
-      username, pubkey_str = Messages.read_auth_request(request_data)
+      username, pubkey_str = begin
+        Messages.read_auth_request(request_data)
+      rescue ex : Error
+        send_auth_result(transport, io, false, "Malformed authentication request")
+        raise Error.new("Malformed auth request: #{ex.message}")
+      end
 
-      Logger.info("Auth attempt: user=#{username} key=#{pubkey_str[0..20]}...")
+      Logger.info("Auth attempt: user=#{Sanitize.text(username)} key=#{Sanitize.text(pubkey_prefix(pubkey_str))}")
 
       # Parse the public key to get raw bytes
       begin
@@ -88,29 +99,30 @@ module AgeSh
         _, pub_bytes = Age::Bech32.decode(pubkey.value)
       rescue Age::Error
         send_auth_result(transport, io, false, "Invalid public key format")
-        raise Error.new("Invalid public key format from #{username}")
+        raise Error.new("Invalid public key format from #{Sanitize.text(username)}")
       end
 
       # Check authorized_keys using the per-user path returned by the resolver
       path = key_resolver.call(username)
       if path.nil?
         send_auth_result(transport, io, false, "Authentication failed")
-        raise Error.new("No authorized_keys path for #{username}")
+        raise Error.new("No authorized_keys path for #{Sanitize.text(username)}")
       end
       unless AuthorizedKeys.authorized?(path, pubkey_str)
         send_auth_result(transport, io, false, "Authentication failed")
-        raise Error.new("Unauthorized key for #{username}")
+        raise Error.new("Unauthorized key for #{Sanitize.text(username)}")
       end
 
-      # Generate challenge, wrap it together with the transcript
+      # Generate the challenge, wrap it together with the transcript, and keep
+      # the wrap's shared secret: the proof has to be keyed by it.
       challenge = Random::Secure.random_bytes(Constants::CHALLENGE_SIZE)
       plaintext = Bytes.new(Constants::CHALLENGE_SIZE + Crypto::Transcript::DIGEST_SIZE)
       challenge.copy_to(plaintext[0, Constants::CHALLENGE_SIZE])
       transcript.copy_to(plaintext[Constants::CHALLENGE_SIZE, Crypto::Transcript::DIGEST_SIZE])
-      ephemeral_pub, wrapped = Crypto::AuthWrap.wrap(plaintext, pub_bytes)
+      ephemeral_pub, wrapped, wrap_secret = Crypto::AuthWrap.wrap_with_shared(plaintext, pub_bytes)
 
-      # Send challenge
-      challenge_msg = Messages.write_auth_challenge(challenge, ephemeral_pub, wrapped)
+      # Send challenge. The challenge itself only ever travels inside the wrap.
+      challenge_msg = Messages.write_auth_challenge(ephemeral_pub, wrapped)
       Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, challenge_msg))
 
       # Read response
@@ -118,27 +130,34 @@ module AgeSh
       _, response_data = transport.recv_record(encrypted_response)
       response = Messages.read_auth_response(response_data)
 
-      # Verify the proof matches this challenge and transcript
-      if constant_time_eq(response, Crypto::Transcript.proof(challenge, transcript))
-        send_auth_result(transport, io, true)
-        Logger.info("Auth success: user=#{username}")
-        username
-      else
+      # Verify the proof is the MAC over this challenge and transcript
+      expected = Crypto::Transcript.proof(wrap_secret, challenge, transcript)
+      unless Age::ConstantTime.eq(response, expected)
         send_auth_result(transport, io, false, "Authentication failed")
-        raise Error.new("Challenge verification failed for #{username}")
+        raise Error.new("Challenge verification failed for #{Sanitize.text(username)}")
       end
+
+      confirmation = Crypto::Transcript.confirmation(transport.send, transcript)
+      send_auth_result(transport, io, true, confirmation: confirmation)
+      Logger.info("Auth success: user=#{Sanitize.text(username)}")
+      username
     end
 
-    private def self.send_auth_result(transport, io, success, message = "")
-      result = Messages.write_auth_result(success, message)
+    # A key is public, but it still ends up in a log line, so only a short
+    # prefix is quoted and a short one does not raise.
+    private def self.pubkey_prefix(pubkey : String) : String
+      pubkey.size > 20 ? "#{pubkey[0, 20]}..." : pubkey
+    end
+
+    private def self.send_auth_result(
+      transport : Transport::Session,
+      io : IO,
+      success : Bool,
+      message : String = "",
+      confirmation : Bytes? = nil,
+    ) : Nil
+      result = Messages.write_auth_result(success, message, confirmation)
       Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, result))
-    end
-
-    private def self.constant_time_eq(a : Bytes, b : Bytes) : Bool
-      return false if a.size != b.size
-      diff = 0_u8
-      a.size.times { |i| diff |= a[i] ^ b[i] }
-      diff == 0
     end
   end
 end

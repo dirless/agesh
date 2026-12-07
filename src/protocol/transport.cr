@@ -55,6 +55,14 @@ module AgeSh
         dst[0, payload.size + TAG_SIZE]
       end
 
+      # HMAC-SHA256 of `data` under this direction's key. Used for the key
+      # confirmation the peers exchange once the session keys are derived: the
+      # peer verifies it under its own opposite-direction key, which proves both
+      # ends hold the same session keys. It does not consume a nonce.
+      def mac(data : Bytes) : Bytes
+        Age::HMAC.digest(@key, data)
+      end
+
       # Decrypt a record (ciphertext + tag). Returns plaintext.
       def decrypt(record : Bytes) : Bytes
         raise Error.new("Record too short for Poly1305 tag") if record.size < TAG_SIZE

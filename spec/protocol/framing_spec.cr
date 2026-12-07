@@ -1,5 +1,25 @@
 require "../support/minitest_helper"
 
+# A stream holding nothing but a 4-byte big-endian length header.
+private def framing_header_only(length : UInt32) : IO::Memory
+  io = IO::Memory.new
+  header = Bytes.new(AgeSh::Framer::FRAME_HEADER_SIZE)
+  IO::ByteFormat::BigEndian.encode(length, header)
+  io.write(header)
+  io.rewind
+  io
+end
+
+# The error one parser call raised, or nil when it returned normally. Any
+# exception that is not an AgeSh::Error escapes on purpose: the corpus below
+# exists to catch exactly those, and minitest reports the class and backtrace.
+private def framing_parse_error(&) : AgeSh::Error?
+  yield
+  nil
+rescue ex : AgeSh::Error
+  ex
+end
+
 describe AgeSh::Framer do
   describe ".write_message / .read_message" do
     it "round-trips a small payload" do
@@ -124,6 +144,36 @@ describe AgeSh::Framer do
 
       assert_equal 0, AgeSh::Framer.read_message(io).size
       assert_equal 0x7F_u8, io.read_byte
+    end
+
+    # Table-driven corpus: this is the pre-session parser, so a hostile header
+    # may only produce an AgeSh::Error or a message. Nothing else may escape it.
+    it "raises nothing but AgeSh::Error for a corpus of hostile headers" do
+      limit = AgeSh::Constants::MAX_RECORD_SIZE
+      # Zero is left out on purpose: an empty message is well formed here and
+      # is covered by its own case above.
+      lengths = [
+        0xFFFFFFFF_u32,
+        0x80000000_u32,
+        0x7FFFFFFF_u32,
+        (limit - 1).to_u32,
+        (limit + 1).to_u32,
+      ]
+
+      lengths.each do |length|
+        io = framing_header_only(length)
+        error = framing_parse_error { AgeSh::Framer.read_message(io) }
+
+        # A truncation or an oversized frame, both reported as an Error.
+        refute_nil error, "a #{length}-byte frame with no payload must fail"
+      end
+
+      (0..3).each do |size|
+        io = IO::Memory.new(Bytes.new(size))
+        error = framing_parse_error { AgeSh::Framer.read_message(io) }
+
+        assert_includes error.try(&.message).to_s, "Unexpected EOF"
+      end
     end
   end
 end

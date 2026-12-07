@@ -129,9 +129,24 @@ module AgeSh
 
       # Sends a signal to a child's whole process group. Both session types
       # call setsid in the child, so its pid is also its process group id.
+      #
+      # The signal only goes out while the pid still names our child. Once the
+      # runtime has reaped it the pid, and with it the group id, can belong to
+      # somebody else entirely, and the escalation must not fire blind. The check
+      # is itself a race, but it narrows the window from the whole grace period
+      # down to the two system calls.
       def self.signal_group(pid : Int32, signal : Int32) : Nil
+        return unless child_alive?(pid)
         LibC.kill(-pid, signal)
         nil
+      end
+
+      # Whether a process with `pid` still exists: kill(pid, 0) succeeds for a
+      # running child and for an unreaped zombie, and fails with ESRCH once the
+      # runtime has reaped it. EPERM still means a process is there.
+      def self.child_alive?(pid : Int32) : Bool
+        return false if pid <= 0
+        LibC.kill(pid, 0) == 0 || Errno.value == Errno::EPERM
       end
 
       # Waits at most `grace` for one value from `channel`.

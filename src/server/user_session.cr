@@ -1,14 +1,39 @@
 module AgeSh
   # Fork, set user credentials, and exec the target user's shell.
-  # The child process must call execve immediately — no Crystal runtime after fork.
+  # The child process must call execve immediately: no Crystal runtime after fork.
   module UserSession
-    # Fallback PATH when neither the client nor the server environment supplies one.
+    # Fallback PATH when the server environment supplies none.
     DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
 
     # Written to fd 2 by the forked child when it cannot drop privileges. Both
     # values are built before the fork, so the child only calls write(2).
     PRIVILEGE_DROP_FAILED      = "agesh: failed to drop privileges\n"
     PRIVILEGE_DROP_FAILED_SIZE = PRIVILEGE_DROP_FAILED.bytesize
+
+    # Same, for a server that is not root and is asked for a session as somebody
+    # else. Without this the child would run as the server's own user, so a key
+    # holder would get a shell in an account that is not theirs.
+    PRIVILEGE_MISMATCH_FAILED      = "agesh: server is not running as the requested user\n"
+    PRIVILEGE_MISMATCH_FAILED_SIZE = PRIVILEGE_MISMATCH_FAILED.bytesize
+
+    # Environment variables a client may never set: they name the account, the
+    # program search path, or a file the linker and the shell would load. Those
+    # come from the trusted passwd record instead, or are simply not forwarded.
+    PROTECTED_ENV_KEYS = %w[HOME PATH USER LOGNAME SHELL ENV IFS BASH_ENV]
+
+    # Prefixes of loader and shell hooks that point at a library or a function
+    # to run, so a client could inject code into everything the session starts.
+    PROTECTED_ENV_PREFIXES = %w[LD_ DYLD_ _RLD GCONV_PATH BASH_FUNC_]
+
+    # Session limits, applied in the child before execve. They have to keep a
+    # fork bomb or a runaway allocation from taking the machine down without
+    # getting in the way of real work: 4 GiB of address space covers shells,
+    # editors and compilers, a day of CPU time is plenty for an interactive
+    # session, and 1024 processes allows a `make -j8` in a large tree. The hard
+    # limit is lowered too, so the session cannot raise them again.
+    RLIMIT_AS_BYTES  = 4_u64 * 1024 * 1024 * 1024
+    RLIMIT_CPU_SECS  = 24_u64 * 60 * 60
+    RLIMIT_NPROC_MAX = 1024_u64
 
     # Spawn a shell session with an explicit master_fd (caller allocates PTY).
     # Returns child_pid.
@@ -27,7 +52,7 @@ module AgeSh
     ) : Int32
       # --- PARENT: build all C data before fork ---
       shell_str = user_info.shell || "/bin/sh"
-      home_str = user_info.home || "/"
+      home_str = required_home(user_info)
       child_env = build_env(user_info, term_type, env)
       envp = child_env.to_unsafe
       c_argv = [shell_str.to_unsafe, Pointer(UInt8).null] # null-terminated argv
@@ -35,9 +60,10 @@ module AgeSh
       # Clamp in the parent: a checked UInt32 -> UInt16 conversion inside the
       # child would raise with the GC in a non-fork-safe process.
       ws = PTY::Winsize.new(PTY.clamp_dimension(rows), PTY.clamp_dimension(cols))
-      # An empty home directory means "stay in the server's cwd", so the child
-      # gets a null pointer there instead of deciding with String#empty?.
-      home_cstr = home_str.empty? ? Pointer(UInt8).null : home_str.to_unsafe
+      # Supplementary groups are resolved here for the same reason: the child
+      # may only make non-allocating calls.
+      groups = root_groups(user_info)
+      parent_pid = LibC.getpid
 
       # O_NOCTTY matters: the server usually runs without a controlling terminal
       # (daemon, systemd), and then a plain open() would make this pty the
@@ -58,7 +84,11 @@ module AgeSh
         # === CHILD PROCESS — no Crystal GC calls past this point ===
         {% if flag?(:linux) %}
           # Die with the parent if it crashes (SIGKILL = 9). prctl is Linux-only.
+          # It is the first thing the child does because the parent may die at
+          # any moment; if it died before the call, getppid no longer names it
+          # and the session must not outlive it as an orphan.
           LibC.prctl(LibC::PR_SET_PDEATHSIG, 9_u64)
+          LibC._exit(1) if LibC.getppid != parent_pid
         {% end %}
 
         LibC.setsid
@@ -73,14 +103,14 @@ module AgeSh
         LibC.dup2(slave_fd, 2)
         ChildFds.close_inherited(max_fd)
 
-        # Privilege drop only works if running as root; skip if already the target user.
-        drop_privileges(user_info)
+        drop_privileges(user_info, groups)
+        apply_rlimits
 
         # A home directory the user cannot enter is fatal: the shell would
         # otherwise run in the server's cwd, in the wrong place with the wrong
         # permissions. The umask is inherited verbatim, so set a sane one.
         LibC.umask(0o022)
-        LibC._exit(1) if !home_cstr.null? && LibC.chdir(home_cstr) < 0
+        LibC._exit(1) if LibC.chdir(home_str) < 0
 
         # Crystal's runtime ignores SIGPIPE and an ignored disposition survives
         # execve, which turns `cmd | head` into EPIPE noise instead of a dead writer.
@@ -96,14 +126,65 @@ module AgeSh
       end
     end
 
-    # Drop to the target user's uid/gid. Only works when running as root;
-    # a no-op when the server is already the target user.
-    # LibC-only: safe to call in the forked child before execve.
-    def self.drop_privileges(user_info : UserInfo) : Nil
+    # The user's home directory, without which no session may start: an empty
+    # pw_dir used to leave the child in the server's own cwd, which the user was
+    # never meant to see and may not even be able to read.
+    def self.required_home(user_info : UserInfo) : String
+      home = user_info.home
+      raise Error.new("User #{user_info.username} has no home directory") if home.nil? || home.empty?
+      home
+    end
+
+    # Cap the session child. Raw LibC only: this runs after the fork, with the
+    # parent's GC in an unknown state. A refused call is not fatal, because a
+    # session that could not be limited still beats no session at all.
+    def self.apply_rlimits : Nil
+      limit = uninitialized LibC::Rlimit
+      {% if flag?(:linux) %}
+        limit.rlim_cur = RLIMIT_AS_BYTES
+        limit.rlim_max = RLIMIT_AS_BYTES
+        LibC.setrlimit(LibC::RLIMIT_AS, pointerof(limit))
+      {% end %}
+      limit.rlim_cur = RLIMIT_CPU_SECS
+      limit.rlim_max = RLIMIT_CPU_SECS
+      LibC.setrlimit(LibC::RLIMIT_CPU, pointerof(limit))
+      limit.rlim_cur = RLIMIT_NPROC_MAX
+      limit.rlim_max = RLIMIT_NPROC_MAX
+      LibC.setrlimit(LibC::RLIMIT_NPROC, pointerof(limit))
+      nil
+    end
+
+    # The supplementary groups for `user_info`, or nil when this server does not
+    # need to install any: only a root server drops to another user.
+    def self.root_groups(user_info : UserInfo) : GroupList?
       return unless LibC.getuid == 0
+      GroupList.resolve(user_info)
+    end
+
+    # Drop to the target user's uid/gid. As root this is setgid, setgroups and
+    # setuid while the effective uid is still 0. As an unprivileged server it is
+    # only a no-op when the server already runs as exactly that user.
+    # LibC-only: safe to call in the forked child before execve.
+    def self.drop_privileges(user_info : UserInfo, groups : GroupList? = nil) : Nil
+      if LibC.getuid != 0
+        return if LibC.getuid == user_info.uid && LibC.getgid == user_info.gid
+
+        # A non-root server can read another user's authorized_keys, so without
+        # this check a key holder would get a shell as whoever the server runs
+        # as instead of as themselves.
+        LibC.write(2, PRIVILEGE_MISMATCH_FAILED.to_unsafe, PRIVILEGE_MISMATCH_FAILED_SIZE)
+        LibC._exit(1)
+      end
 
       LibC._exit(1) if LibC.setgid(user_info.gid) < 0
-      LibC._exit(1) if LibC.initgroups(user_info.username, user_info.gid) < 0
+      # The list was resolved in the parent; initgroups is the fallback for the
+      # rare layout getgrouplist cannot answer, and then the child accepts the
+      # fork-safety hazard rather than run with the wrong groups.
+      if group_list = groups
+        LibC._exit(1) if LibC.setgroups(group_list.count, group_list.pointer) < 0
+      else
+        LibC._exit(1) if LibC.initgroups(user_info.username, user_info.gid) < 0
+      end
       return if LibC.setuid(user_info.uid) >= 0
 
       # The child has no logging left after the fork, so the failure goes
@@ -150,9 +231,64 @@ module AgeSh
         "LANG"    => ENV["LANG"]? || "en_US.UTF-8",
       }
 
-      base.merge!(extra)
+      # The trusted record is laid down first and wins: a client may add the
+      # terminal settings a session legitimately needs (TERM, LANG, TZ) but not
+      # the identity or the search path of the account it is logging into.
+      extra.each do |key, value|
+        next unless client_env_key?(key)
+        next if value.includes?('\0')
+        base[key] = value
+      end
 
       Env.new(base.map { |k, v| "#{k}=#{v}" })
+    end
+
+    # Whether a client-supplied variable may reach the child. A key with a '='
+    # in it would forge an entry of its own once the pair is joined, and a value
+    # holding a NUL would be cut short by the C string.
+    def self.client_env_key?(key : String) : Bool
+      return false if key.empty? || key.includes?('=') || key.includes?('\0')
+      return false if PROTECTED_ENV_KEYS.includes?(key)
+      return false if PROTECTED_ENV_PREFIXES.any? { |prefix| key.starts_with?(prefix) }
+      true
+    end
+
+    # The supplementary group list a session child installs with setgroups(2).
+    # Resolved in the parent because the child may only make raw non-allocating
+    # calls, and getgrouplist (like initgroups) allocates: a malloc arena lock
+    # held by another scheduler thread at fork time would deadlock the child.
+    class GroupList
+      # One call hands back a whole user's groups; a broken NSS backend must not
+      # make the buffer unbounded, so growth stops well above any sane list.
+      INITIAL_GROUPS =  32
+      MAX_GROUPS     = 256
+
+      getter count : LibC::SizeT
+      getter pointer : Pointer(LibC::GidT)
+
+      def initialize(@groups : Array(LibC::GidT))
+        @count = LibC::SizeT.new(@groups.size)
+        @pointer = @groups.to_unsafe
+      end
+
+      # nil when the list cannot be resolved; the caller then falls back to the
+      # child's initgroups call.
+      def self.resolve(user_info : UserInfo) : GroupList?
+        size = INITIAL_GROUPS
+        while size <= MAX_GROUPS
+          buffer = Array(LibC::GidT).new(size, user_info.gid)
+          count = size
+          if LibC.getgrouplist(user_info.username, user_info.gid, buffer.to_unsafe, pointerof(count)) >= 0
+            count = size if count > size
+            return new(buffer[0, count])
+          end
+          # A short buffer reports the size it needs; no growth means some other
+          # failure, and guessing further would only loop.
+          return if count <= size
+          size = count
+        end
+        nil
+      end
     end
 
     # A C environment block: the "KEY=VALUE" strings plus the null-terminated
@@ -189,24 +325,62 @@ module AgeSh
 
   # Information about a system user, resolved from passwd.
   struct UserInfo
+    # getpwnam_r needs a buffer sized for the longest passwd line. 16 KiB is
+    # what the libc man pages suggest and far more than any real entry.
+    PASSWD_BUFFER_SIZE = 16 * 1024
+
     getter username : String
     getter uid : LibC::UidT
     getter gid : LibC::GidT
     getter home : String?
     getter shell : String?
 
-    def initialize(@username : String, @uid, @gid, @home : String?, @shell : String?)
+    def initialize(@username : String, @uid : LibC::UidT, @gid : LibC::GidT, @home : String?, @shell : String?)
     end
 
     # Look up a user by username from the system passwd database.
+    #
+    # The reentrant call is what makes this safe to run from several connection
+    # fibers at once: getpwnam answers from one static buffer, so two lookups
+    # racing in the same process can return each other's uid, home and shell.
+    # The strings are copied out because the buffer they point into is gone when
+    # this frame returns.
     def self.lookup(username : String) : UserInfo?
-      pwd = LibC.getpwnam(username)
-      return unless pwd
+      passwd = uninitialized LibC::Passwd
+      result = Pointer(LibC::Passwd).null
+      buffer = Bytes.new(PASSWD_BUFFER_SIZE)
+      error = LibC.getpwnam_r(username, pointerof(passwd), buffer.to_unsafe, buffer.size, pointerof(result))
+      return if error != 0 || result.null?
 
-      home = pwd.value.pw_dir.null? ? nil : String.new(pwd.value.pw_dir)
-      shell = pwd.value.pw_shell.null? ? nil : String.new(pwd.value.pw_shell)
+      new(username, passwd.pw_uid, passwd.pw_gid, passwd_string(passwd.pw_dir), passwd_string(passwd.pw_shell))
+    end
 
-      new(username, pwd.value.pw_uid, pwd.value.pw_gid, home, shell)
+    # A passwd string field, nil when it is absent or empty: an empty home or
+    # shell is not a directory or a program, and treating it as one would run
+    # the session somewhere the user never chose.
+    private def self.passwd_string(field : Pointer(UInt8)) : String?
+      return if field.null?
+      value = String.new(field)
+      value.empty? ? nil : value
     end
   end
+end
+
+# What the session children need and Crystal's stdlib does not declare. The
+# numbers are from sys/resource.h; RLIMIT_AS is only used on Linux, where the
+# value is the same on every architecture (the BSDs and macOS number it
+# differently, so the memory limit is left to them).
+lib LibC
+  RLIMIT_CPU = 0
+  {% if flag?(:linux) %}
+    RLIMIT_AS    = 9
+    RLIMIT_NPROC = 6
+  {% else %}
+    RLIMIT_NPROC = 7
+  {% end %}
+
+  fun setrlimit(resource : Int, rlim : Rlimit*) : Int
+  fun setgroups(size : SizeT, grouplist : GidT*) : Int
+  fun getgrouplist(user : Char*, group : GidT, groups : GidT*, ngroups : Int32*) : Int
+  fun getgid : GidT
 end

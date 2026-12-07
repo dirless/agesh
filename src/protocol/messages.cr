@@ -2,73 +2,167 @@ require "io/memory"
 
 module AgeSh
   module Messages
+    # Longest account name a client may claim. A username reaches a log line and
+    # a passwd lookup, so it is bounded, control-character free and has no path
+    # separators (see `validate_username!`).
+    MAX_USERNAME_SIZE = 256
+
     # Version message: [type=0x01][version=u8]
     def self.write_version(version : UInt8 = Constants::PROTOCOL_VERSION) : Bytes
       Bytes[Constants::MSG_VERSION, version]
     end
 
     def self.read_version(data : Bytes) : UInt8
-      raise Error.new("Version message too short") if data.size < 2
+      raise Error.new("Version message must be exactly 2 bytes, got #{data.size}") unless data.size == 2
       raise Error.new("Not a version message") unless data[0] == Constants::MSG_VERSION
       data[1]
     end
 
-    # Key exchange message: [type=0x10][ephemeral_public_key: 32 bytes]
-    def self.write_key_exchange(ephemeral_pub : Bytes) : Bytes
-      raise Error.new("Ephemeral key must be 32 bytes") unless ephemeral_pub.size == 32
-      msg = Bytes.new(33)
+    # Key exchange: [type=0x10][client_ephemeral_pub: 32][client_nonce: 32]
+    #
+    # The nonce is chosen before the server's host key is known; it keeps the
+    # host key challenge that follows fresh and gives the transcript a value
+    # only this client-server pair has seen.
+    def self.write_key_exchange(ephemeral_pub : Bytes, nonce : Bytes) : Bytes
+      require_size!(ephemeral_pub, Constants::KEY_SIZE, "Ephemeral key")
+      require_size!(nonce, Constants::NONCE_SIZE, "Client nonce")
+      msg = Bytes.new(1 + Constants::KEY_SIZE + Constants::NONCE_SIZE)
       msg[0] = Constants::MSG_KEY_EXCHANGE
-      ephemeral_pub.copy_to(msg[1, 32])
+      ephemeral_pub.copy_to(msg[1, Constants::KEY_SIZE])
+      nonce.copy_to(msg[1 + Constants::KEY_SIZE, Constants::NONCE_SIZE])
       msg
     end
 
-    def self.read_key_exchange(data : Bytes) : Bytes
-      raise Error.new("Key exchange message too short") if data.size < 33
+    def self.read_key_exchange(data : Bytes) : {Bytes, Bytes}
+      expected = 1 + Constants::KEY_SIZE + Constants::NONCE_SIZE
+      raise Error.new("Key exchange message must be #{expected} bytes, got #{data.size}") unless data.size == expected
       raise Error.new("Not a key exchange message") unless data[0] == Constants::MSG_KEY_EXCHANGE
-      data[1, 32]
+      {data[1, Constants::KEY_SIZE], data[1 + Constants::KEY_SIZE, Constants::NONCE_SIZE]}
+    end
+
+    # Host key announcement: [type=0x11][server_ephemeral_pub: 32][host_pub: 32]
+    #
+    # The host key is the server's long-term X25519 key. The client pins it in
+    # `~/.age/known_hosts` and then challenges it with MSG_HOST_CHALLENGE before
+    # it sends anything worth reading.
+    def self.write_host_key(ephemeral_pub : Bytes, host_pub : Bytes) : Bytes
+      require_size!(ephemeral_pub, Constants::KEY_SIZE, "Ephemeral key")
+      require_size!(host_pub, Constants::KEY_SIZE, "Host key")
+      msg = Bytes.new(1 + Constants::KEY_SIZE * 2)
+      msg[0] = Constants::MSG_HOST_KEY
+      ephemeral_pub.copy_to(msg[1, Constants::KEY_SIZE])
+      host_pub.copy_to(msg[1 + Constants::KEY_SIZE, Constants::KEY_SIZE])
+      msg
+    end
+
+    def self.read_host_key(data : Bytes) : {Bytes, Bytes}
+      expected = 1 + Constants::KEY_SIZE * 2
+      raise Error.new("Host key message must be #{expected} bytes, got #{data.size}") unless data.size == expected
+      raise Error.new("Not a host key message") unless data[0] == Constants::MSG_HOST_KEY
+      {data[1, Constants::KEY_SIZE], data[1 + Constants::KEY_SIZE, Constants::KEY_SIZE]}
+    end
+
+    # Host key challenge: [type=0x12][ephemeral_pub: 32][wrapped: remainder]
+    #
+    # `wrapped` is the AGE-style wrap of the host material to the server's host
+    # key. Only a party holding the host secret key can unwrap it, and the
+    # material names the two ephemeral keys and the nonce, so a wrapped value
+    # cannot be relayed from another handshake.
+    def self.write_host_challenge(ephemeral_pub : Bytes, wrapped : Bytes) : Bytes
+      require_size!(ephemeral_pub, Constants::KEY_SIZE, "Ephemeral key")
+      raise Error.new("Wrapped payload must be at least 17 bytes (1 + 16 tag)") if wrapped.size < 17
+      msg = Bytes.new(1 + Constants::KEY_SIZE + wrapped.size)
+      msg[0] = Constants::MSG_HOST_CHALLENGE
+      ephemeral_pub.copy_to(msg[1, Constants::KEY_SIZE])
+      wrapped.copy_to(msg[1 + Constants::KEY_SIZE, wrapped.size])
+      msg
+    end
+
+    def self.read_host_challenge(data : Bytes) : {Bytes, Bytes}
+      min_size = 1 + Constants::KEY_SIZE + 17
+      unless data.size >= min_size
+        raise Error.new("Host key challenge wrong size: #{data.size}, expected at least #{min_size}")
+      end
+      raise Error.new("Not a host key challenge") unless data[0] == Constants::MSG_HOST_CHALLENGE
+      {data[1, Constants::KEY_SIZE], data[1 + Constants::KEY_SIZE, data.size - 1 - Constants::KEY_SIZE]}
+    end
+
+    # Host key confirmation: [type=0x13][material]
+    #
+    # The server echoes back the material it unwrapped, which the client compares
+    # against what it wrapped.
+    def self.write_host_confirm(material : Bytes) : Bytes
+      msg = Bytes.new(1 + material.size)
+      msg[0] = Constants::MSG_HOST_CONFIRM
+      material.copy_to(msg[1, material.size])
+      msg
+    end
+
+    def self.read_host_confirm(data : Bytes) : Bytes
+      raise Error.new("Host key confirmation is empty") if data.size < 2
+      raise Error.new("Not a host key confirmation") unless data[0] == Constants::MSG_HOST_CONFIRM
+      data[1, data.size - 1]
     end
 
     # Auth request: [type=0x20][username: null-terminated][age_pubkey: null-terminated]
     def self.write_auth_request(username : String, pubkey : String) : Bytes
       io = IO::Memory.new
       io.write_byte(Constants::MSG_AUTH_REQUEST)
-      io.print(username)
-      io.write_byte(0_u8)
-      io.print(pubkey)
-      io.write_byte(0_u8)
+      write_cstring(io, username)
+      write_cstring(io, pubkey)
       io.to_slice
     end
 
     def self.read_auth_request(data : Bytes) : {String, String}
-      raise Error.new("Auth request too short") if data.size < 2
+      raise Error.new("Auth request too short") if data.size < 4
       raise Error.new("Not an auth request") unless data[0] == Constants::MSG_AUTH_REQUEST
       # The first null separator splits username from pubkey
       reader = IO::Memory.new(data[1, data.size - 1])
       username = read_cstring(reader)
       pubkey = read_cstring(reader)
+      unless reader.pos == reader.size
+        raise Error.new("Auth request has #{reader.size - reader.pos} trailing bytes")
+      end
+      validate_username!(username)
       {username, pubkey}
     end
 
-    # Auth challenge: [type=0x21][challenge: 32 bytes][ephemeral_pub: 32 bytes][wrapped: remainder]
-    def self.write_auth_challenge(challenge : Bytes, ephemeral_pub : Bytes, wrapped : Bytes) : Bytes
-      raise Error.new("Challenge must be 32 bytes") unless challenge.size == 32
-      raise Error.new("Ephemeral pub must be 32 bytes") unless ephemeral_pub.size == 32
+    # A username is used for a passwd lookup and echoed into log lines, so it
+    # must be a plain account name. Control characters would let a client forge
+    # log entries, and separators do not belong in an account name anyway.
+    def self.validate_username!(username : String) : Nil
+      raise Error.new("Empty username") if username.empty?
+      if username.bytesize > MAX_USERNAME_SIZE
+        raise Error.new("Username is too long: #{username.bytesize} bytes")
+      end
+      username.each_char do |char|
+        if char.control? || char == '/' || char == ':'
+          raise Error.new("Username contains an invalid character (0x#{char.ord.to_s(16)})")
+        end
+      end
+    end
+
+    # Auth challenge: [type=0x21][ephemeral_pub: 32][wrapped: remainder]
+    #
+    # The challenge itself is only ever inside the wrap. Sending it in the clear
+    # made the proof a hash over public data, so anyone could answer it.
+    def self.write_auth_challenge(ephemeral_pub : Bytes, wrapped : Bytes) : Bytes
+      require_size!(ephemeral_pub, Constants::KEY_SIZE, "Ephemeral key")
       raise Error.new("Wrapped payload must be at least 17 bytes (1 + 16 tag)") if wrapped.size < 17
-      msg = Bytes.new(1 + 32 + 32 + wrapped.size)
+      msg = Bytes.new(1 + Constants::KEY_SIZE + wrapped.size)
       msg[0] = Constants::MSG_AUTH_CHALLENGE
-      challenge.copy_to(msg[1, 32])
-      ephemeral_pub.copy_to(msg[33, 32])
-      wrapped.copy_to(msg[65, wrapped.size])
+      ephemeral_pub.copy_to(msg[1, Constants::KEY_SIZE])
+      wrapped.copy_to(msg[1 + Constants::KEY_SIZE, wrapped.size])
       msg
     end
 
-    def self.read_auth_challenge(data : Bytes) : {Bytes, Bytes, Bytes}
-      min_size = 1 + 32 + 32 + 17
+    def self.read_auth_challenge(data : Bytes) : {Bytes, Bytes}
+      min_size = 1 + Constants::KEY_SIZE + 17
       unless data.size >= min_size
         raise Error.new("Auth challenge wrong size: #{data.size}, expected at least #{min_size}")
       end
       raise Error.new("Not an auth challenge") unless data[0] == Constants::MSG_AUTH_CHALLENGE
-      {data[1, 32], data[33, 32], data[65, data.size - 65]}
+      {data[1, Constants::KEY_SIZE], data[1 + Constants::KEY_SIZE, data.size - 1 - Constants::KEY_SIZE]}
     end
 
     # Auth response: [type=0x22][response: 32 bytes]
@@ -81,29 +175,45 @@ module AgeSh
     end
 
     def self.read_auth_response(data : Bytes) : Bytes
-      raise Error.new("Auth response too short") if data.size < 33
+      raise Error.new("Auth response must be exactly 33 bytes, got #{data.size}") unless data.size == 33
       raise Error.new("Not an auth response") unless data[0] == Constants::MSG_AUTH_RESPONSE
       data[1, 32]
     end
 
-    # Auth result: [type=0x23][status: u8][message: null-terminated]
-    def self.write_auth_result(success : Bool, message : String = "") : Bytes
+    # Auth result: [type=0x23][status: u8][body]
+    #
+    # Status 0x00 means accepted and the body is the server's 32-byte key
+    # confirmation, which proves it derived the transport keys this client did.
+    # Status 0x01 means rejected and the body is a null-terminated message.
+    def self.write_auth_result(success : Bool, message : String = "", confirmation : Bytes? = nil) : Bytes
       io = IO::Memory.new
       io.write_byte(Constants::MSG_AUTH_RESULT)
-      io.write_byte(success ? 0x00_u8 : 0x01_u8)
-      unless message.empty?
-        io.print(message)
+      if success
+        confirm = confirmation || raise Error.new("An accepted auth result needs a key confirmation")
+        require_size!(confirm, 32, "Key confirmation")
+        io.write_byte(0x00_u8)
+        io.write(confirm)
+      else
+        io.write_byte(0x01_u8)
+        write_cstring(io, message)
       end
-      io.write_byte(0_u8)
       io.to_slice
     end
 
-    def self.read_auth_result(data : Bytes) : {Bool, String}
-      raise Error.new("Auth result too short") if data.size < 3
+    def self.read_auth_result(data : Bytes) : {Bool, String, Bytes?}
+      raise Error.new("Auth result too short") if data.size < 2
       raise Error.new("Not an auth result") unless data[0] == Constants::MSG_AUTH_RESULT
-      success = data[1] == 0x00_u8
-      message = data.size > 2 ? String.new(data[2, data.size - 2]).rstrip('\0') : ""
-      {success, message}
+      if data[1] == 0x00_u8
+        unless data.size == 2 + 32
+          raise Error.new("Auth result must carry a 32-byte key confirmation, got #{data.size - 2} bytes")
+        end
+        {true, "", data[2, 32]}
+      else
+        raise Error.new("Auth result is missing its message") if data.size < 3
+        message = String.new(data[2, data.size - 2])
+        raise Error.new("Auth result message is not null-terminated") unless message.ends_with?('\0')
+        {false, message.chomp('\0'), nil}
+      end
     end
 
     # Session setup: [type=0x30][term_type: null-terminated][rows: u32 BE][cols: u32 BE][env_count: u16 BE][env: ...]
@@ -188,6 +298,10 @@ module AgeSh
       env_count = read_uint(reader, UInt16)
       env = read_env(reader, env_count)
       {argv, env}
+    end
+
+    private def self.require_size!(value : Bytes, size : Int32, name : String) : Nil
+      raise Error.new("#{name} must be #{size} bytes") unless value.size == size
     end
 
     private def self.write_cstring(io : IO, value : String) : Nil

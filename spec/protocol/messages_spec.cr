@@ -25,13 +25,69 @@ describe AgeSh::Messages do
         AgeSh::Messages.read_version(Bytes[AgeSh::Constants::MSG_VERSION])
       end
     end
+
+    it "rejects a version message with trailing bytes" do
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_version(Bytes[AgeSh::Constants::MSG_VERSION, 4_u8, 0_u8])
+      end
+    end
   end
 
   describe ".write_key_exchange / .read_key_exchange" do
-    it "round-trips an ephemeral public key" do
+    it "round-trips an ephemeral public key and a client nonce" do
       ephemeral_pub = Random::Secure.random_bytes(32)
-      message = AgeSh::Messages.write_key_exchange(ephemeral_pub)
-      assert_equal ephemeral_pub, AgeSh::Messages.read_key_exchange(message)
+      nonce = Random::Secure.random_bytes(32)
+      message = AgeSh::Messages.write_key_exchange(ephemeral_pub, nonce)
+      assert_equal 65, message.size
+      parsed_pub, parsed_nonce = AgeSh::Messages.read_key_exchange(message)
+      assert_equal ephemeral_pub, parsed_pub
+      assert_equal nonce, parsed_nonce
+    end
+
+    it "rejects a key exchange without a nonce" do
+      message = Bytes.new(33)
+      message[0] = AgeSh::Constants::MSG_KEY_EXCHANGE
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_key_exchange(message)
+      end
+    end
+  end
+
+  describe ".write_host_key / .read_host_key" do
+    it "round-trips the server ephemeral key and the host key" do
+      ephemeral_pub = Random::Secure.random_bytes(32)
+      host_pub = Random::Secure.random_bytes(32)
+      message = AgeSh::Messages.write_host_key(ephemeral_pub, host_pub)
+      parsed_ephemeral, parsed_host = AgeSh::Messages.read_host_key(message)
+      assert_equal ephemeral_pub, parsed_ephemeral
+      assert_equal host_pub, parsed_host
+    end
+  end
+
+  describe ".write_host_challenge / .read_host_challenge" do
+    it "round-trips the wrap addressed to the host key" do
+      ephemeral_pub = Random::Secure.random_bytes(32)
+      wrapped = Random::Secure.random_bytes(49)
+      message = AgeSh::Messages.write_host_challenge(ephemeral_pub, wrapped)
+      parsed_ephemeral, parsed_wrapped = AgeSh::Messages.read_host_challenge(message)
+      assert_equal ephemeral_pub, parsed_ephemeral
+      assert_equal wrapped, parsed_wrapped
+    end
+
+    it "rejects a truncating wrap" do
+      message = Bytes.new(1 + 32 + 16)
+      message[0] = AgeSh::Constants::MSG_HOST_CHALLENGE
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_host_challenge(message)
+      end
+    end
+  end
+
+  describe ".write_host_confirm / .read_host_confirm" do
+    it "round-trips the unwrapped material" do
+      material = Random::Secure.random_bytes(AgeSh::Constants::HOST_MATERIAL_SIZE)
+      message = AgeSh::Messages.write_host_confirm(material)
+      assert_equal material, AgeSh::Messages.read_host_confirm(message)
     end
   end
 
@@ -43,6 +99,27 @@ describe AgeSh::Messages do
       assert_equal "alice", username
       assert_equal pubkey, parsed_pubkey
     end
+
+    it "rejects a username with a control character" do
+      message = AgeSh::Messages.write_auth_request("alice\nadmin", "age1key")
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_auth_request(message)
+      end
+    end
+
+    it "rejects an empty username" do
+      message = AgeSh::Messages.write_auth_request("", "age1key")
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_auth_request(message)
+      end
+    end
+
+    it "rejects lines injected with a username holding a carriage return" do
+      message = AgeSh::Messages.write_auth_request("bob\r[INFO] Auth success", "age1key")
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_auth_request(message)
+      end
+    end
   end
 
   describe ".write_auth_response / .read_auth_response" do
@@ -53,20 +130,41 @@ describe AgeSh::Messages do
     end
   end
 
+  describe ".write_auth_challenge / .read_auth_challenge" do
+    it "carries only the wrap, never the challenge" do
+      ephemeral_pub = Random::Secure.random_bytes(32)
+      wrapped = Random::Secure.random_bytes(49)
+      message = AgeSh::Messages.write_auth_challenge(ephemeral_pub, wrapped)
+      parsed_ephemeral, parsed_wrapped = AgeSh::Messages.read_auth_challenge(message)
+      assert_equal ephemeral_pub, parsed_ephemeral
+      assert_equal wrapped, parsed_wrapped
+      assert_equal 1 + 32 + 49, message.size
+    end
+  end
+
   describe ".write_auth_result / .read_auth_result" do
-    it "round-trips a successful result" do
-      message = AgeSh::Messages.write_auth_result(true)
-      success, message_text = AgeSh::Messages.read_auth_result(message)
+    it "round-trips a successful result with its key confirmation" do
+      confirmation = Random::Secure.random_bytes(32)
+      message = AgeSh::Messages.write_auth_result(true, confirmation: confirmation)
+      success, message_text, parsed_confirmation = AgeSh::Messages.read_auth_result(message)
       assert success
       assert_equal "", message_text
+      assert_equal confirmation, parsed_confirmation
+    end
+
+    it "requires a key confirmation for a successful result" do
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.write_auth_result(true)
+      end
     end
 
     it "round-trips a failure with a message" do
       text = "key not authorized"
       message = AgeSh::Messages.write_auth_result(false, text)
-      success, message_text = AgeSh::Messages.read_auth_result(message)
+      success, message_text, confirmation = AgeSh::Messages.read_auth_result(message)
       refute success
       assert_equal text, message_text
+      assert_nil confirmation
     end
   end
 

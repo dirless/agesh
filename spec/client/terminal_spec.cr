@@ -91,5 +91,107 @@ describe AgeSh::Client::Terminal do
       AgeSh::Client::Terminal.restore
       AgeSh::Client::Terminal.restore
     end
+
+    it "flushes the typed-ahead input instead of leaving it for the shell" do
+      # TCSANOW would hand whatever the user typed during the session to the
+      # shell that gets the terminal back, as if it were a command line.
+      assert_equal LibC::TCSAFLUSH, AgeSh::Client::Terminal::RESTORE_ACTION
+      refute_equal LibC::TCSANOW, AgeSh::Client::Terminal::RESTORE_ACTION
+    end
+  end
+
+  # A real terminal, so the ordering, the switch and the restore are checked
+  # against the kernel rather than against a stub.
+  describe ".raw" do
+    private def with_pty(&)
+      master_fd, slave_path = AgeSh::PTY.allocate
+      master = IO::FileDescriptor.new(master_fd)
+      slave = File.open(slave_path, "r+")
+      begin
+        yield master, slave
+      ensure
+        master.close rescue nil
+        slave.close rescue nil
+      end
+    end
+
+    private def termios_of(fd : Int32) : LibC::Termios
+      termios = LibC::Termios.new
+      assert_equal 0, LibC.tcgetattr(fd, pointerof(termios))
+      termios
+    end
+
+    it "installs the signal traps before switching the terminal to raw" do
+      with_pty do |_master, slave|
+        steps = AgeSh::Client::Terminal.record_steps do
+          AgeSh::Client::Terminal.raw(fd: slave.fd) { }
+        end
+
+        # Traps first: a TERM arriving between the switch and the trap install
+        # would kill the client with the terminal still raw.
+        assert_equal [:traps, :attributes], steps
+      end
+    end
+
+    it "leaves the terminal raw for the block and cooked again afterwards" do
+      with_pty do |_master, slave|
+        AgeSh::Client::Terminal.raw(fd: slave.fd) do
+          inside = termios_of(slave.fd)
+          refute inside.c_lflag.bits_set?(LibC::ICANON)
+          refute inside.c_lflag.bits_set?(LibC::ECHO)
+          assert_equal 1_u8, inside.c_cc[LibC::VMIN]
+        end
+
+        after = termios_of(slave.fd)
+        assert after.c_lflag.bits_set?(LibC::ICANON)
+        assert after.c_lflag.bits_set?(LibC::ECHO)
+      end
+    end
+
+    it "restores the terminal when the block raises" do
+      with_pty do |_master, slave|
+        assert_raises(AgeSh::Error) do
+          AgeSh::Client::Terminal.raw(fd: slave.fd) { raise AgeSh::Error.new("boom") }
+        end
+
+        after = termios_of(slave.fd)
+        assert after.c_lflag.bits_set?(LibC::ICANON)
+      end
+    end
+
+    it "discards input typed while in raw mode instead of handing it to the shell" do
+      with_pty do |master, slave|
+        AgeSh::Client::Terminal.raw(fd: slave.fd) do
+          # Queued on the slave's input side and never read while raw, which is
+          # what typing ahead of the exit looks like.
+          master.write("rm -rf /\n".to_slice)
+          master.flush
+          sleep 10.milliseconds
+        end
+
+        slave.read_timeout = 100.milliseconds
+        leftover = begin
+          buf = Bytes.new(16)
+          String.new(buf[0, slave.read(buf)])
+        rescue IO::TimeoutError
+          ""
+        end
+        assert_equal "", leftover
+      end
+    end
+
+    it "refuses a non-terminal file descriptor without touching the traps" do
+      read_end, write_end = IO.pipe
+      begin
+        assert_raises(AgeSh::Error) do
+          AgeSh::Client::Terminal.raw(fd: read_end.fd) { raise "must not yield" }
+        end
+        # Nothing saved, so a later restore is still a no-op.
+        AgeSh::Client::Terminal.restore
+      ensure
+        read_end.close rescue nil
+        write_end.close rescue nil
+      end
+    end
   end
 end

@@ -26,16 +26,33 @@ describe AgeSh::UserSession::Env do
     assert_nil env["AGESH_DEFINITELY_UNSET"]?
   end
 
-  it "takes PATH from the client overrides" do
+  it "takes PATH from the server, never from the client" do
     info = AgeSh::UserInfo.new("age", 1000, 1000, "/home/age", "/bin/sh")
     env = AgeSh::UserSession.build_env(info, "xterm", {"PATH" => "/opt/bin"})
 
-    assert_equal "/opt/bin", env.path
-    assert_includes env.strings, "PATH=/opt/bin"
+    refute_equal "/opt/bin", env.path
+    refute_includes env.strings, "PATH=/opt/bin"
+  end
+
+  it "keeps TERM working for the pty session" do
+    info = AgeSh::UserInfo.new("age", 1000, 1000, "/home/age", "/bin/sh")
+
+    assert_includes AgeSh::UserSession.build_env(info, "xterm-256color").strings, "TERM=xterm-256color"
+    assert_equal "xterm-256color", AgeSh::UserSession.build_env(info, "xterm-256color")["TERM"]?
   end
 end
 
 describe AgeSh::ExecSession do
+  describe ".spawn_with_pipes" do
+    it "refuses a user without a home directory instead of using the server's cwd" do
+      info = AgeSh::UserInfo.new("agesh-homeless", LibC.getuid, LibC.getgid, nil, "/bin/sh")
+
+      # The command exists, so the refusal is the missing home rather than the
+      # command lookup, and nothing is forked.
+      assert_raises(AgeSh::Error) { AgeSh::ExecSession.spawn_with_pipes(["/bin/sh"], info) }
+    end
+  end
+
   describe ".resolve_path" do
     it "takes a path containing a separator as-is" do
       assert_equal "/bin/sh", AgeSh::ExecSession.resolve_path("/bin/sh", "/nonexistent")
@@ -54,6 +71,18 @@ describe AgeSh::ExecSession do
 
         assert_equal program, AgeSh::ExecSession.resolve_path("agesh-fake-command", "/usr/bin:#{dir}")
         assert_equal program, AgeSh::ExecSession.resolve_path("agesh-fake-command", "#{dir}:/usr/bin")
+      end
+    end
+
+    it "makes a relative program absolute, since the child chdirs home first" do
+      with_temp_dir do |dir|
+        program = File.join(dir, "agesh-relative-command")
+        File.write(program, "#!/bin/sh\n")
+        File.chmod(program, 0o755)
+
+        relative = Path[program].relative_to(Dir.current).to_s
+        refute relative.starts_with?('/'), "#{relative.inspect} is not relative"
+        assert_equal program, AgeSh::ExecSession.resolve_path(relative, "/usr/bin")
       end
     end
 

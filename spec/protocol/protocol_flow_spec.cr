@@ -20,12 +20,32 @@ module ProtocolFlow
     {DuplexIO.new(left, left), DuplexIO.new(right, right)}
   end
 
+  # Gives a test a connected pair plus the sockets underneath, and closes them
+  # when the block ends, so a side that blocks on a read is always released.
+  def with_pair(&block : DuplexIO, DuplexIO, UNIXSocket, UNIXSocket -> T) : T forall T
+    left, right = UNIXSocket.pair
+    begin
+      block.call(DuplexIO.new(left, left), DuplexIO.new(right, right), left, right)
+    ensure
+      left.close rescue nil
+      right.close rescue nil
+    end
+  end
+
   def transports : {AgeSh::Transport::Session, AgeSh::Transport::Session}
     key = Random::Secure.random_bytes(32)
     {
       AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Client),
       AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Server),
     }
+  end
+
+  # A host key in memory, so a handshake test does not write to the real home.
+  def host_key : AgeSh::Server::HostKey::Key
+    keypair = Age.keygen
+    _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
+    _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
+    AgeSh::Server::HostKey::Key.new(keypair.public_key.value, public_bytes, secret_bytes)
   end
 
   def in_fiber(channel : Channel(Side(T)), &block : -> T) : Nil forall T
@@ -65,25 +85,106 @@ end
 describe "protocol flow" do
   it "runs the real handshake on both sides and derives the same transcript" do
     client_io, server_io = ProtocolFlow.duplex_pair
-    server_side = Channel(ProtocolFlow::Side({Bytes, Bytes, AgeSh::Transport::Session})).new(1)
-    ProtocolFlow.in_fiber(server_side) { AgeSh::Handshake.server(server_io) }
+    host_key = ProtocolFlow.host_key
+    server_side = Channel(ProtocolFlow::Side(AgeSh::Handshake::ServerResult)).new(1)
+    ProtocolFlow.in_fiber(server_side) { AgeSh::Handshake.server(server_io, host_key) }
 
-    client_pub, server_pub, client_transport = AgeSh::Handshake.client(client_io)
-    server_client_pub, server_server_pub, server_transport = ProtocolFlow.unwrap(server_side.receive)
+    client_result = AgeSh::Handshake.client(client_io, nil)
+    server_result = ProtocolFlow.unwrap(server_side.receive)
 
-    assert_equal client_pub, server_client_pub
-    assert_equal server_pub, server_server_pub
+    assert_equal client_result.client_pub, server_result.client_pub
+    assert_equal client_result.server_pub, server_result.server_pub
+    assert_equal client_result.nonce, server_result.nonce
+    assert_equal host_key.public_bytes, client_result.host_pub
+    # No pin was supplied, so this is a first contact.
+    refute client_result.host_key_known?
 
-    client_transcript = AgeSh::Crypto::Transcript.digest(client_pub, server_pub)
-    server_transcript = AgeSh::Crypto::Transcript.digest(server_client_pub, server_server_pub)
+    client_transcript = AgeSh::Crypto::Transcript.digest(
+      client_result.client_pub, client_result.server_pub, client_result.host_pub, client_result.nonce
+    )
+    server_transcript = AgeSh::Crypto::Transcript.digest(
+      server_result.client_pub, server_result.server_pub, host_key.public_bytes, server_result.nonce
+    )
     assert_equal client_transcript, server_transcript
 
-    frame = client_transport.send_frame(AgeSh::Constants::TAG_DATA, "hello over the transport".to_slice)
+    frame = client_result.transport.send_frame(AgeSh::Constants::TAG_DATA, "hello over the transport".to_slice)
     AgeSh::Framer.write_frame(client_io, frame)
-    tag, payload = server_transport.recv_record(AgeSh::Framer.read_message(server_io))
+    tag, payload = server_result.transport.recv_record(AgeSh::Framer.read_message(server_io))
 
     assert_equal AgeSh::Constants::TAG_DATA, tag
     assert_equal "hello over the transport", String.new(payload)
+  end
+
+  it "accepts a server whose host key matches the pin" do
+    client_io, server_io = ProtocolFlow.duplex_pair
+    host_key = ProtocolFlow.host_key
+    server_side = Channel(ProtocolFlow::Side(AgeSh::Handshake::ServerResult)).new(1)
+    ProtocolFlow.in_fiber(server_side) { AgeSh::Handshake.server(server_io, host_key) }
+
+    client_result = AgeSh::Handshake.client(client_io, host_key.public_bytes)
+    ProtocolFlow.unwrap(server_side.receive)
+
+    assert client_result.host_key_known?
+    assert_equal host_key.public_bytes, client_result.host_pub
+  end
+
+  it "refuses a server whose host key changed (impersonation)" do
+    ProtocolFlow.with_pair do |client_io, server_io, _left, right|
+      host_key = ProtocolFlow.host_key
+      impostor_key = ProtocolFlow.host_key
+      server_side = Channel(ProtocolFlow::Side(AgeSh::Handshake::ServerResult)).new(1)
+      spawn do
+        server_side.send(ProtocolFlow::Side(AgeSh::Handshake::ServerResult).new(
+          AgeSh::Handshake.server(server_io, host_key), nil))
+      rescue ex
+        server_side.send(ProtocolFlow::Side(AgeSh::Handshake::ServerResult).new(nil, ex))
+      ensure
+        # The client hung up, so the server's read would block forever on an
+        # open socket.
+        right.close rescue nil
+      end
+
+      error = assert_raises(AgeSh::Error) do
+        AgeSh::Handshake.client(client_io, impostor_key.public_bytes)
+      end
+      assert_includes error.message.to_s, "Host key mismatch"
+
+      # The client hung up before challenging the host key, so release the
+      # server's pending read before waiting on it.
+      right.close rescue nil
+
+      # The client never challenged the host key, so the server side cannot
+      # have completed a session.
+      flunk "the server must not complete the handshake" if server_side.receive.value
+    end
+  end
+
+  it "refuses a server that cannot unwrap the challenge" do
+    ProtocolFlow.with_pair do |client_io, server_io, _left, right|
+      real_key = ProtocolFlow.host_key
+      # Announces one public key but holds another secret: exactly what an
+      # impostor that only knows a public key can do.
+      liar = AgeSh::Server::HostKey::Key.new(
+        real_key.public_key, real_key.public_bytes, ProtocolFlow.host_key.secret_bytes)
+      server_side = Channel(ProtocolFlow::Side(AgeSh::Handshake::ServerResult)).new(1)
+      spawn do
+        server_side.send(ProtocolFlow::Side(AgeSh::Handshake::ServerResult).new(
+          AgeSh::Handshake.server(server_io, liar), nil))
+      rescue ex
+        server_side.send(ProtocolFlow::Side(AgeSh::Handshake::ServerResult).new(nil, ex))
+      ensure
+        # The server gave up, so the client's read only ends with the socket.
+        right.close rescue nil
+      end
+
+      assert_raises(AgeSh::Error) do
+        AgeSh::Handshake.client(client_io, nil)
+      end
+
+      server_error = server_side.receive.error
+      flunk "expected the server to fail the unwrap" unless server_error
+      assert_includes server_error.message.to_s, "could not be unwrapped"
+    end
   end
 
   it "authenticates a real client and server end to end" do
@@ -178,8 +279,13 @@ describe "protocol flow" do
     # The MITM regression: a relay running two handshakes ends up with two
     # different transcripts, and the client refuses to prove anything for one
     # the server did not take part in.
-    server_transcript = AgeSh::Crypto::Transcript.digest(Random::Secure.random_bytes(32), Random::Secure.random_bytes(32))
-    client_transcript = AgeSh::Crypto::Transcript.digest(Random::Secure.random_bytes(32), Random::Secure.random_bytes(32))
+    host_pub = Random::Secure.random_bytes(32)
+    server_transcript = AgeSh::Crypto::Transcript.digest(
+      Random::Secure.random_bytes(32), Random::Secure.random_bytes(32), host_pub, Random::Secure.random_bytes(32)
+    )
+    client_transcript = AgeSh::Crypto::Transcript.digest(
+      Random::Secure.random_bytes(32), Random::Secure.random_bytes(32), host_pub, Random::Secure.random_bytes(32)
+    )
     refute_equal client_transcript, server_transcript
 
     begin
@@ -218,16 +324,16 @@ describe "protocol flow" do
     challenge = Random::Secure.random_bytes(AgeSh::Constants::CHALLENGE_SIZE)
     ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(challenge, pub_bytes)
 
-    tampered = AgeSh::Messages.write_auth_challenge(challenge, ephem_pub, wrapped)
+    tampered = AgeSh::Messages.write_auth_challenge(ephem_pub, wrapped)
     tampered[tampered.size - 1] ^= 0xFF_u8
     short_wrap = AgeSh::Messages.write_auth_challenge(
-      challenge, ephem_pub, AgeSh::Crypto::AuthWrap.wrap(Bytes.new(16), pub_bytes)[1]
+      ephem_pub, AgeSh::Crypto::AuthWrap.wrap(Bytes.new(16), pub_bytes)[1]
     )
 
     payloads = {
       "an empty payload"                        => Bytes.new(0),
       "an unknown message type"                 => Bytes[0x99_u8, 0x00_u8],
-      "a success result instead of a challenge" => AgeSh::Messages.write_auth_result(true),
+      "a success result instead of a challenge" => AgeSh::Messages.write_auth_result(true, confirmation: Bytes.new(32)),
       "a truncated challenge"                   => Bytes[AgeSh::Constants::MSG_AUTH_CHALLENGE, 0x00_u8, 0x01_u8],
       "a wrapped payload with a bad tag"        => tampered,
       "a wrapped payload of the wrong size"     => short_wrap,

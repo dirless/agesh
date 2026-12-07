@@ -14,10 +14,15 @@ module AgeSh
       unless read_exact(io, buf)
         raise Error.new("Unexpected EOF reading frame header")
       end
+      # Checked before narrowing: a hostile header of FF FF FF FF must be an
+      # Error, never an OverflowError from a checked Int32 cast.
       length = IO::ByteFormat::BigEndian.decode(UInt32, buf)
-      raise Error.new("Frame too large: #{length} > #{Constants::MAX_RECORD_SIZE}") if length > Constants::MAX_RECORD_SIZE
-      payload = Bytes.new(length)
-      if length > 0
+      if length > Constants::MAX_RECORD_SIZE.to_u32
+        raise Error.new("Frame too large: #{length} > #{Constants::MAX_RECORD_SIZE}")
+      end
+      size = length.to_i32
+      payload = Bytes.new(size)
+      if size > 0
         unless read_exact(io, payload)
           raise Error.new("Unexpected EOF reading frame payload")
         end

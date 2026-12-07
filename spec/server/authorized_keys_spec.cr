@@ -6,18 +6,24 @@ private def age_recipient(seed : UInt8) : String
   Age::Bech32.encode("age", Bytes.new(AgeSh::AuthorizedKeys::PUBLIC_KEY_BYTES, seed))
 end
 
-# Runs the block with the path of a file holding `contents`, in the system temp
-# directory. Removes the file afterwards.
+# Runs the block with the path of a file holding `contents`, standing in for
+# ~/.age/authorized_keys in a home directory it also creates. The modes are set
+# explicitly because the umask would otherwise decide whether the file passes
+# its own StrictModes check. Removes the tree afterwards.
 private def with_authorized_keys(contents : String, &)
-  dir = File.join(Dir.tempdir, "agesh-authorized-keys-#{Random.rand(1_000_000)}")
-  Dir.mkdir(dir)
+  home = File.join(Dir.tempdir, "agesh-authorized-keys-#{Random.rand(1_000_000)}")
+  dir = File.join(home, ".age")
+  Dir.mkdir(home, 0o700)
+  Dir.mkdir(dir, 0o700)
   path = File.join(dir, "authorized_keys")
   File.write(path, contents)
+  File.chmod(path, 0o600)
   begin
     yield path
   ensure
     File.delete(path)
     Dir.delete(dir)
+    Dir.delete(home)
   end
 end
 
@@ -59,6 +65,72 @@ describe AgeSh::AuthorizedKeys do
     contents = "not-a-key\nage1zzzz\nage1\n#\n"
     with_authorized_keys(contents) do |path|
       refute AgeSh::AuthorizedKeys.authorized?(path, age_recipient(0_u8))
+    end
+  end
+
+  describe "StrictModes" do
+    it "refuses a key file that the group can write" do
+      key = age_recipient(0_u8)
+      with_authorized_keys("#{key}\n") do |path|
+        File.chmod(path, 0o620)
+        refute AgeSh::AuthorizedKeys.authorized?(path, key)
+        assert AgeSh::AuthorizedKeys.insecure_path_reason(path)
+      end
+    end
+
+    it "refuses a key file that everybody can write" do
+      key = age_recipient(0_u8)
+      with_authorized_keys("#{key}\n") do |path|
+        File.chmod(path, 0o602)
+        refute AgeSh::AuthorizedKeys.authorized?(path, key)
+      end
+    end
+
+    it "refuses a .age directory that the group can write" do
+      key = age_recipient(0_u8)
+      with_authorized_keys("#{key}\n") do |path|
+        File.chmod(File.dirname(path), 0o770)
+        refute AgeSh::AuthorizedKeys.authorized?(path, key)
+      end
+    end
+
+    it "refuses a home directory that everybody can write" do
+      key = age_recipient(0_u8)
+      with_authorized_keys("#{key}\n") do |path|
+        File.chmod(File.dirname(File.dirname(path)), 0o777)
+        refute AgeSh::AuthorizedKeys.authorized?(path, key)
+      end
+    end
+
+    it "accepts a sticky world-writable home directory, like /tmp" do
+      key = age_recipient(0_u8)
+      with_authorized_keys("#{key}\n") do |path|
+        File.chmod(File.dirname(File.dirname(path)), 0o1777)
+        assert AgeSh::AuthorizedKeys.authorized?(path, key)
+      end
+    end
+
+    it "says a key file that does not exist is not a permission problem" do
+      path = File.join(Dir.tempdir, "agesh-authorized-keys-absent-#{Random.rand(1_000_000)}")
+      assert_nil AgeSh::AuthorizedKeys.insecure_path_reason(path)
+    end
+
+    it "refuses a directory in place of the key file" do
+      key = age_recipient(0_u8)
+      home = File.join(Dir.tempdir, "agesh-authorized-keys-#{Random.rand(1_000_000)}")
+      dir = File.join(home, ".age")
+      path = File.join(dir, "authorized_keys")
+      Dir.mkdir(home, 0o700)
+      Dir.mkdir(dir, 0o700)
+      Dir.mkdir(path, 0o700)
+
+      begin
+        refute AgeSh::AuthorizedKeys.authorized?(path, key)
+      ensure
+        Dir.delete(path)
+        Dir.delete(dir)
+        Dir.delete(home)
+      end
     end
   end
 end

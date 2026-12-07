@@ -6,13 +6,30 @@ module AgeSh
       # How long a session may take to go away once it has been told to.
       TEARDOWN_GRACE = 2.seconds
 
-      def initialize(@socket : TCPSocket, @config : Config)
+      @session_started = Atomic(Int32).new(0)
+
+      def initialize(@socket : TCPSocket, @config : Config, @host_key : HostKey::Key)
+      end
+
+      # True once the data channel is running. The accept loop's pre-session
+      # watchdog reads it to decide whether a connection is stuck in the
+      # protocol or is simply an idle (legitimate) session.
+      def session_started? : Bool
+        @session_started.get == 1
+      end
+
+      private def mark_session_started : Nil
+        @session_started.set(1)
       end
 
       def run : Nil
-        # Phase 1: Handshake
-        client_pub, server_pub, transport = Handshake.server(@socket)
-        transcript = Crypto::Transcript.digest(client_pub, server_pub)
+        # Phase 1: Handshake, which also makes the server prove it holds its
+        # long-term host key to the client.
+        handshake = Handshake.server(@socket, @host_key)
+        transport = handshake.transport
+        transcript = Crypto::Transcript.digest(
+          handshake.client_pub, handshake.server_pub, @host_key.public_bytes, handshake.nonce
+        )
 
         # Phase 2: Authentication
         key_resolver = Proc(String, String?).new do |uname|
@@ -25,7 +42,7 @@ module AgeSh
 
         # Look up the user
         user_info = UserInfo.lookup(username)
-        raise Error.new("User #{username} not found") unless user_info
+        raise Error.new("User #{Sanitize.text(username)} not found") unless user_info
 
         # Phase 3: Read next message to determine session type
         encrypted_setup = Framer.read_message(@socket)
@@ -61,13 +78,15 @@ module AgeSh
         channel = DataChannel.new(transport, @socket)
 
         # A malformed setup is refused over the protocol instead of being
-        # raised: the client is waiting for a ready and would only see EOF.
+        # raised: the client is waiting for a ready and would only see EOF. The
+        # rejection is generic on purpose: the detail is for the server's log,
+        # not for whoever sent the bad message.
         term_type, rows, cols, env = begin
           Messages.read_session_setup(setup_data)
         rescue ex : Error
-          ready = Messages.write_session_ready(false, ex.message || "Malformed session setup")
+          ready = Messages.write_session_ready(false, "Malformed session setup")
           channel.send_frame(Constants::TAG_DATA, ready) rescue nil
-          Logger.info("Session rejected: malformed setup for user=#{username}")
+          Logger.info("Session rejected: malformed setup for user=#{Sanitize.text(username)}: #{ex.message}")
           return
         end
 
@@ -82,8 +101,9 @@ module AgeSh
           )
         rescue ex
           LibC.close(master_fd) if master_fd >= 0
-          ready = Messages.write_session_ready(false, "Failed to start shell: #{ex.message}")
+          ready = Messages.write_session_ready(false, "Failed to start shell")
           channel.send_frame(Constants::TAG_DATA, ready) rescue nil
+          Logger.error("Shell spawn failed for user=#{Sanitize.text(username)}: #{ex.message}")
           raise ex
         end
 
@@ -103,7 +123,9 @@ module AgeSh
           return
         end
 
-        Logger.info("Session started: user=#{username} pid=#{child_pid} term=#{term_type} #{rows16}x#{cols16}")
+        Logger.info("Session started: user=#{Sanitize.text(username)} pid=#{child_pid} term=#{term_type} #{rows16}x#{cols16}")
+
+        mark_session_started
 
         pty_io = IO::FileDescriptor.new(master_fd)
         # Keystrokes are a few bytes at a time: buffered writes would sit in the
@@ -123,12 +145,13 @@ module AgeSh
 
         # A malformed setup, including an empty argv, is refused over the
         # protocol instead of being raised: the client is waiting for a ready.
+        # The detail stays in the server log.
         argv, env = begin
           Messages.read_exec_setup(setup_data)
         rescue ex : Error
-          ready = Messages.write_session_ready(false, ex.message || "Malformed exec setup")
+          ready = Messages.write_session_ready(false, "Malformed exec setup")
           channel.send_frame(Constants::TAG_DATA, ready)
-          Logger.info("Exec rejected: malformed setup for user=#{username}")
+          Logger.info("Exec rejected: malformed setup for user=#{Sanitize.text(username)}: #{ex.message}")
           return
         end
 
@@ -137,18 +160,18 @@ module AgeSh
         # requires the file to exist and be executable for somebody.
         cmd_name = argv[0]
         unless ExecSession.command_exists?(cmd_name, env["PATH"]?)
-          ready = Messages.write_session_ready(false, "#{cmd_name}: command not found")
+          ready = Messages.write_session_ready(false, "#{Sanitize.text(cmd_name)}: command not found")
           channel.send_frame(Constants::TAG_DATA, ready)
-          Logger.info("Exec rejected: #{cmd_name} not found for user=#{username}")
+          Logger.info("Exec rejected: #{Sanitize.text(cmd_name)} not found for user=#{Sanitize.text(username)}")
           return
         end
 
         begin
           exec_result = ExecSession.spawn_with_pipes(argv, user_info, env)
         rescue ex
-          ready = Messages.write_session_ready(false, ex.message || "Failed to start command")
+          ready = Messages.write_session_ready(false, "Failed to start command")
           channel.send_frame(Constants::TAG_DATA, ready) rescue nil
-          Logger.info("Exec failed: user=#{username} error=#{ex.message}")
+          Logger.error("Exec failed: user=#{Sanitize.text(username)} error=#{ex.message}")
           return
         end
 
@@ -168,7 +191,9 @@ module AgeSh
           return
         end
 
-        Logger.info("Exec started: user=#{username} pid=#{exec_result.child_pid} cmd=#{argv.join(' ')}")
+        Logger.info("Exec started: user=#{Sanitize.text(username)} pid=#{exec_result.child_pid} cmd=#{Sanitize.text(argv.join(' '))}")
+
+        mark_session_started
 
         exec_proxy(channel, transport, @socket, exec_result)
       end

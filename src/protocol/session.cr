@@ -21,7 +21,7 @@ module AgeSh
       encrypted_ready = Framer.read_message(io)
       _, ready_data = transport.recv_record(encrypted_ready)
       success, message = Messages.read_session_ready(ready_data)
-      success || raise Error.new("Session setup failed: #{message}")
+      success || raise Error.new("Session setup failed: #{Sanitize.text(message)}")
 
       Logger.debug("Session setup complete")
     end
@@ -40,7 +40,7 @@ module AgeSh
       encrypted_ready = Framer.read_message(io)
       _, ready_data = transport.recv_record(encrypted_ready)
       success, message = Messages.read_session_ready(ready_data)
-      success || raise Error.new("Exec setup failed: #{message}")
+      success || raise Error.new("Exec setup failed: #{Sanitize.text(message)}")
 
       Logger.debug("Exec session setup complete")
     end

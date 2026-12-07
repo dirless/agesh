@@ -25,15 +25,19 @@ module AgeSh
         raise Error.new("Truncated frame header: #{header_size} of #{Framer::FRAME_HEADER_SIZE} bytes")
       end
 
-      length = IO::ByteFormat::BigEndian.decode(UInt32, header).to_i32
+      # Compared while still unsigned: a hostile header of FF FF FF FF would
+      # otherwise raise OverflowError from the Int32 cast before the size check
+      # could reject it, escaping the AgeSh::Error handlers a caller has.
+      length = IO::ByteFormat::BigEndian.decode(UInt32, header)
       raise Error.new("Invalid frame length: 0") if length == 0
-      if length > Constants::MAX_RECORD_SIZE
+      if length > Constants::MAX_RECORD_SIZE.to_u32
         raise Error.new("Frame too large: #{length} > #{Constants::MAX_RECORD_SIZE}")
       end
 
-      record = @ciphertext[0, length]
+      size = length.to_i32
+      record = @ciphertext[0, size]
       record_size = Framer.read_upto(@io, record)
-      raise Error.new("Truncated frame: #{record_size} of #{length} bytes") if record_size < length
+      raise Error.new("Truncated frame: #{record_size} of #{size} bytes") if record_size < size
 
       @transport.recv_record(record, dst)
     end

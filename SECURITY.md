@@ -35,13 +35,22 @@ version before reporting, and say which version you tested.
 
 agesh is a remote shell that encrypts its transport with age primitives
 (X25519, HKDF-SHA256, ChaCha20-Poly1305) implemented by the `age-crystal`
-shard, plus SHA-256 from Crystal's standard library for the handshake
-transcript; it has not had an independent security audit. The threat model is
+shard, plus SHA-256 and HMAC-SHA256 for the handshake transcript and key
+confirmation; it has not had an independent security audit. The threat model is
 an attacker who can observe and modify the network, not one who already
 controls the client or server host, the user's shell, or the
-`~/.age/authorized_keys` file. Authentication is bound to the handshake: the
-server puts a transcript of both ephemeral public keys beside the challenge it
-wraps to the client's key, and the client's proof covers the same transcript, so
-a relay that splices two connections fails. Host key pinning is still not
-implemented: authorized keys identify who may connect, not which server a client
-is talking to, and nothing proves a server's identity to the client.
+`~/.age/authorized_keys` file.
+
+Both ends are authenticated. The client proves possession of the AGE secret key
+with an HMAC keyed by the shared secret of an AGE wrap it must unwrap; the
+challenge itself is never sent in the clear. The server proves possession of its
+long-term host key (`~/.age/host_key`) by unwrapping a challenge the client wraps
+to it, and the client pins that key in `~/.age/known_hosts`. A relay that
+splices two connections fails, because the transcript covers the protocol
+version, both ephemeral keys, the host key and a client nonce, and each leg has
+its own transcript.
+
+Known limitation: pinning is trust-on-first-use. The very first connection to a
+server, made over a network an attacker fully controls, can be answered by that
+attacker, who then becomes the pinned key. Compare the host key out of band
+(`agesh-server` prints it at startup) if first contact is not trusted.

@@ -1,3 +1,4 @@
+require "age-crystal"
 require "digest/sha256"
 
 module AgeSh
@@ -8,30 +9,67 @@ module AgeSh
       PUBKEY_SIZE = 32
       DIGEST_SIZE = 32
 
-      # SHA256(client_ephemeral_pub || server_ephemeral_pub).
-      def self.digest(client_pub : Bytes, server_pub : Bytes) : Bytes
-        raise Error.new("Client pubkey must be #{PUBKEY_SIZE} bytes") unless client_pub.size == PUBKEY_SIZE
-        raise Error.new("Server pubkey must be #{PUBKEY_SIZE} bytes") unless server_pub.size == PUBKEY_SIZE
+      # SHA256(label || version || client_pub || server_pub || host_pub || nonce).
+      #
+      # Everything that identifies this session on the wire is inside: the
+      # protocol version (so a downgrade cannot go unnoticed), both ephemeral
+      # keys, the server's long-term host key and the client's nonce. A proof
+      # over this digest is therefore bound to one exact connection.
+      def self.digest(
+        client_pub : Bytes,
+        server_pub : Bytes,
+        host_pub : Bytes,
+        nonce : Bytes,
+        version : UInt8 = Constants::PROTOCOL_VERSION,
+      ) : Bytes
+        require_size!(client_pub, PUBKEY_SIZE, "Client pubkey")
+        require_size!(server_pub, PUBKEY_SIZE, "Server pubkey")
+        require_size!(host_pub, PUBKEY_SIZE, "Host pubkey")
+        require_size!(nonce, Constants::NONCE_SIZE, "Client nonce")
 
-        material = Bytes.new(PUBKEY_SIZE * 2)
-        client_pub.copy_to(material[0, PUBKEY_SIZE])
-        server_pub.copy_to(material[PUBKEY_SIZE, PUBKEY_SIZE])
-        digest = Bytes.new(DIGEST_SIZE)
-        Digest::SHA256.digest(material).to_slice.copy_to(digest)
-        digest
+        io = IO::Memory.new(Constants::TRANSCRIPT_INFO.bytesize + 1 + PUBKEY_SIZE * 3 + Constants::NONCE_SIZE)
+        io.write(Constants::TRANSCRIPT_INFO.to_slice)
+        io.write_byte(version)
+        io.write(client_pub)
+        io.write(server_pub)
+        io.write(host_pub)
+        io.write(nonce)
+        Digest::SHA256.digest(io.to_slice).to_slice.dup
       end
 
-      # SHA256(challenge || transcript), the proof of key possession and session.
-      def self.proof(challenge : Bytes, transcript : Bytes) : Bytes
-        raise Error.new("Challenge must be #{Constants::CHALLENGE_SIZE} bytes") unless challenge.size == Constants::CHALLENGE_SIZE
-        raise Error.new("Transcript must be #{DIGEST_SIZE} bytes") unless transcript.size == DIGEST_SIZE
+      # HMAC-SHA256(wrap_secret, label || challenge || transcript).
+      #
+      # `wrap_secret` is the X25519 shared secret of the AGE wrap that carried
+      # the challenge, so only the holder of the client's AGE secret key can
+      # produce the proof. The challenge itself never travels in the clear,
+      # which is what makes an observed proof useless to anyone else.
+      def self.proof(wrap_secret : Bytes, challenge : Bytes, transcript : Bytes) : Bytes
+        require_size!(wrap_secret, 32, "Wrap secret")
+        require_size!(challenge, Constants::CHALLENGE_SIZE, "Challenge")
+        require_size!(transcript, DIGEST_SIZE, "Transcript")
+        Age::HMAC.digest(wrap_secret, material(Constants::AUTH_PROOF_INFO, challenge, transcript))
+      end
 
-        material = Bytes.new(Constants::CHALLENGE_SIZE + DIGEST_SIZE)
-        challenge.copy_to(material[0, Constants::CHALLENGE_SIZE])
-        transcript.copy_to(material[Constants::CHALLENGE_SIZE, DIGEST_SIZE])
-        proof = Bytes.new(DIGEST_SIZE)
-        Digest::SHA256.digest(material).to_slice.copy_to(proof)
-        proof
+      # HMAC-SHA256(direction_key, label || transcript): the key confirmation a
+      # peer sends once both sides have derived the transport keys, so the other
+      # end knows the session keys match before trusting any session data. The
+      # peer checks it under its own opposite-direction key.
+      def self.confirmation(direction : Transport::Direction, transcript : Bytes) : Bytes
+        require_size!(transcript, DIGEST_SIZE, "Transcript")
+        direction.mac(material(Constants::AUTH_CONFIRM_INFO, transcript))
+      end
+
+      private def self.material(label : String, *parts : Bytes) : Bytes
+        size = label.bytesize
+        parts.each { |part| size += part.size }
+        io = IO::Memory.new(size)
+        io.write(label.to_slice)
+        parts.each { |part| io.write(part) }
+        io.to_slice
+      end
+
+      private def self.require_size!(value : Bytes, size : Int32, name : String) : Nil
+        raise Error.new("#{name} must be #{size} bytes") unless value.size == size
       end
     end
   end

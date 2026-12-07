@@ -24,6 +24,17 @@ module AgeSh
 
       Logger.info("agesh-server v#{Constants::VERSION} starting on #{config.bind_address}:#{config.port}")
 
+      # The host key is what a client pins to tell this server from an impostor,
+      # so it is loaded (or created) before the port is opened and a failure to
+      # do so is fatal: serving without it would authenticate nothing.
+      host_key = begin
+        Server::HostKey.load_or_generate(config.host_key_path)
+      rescue ex : Error
+        STDERR.puts "Error: #{ex.message}"
+        LibC.exit(1)
+      end
+      Logger.info("Host key: #{host_key.public_key}")
+
       server = begin
         TCPServer.new(config.bind_address, config.port)
       rescue ex : Socket::BindError | Socket::Addrinfo::Error
@@ -33,7 +44,15 @@ module AgeSh
 
       Logger.info("Listening on #{config.bind_address}:#{config.port}")
 
+      serve(server, config, host_key)
+    end
+
+    # The accept loop. `server` is already listening and `host_key` already
+    # loaded, so a failure here is a per-connection one and never takes the
+    # listener down.
+    private def self.serve(server : TCPServer, config : Server::Config, host_key : Server::HostKey::Key) : Nil
       limiter = Server::ConnectionLimiter.new(config.max_connections)
+      address_limiter = Server::AddressLimiter.new(config.max_connections_per_address)
 
       loop do
         client = server.accept
@@ -41,6 +60,7 @@ module AgeSh
         # control record (a resize, an exit code) behind an unacknowledged one.
         client.tcp_nodelay = true
         client_addr = client.remote_address
+        address = client_addr.address
 
         unless limiter.try_acquire
           Logger.warn("Refusing connection from #{client_addr}: #{config.max_connections} connections already open")
@@ -48,28 +68,61 @@ module AgeSh
           next
         end
 
-        Logger.info("New connection from #{client_addr}")
-
-        spawn do
-          # A peer that stops talking mid-handshake would otherwise hold a fiber
-          # and an fd for as long as it likes; the connection clears this once
-          # the session is up, so an idle session is never timed out.
-          client.read_timeout = config.protocol_timeout
-          conn = AgeSh::Server::Connection.new(client, config)
-          conn.run
-          Logger.info("Connection closed from #{client_addr}")
-        rescue ex
-          Logger.error("Connection handler error: #{ex.message}")
+        unless address_limiter.try_acquire(address)
+          Logger.warn("Refusing connection from #{client_addr}: #{config.max_connections_per_address} connections from #{address} already open")
           client.close rescue nil
-        ensure
           limiter.release
+          next
         end
+
+        Logger.info("New connection from #{client_addr}")
+        watch_connection(client, client_addr.to_s, address, config, host_key, limiter, address_limiter)
+      end
+    end
+
+    # Runs one connection in its own fiber, with the pre-session deadline.
+    private def self.watch_connection(
+      client : TCPSocket,
+      label : String,
+      address : String,
+      config : Server::Config,
+      host_key : Server::HostKey::Key,
+      limiter : Server::ConnectionLimiter,
+      address_limiter : Server::AddressLimiter,
+    ) : Nil
+      spawn do
+        # A peer that stops talking mid-handshake would otherwise hold a fiber
+        # and an fd for as long as it likes; the connection clears this once
+        # the session is up, so an idle session is never timed out.
+        client.read_timeout = config.protocol_timeout
+        conn = AgeSh::Server::Connection.new(client, config, host_key)
+
+        # A per-read timeout alone never fires on a peer that trickles a byte
+        # just under it, so the whole pre-session phase gets an absolute
+        # deadline as well. Once the session is up the watchdog does nothing.
+        spawn do
+          sleep config.protocol_deadline
+          unless conn.session_started?
+            Logger.warn("Closing connection from #{label}: no session within #{config.protocol_deadline}")
+            client.close rescue nil
+          end
+        end
+
+        conn.run
+        Logger.info("Connection closed from #{label}")
+      rescue ex
+        Logger.error("Connection handler error: #{ex.message}")
+        client.close rescue nil
+      ensure
+        address_limiter.release(address)
+        limiter.release
       end
     end
 
     private def self.parse_args(args : Array(String)) : Server::Config
       bind = "0.0.0.0"
       port = Constants::DEFAULT_PORT
+      host_key = Server::HostKey.default_path
 
       options, positionals = Args.split_end_of_options(args)
 
@@ -83,6 +136,9 @@ module AgeSh
         when "-p", "--port"
           i += 1
           port = Args.require_port(arg, options[i]?)
+        when "-k", "--host-key"
+          i += 1
+          host_key = Args.require_value(arg, options[i]?)
         else
           raise UsageError.new("Unknown option: #{arg}")
         end
@@ -96,7 +152,7 @@ module AgeSh
         bind = positionals[0]
       end
 
-      Server::Config.new(bind, port)
+      Server::Config.new(bind, port, host_key_path: host_key)
     end
 
     private def self.print_help(io : IO) : Nil
@@ -107,14 +163,19 @@ module AgeSh
           agesh-server [options] [-- bind-address]
 
         Options:
-          -b, --bind ADDR  Bind address (default: 0.0.0.0)
-          -p, --port PORT  Listen port (default: #{Constants::DEFAULT_PORT})
-          -v, --version    Show version
-          -h, --help       Show this help
+          -b, --bind ADDR      Bind address (default: 0.0.0.0)
+          -p, --port PORT      Listen port (default: #{Constants::DEFAULT_PORT})
+          -k, --host-key FILE  Long-term host key (default: ~/.age/host_key)
+          -v, --version        Show version
+          -h, --help           Show this help
 
         Configuration:
           Users place AGE public keys in ~/.age/authorized_keys
           One age1... key per line, # comments supported
+
+          The host key is generated on first start. Clients pin its public
+          half in ~/.age/known_hosts and refuse a server that presents a
+          different one.
         HELP
     end
   end

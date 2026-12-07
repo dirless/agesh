@@ -1,7 +1,7 @@
 module AgeSh
   # Fork, set user credentials, and exec a command with piped stdin/stdout.
-  # No PTY — used for command mode (rsync, etc.).
-  # The child process must call execve immediately — no Crystal runtime after fork.
+  # No PTY, used for command mode (rsync, etc.).
+  # The child process must call execve immediately: no Crystal runtime after fork.
   module ExecSession
     # The execute bits of a file mode (owner, group, other).
     EXECUTE_BITS = 0o111
@@ -44,10 +44,11 @@ module AgeSh
       c_argv_ptr = c_argv.to_unsafe
 
       max_fd = ChildFds.max_open_fds
-      home_str = user_info.home || "/"
-      # A null cwd pointer means "stay in the server's cwd", so the child never
-      # has to decide with String#empty? after the fork.
-      home_cstr = home_str.empty? ? Pointer(UInt8).null : home_str.to_unsafe
+      home_str = UserSession.required_home(user_info)
+      # Supplementary groups are resolved before the fork: the child may only
+      # make non-allocating calls.
+      groups = UserSession.root_groups(user_info)
+      parent_pid = LibC.getpid
 
       # Create pipe pairs
       stdin_fds = uninitialized LibC::Int[2]
@@ -75,7 +76,11 @@ module AgeSh
       if pid == 0
         # === CHILD PROCESS — no Crystal GC calls past this point ===
         {% if flag?(:linux) %}
+          # Die with the parent if it crashes, and be early about it: a parent
+          # that died before the call leaves this process orphaned, and the
+          # getppid re-check is the only way to notice.
           LibC.prctl(LibC::PR_SET_PDEATHSIG, 9_u64)
+          LibC._exit(1) if LibC.getppid != parent_pid
         {% end %}
         LibC.setsid
 
@@ -92,12 +97,12 @@ module AgeSh
 
         ChildFds.close_inherited(max_fd)
 
-        # Privilege drop only works if running as root; skip if already the target user.
-        UserSession.drop_privileges(user_info)
+        UserSession.drop_privileges(user_info, groups)
+        UserSession.apply_rlimits
         # A home directory the child cannot enter is fatal for the same reason as
         # in a shell session: a relative remote path would otherwise resolve
         # against the server's cwd, in the wrong place with the wrong permissions.
-        LibC._exit(1) if !home_cstr.null? && LibC.chdir(home_cstr) < 0
+        LibC._exit(1) if LibC.chdir(home_str) < 0
 
         # Crystal's runtime ignores SIGPIPE and an ignored disposition survives
         # execve, which turns `cmd | head` into EPIPE noise instead of a dead writer.
@@ -124,19 +129,20 @@ module AgeSh
       LibC.close(fds[1])
     end
 
-    # Resolve a program name to a path execve can use. A name containing a path
-    # separator is taken as given; a bare name is looked up in each absolute
-    # directory of `path`. Returns nil when no such file exists, and still
-    # returns a file that is not executable so execve itself reports EACCES.
-    # Resolves a program name to a path execve can use. A name containing a path
-    # separator is taken as given; a bare name is looked up in each absolute
-    # directory of `path`. A candidate that exists but has no execute bit is
-    # skipped, which is what execvp does when it walks PATH. Returns nil when
-    # nothing is executable, so the caller reports one clear error instead of
-    # spawning a child that can only fail.
+    # Resolve a program name to an absolute path execve can use.
+    #
+    # A name containing a path separator is taken as a path and made absolute
+    # here: the child chdirs to the user's home before execve, so a path that
+    # only resolves in the server's cwd would exec a different file than the one
+    # that was checked. A bare name is looked up in each absolute directory of
+    # `path` and is never taken from the server's cwd. Returns nil when nothing
+    # is executable, so the caller reports one clear error instead of spawning a
+    # child that can only fail.
     def self.resolve_path(program : String, path : String) : String?
-      return program if executable_file?(program)
-      return if program.includes?('/')
+      if program.includes?('/')
+        return unless executable_file?(program)
+        return File.expand_path(program)
+      end
 
       path.split(':').each do |dir|
         next unless dir.starts_with?('/')
@@ -146,14 +152,6 @@ module AgeSh
       nil
     end
 
-    # Check whether a command can run. The test is metadata based instead of
-    # `access(X_OK)` because it runs as the server, which is often root but may
-    # not be the user the command runs as: a program that is executable only for
-    # that user must not be rejected. A file has to exist, be a regular file and
-    # carry at least one execute bit.
-    #
-    # A name without a path separator is looked up in `path`, which defaults to
-    # the server's PATH; callers that know the child's PATH should pass it.
     # Whether `command` names something the child could exec. The pre-check and
     # the spawn must agree, so this is the same lookup `resolve_path` does: a
     # name with a separator is taken as a path, a bare name is searched in the
@@ -162,6 +160,11 @@ module AgeSh
       !resolve_path(command, path || ENV["PATH"]? || UserSession::DEFAULT_PATH).nil?
     end
 
+    # Check whether a command can run. The test is metadata based instead of
+    # `access(X_OK)` because it runs as the server, which is often root but may
+    # not be the user the command runs as: a program that is executable only for
+    # that user must not be rejected. A file has to exist, be a regular file and
+    # carry at least one execute bit.
     private def self.executable_file?(path : String) : Bool
       info = File.info?(path)
       return false unless info

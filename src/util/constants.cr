@@ -1,12 +1,15 @@
 module AgeSh
   module Constants
-    VERSION          = "0.4.0"
-    PROTOCOL_VERSION = 3_u8
+    VERSION          = "0.5.0"
+    PROTOCOL_VERSION = 4_u8
     DEFAULT_PORT     = 2202
 
     # Message types
     MSG_VERSION        = 0x01_u8
     MSG_KEY_EXCHANGE   = 0x10_u8
+    MSG_HOST_KEY       = 0x11_u8
+    MSG_HOST_CHALLENGE = 0x12_u8
+    MSG_HOST_CONFIRM   = 0x13_u8
     MSG_AUTH_REQUEST   = 0x20_u8
     MSG_AUTH_CHALLENGE = 0x21_u8
     MSG_AUTH_RESPONSE  = 0x22_u8
@@ -33,10 +36,24 @@ module AgeSh
     MAX_PAYLOAD_SIZE = MAX_RECORD_SIZE - RECORD_OVERHEAD
     CHALLENGE_SIZE   = 32
 
+    # Handshake sizes. The client nonce makes each host key challenge fresh, and
+    # the host material binds that challenge to both ephemeral keys and the host
+    # key, so a proof cannot be relayed onto another handshake.
+    KEY_SIZE           = 32
+    NONCE_SIZE         = 32
+    HOST_MATERIAL_SIZE = NONCE_SIZE + KEY_SIZE * 3
+
     # HKDF info strings
     TRANSPORT_INFO = "age-terminal.org/v1/transport"
     SEND_INFO      = "age-terminal.org/v1/send"
     RECV_INFO      = "age-terminal.org/v1/recv"
+
+    # Domain separation prefixes for everything hashed or MACed by the
+    # handshake and the authentication phase.
+    TRANSCRIPT_INFO    = "age-terminal.org/v4/transcript"
+    AUTH_PROOF_INFO    = "age-terminal.org/v4/auth-proof"
+    AUTH_CONFIRM_INFO  = "age-terminal.org/v4/auth-confirm"
+    HOST_MATERIAL_INFO = "age-terminal.org/v4/host-key-challenge"
 
     # Paths. "~/" is what File.expand_path(..., home: true) expands; a path
     # without it would resolve against the current directory instead of $HOME.
@@ -44,6 +61,8 @@ module AgeSh
     AUTHORIZED_KEYS_FILE  = "authorized_keys"
     IDENTITY_DIR          = "~/.age"
     DEFAULT_IDENTITY_FILE = "~/.age/identity"
+    DEFAULT_HOST_KEY_FILE = "~/.age/host_key"
+    DEFAULT_KNOWN_HOSTS   = "~/.age/known_hosts"
   end
 
   class Error < Exception; end

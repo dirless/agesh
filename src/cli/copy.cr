@@ -103,9 +103,10 @@ module AgeSh
         socket.tcp_nodelay = true
         socket.read_timeout = PROTOCOL_TIMEOUT
 
-        # Phase 1: Handshake
-        client_pub, server_pub, transport = Handshake.client(socket)
-        transcript = Crypto::Transcript.digest(client_pub, server_pub)
+        # Phase 1: Handshake, with the server's host key pinned in known_hosts.
+        # A host key that changed aborts here, before any credentials are sent.
+        known_hosts = Client::KnownHosts.new(Client::KnownHosts.default_path)
+        transport, transcript = Client::Connect.establish(socket, host, port, known_hosts)
 
         # Phase 2: Authenticate
         Authentication.client(transport, socket, transcript, username,
