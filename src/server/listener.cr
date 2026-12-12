@@ -1,0 +1,117 @@
+module AgeSh
+  module Server
+    # The accept loop over an already listening socket: applies the connection
+    # limits and runs each connection in its own fiber.
+    class Listener
+      # How long the loop waits after a failed accept. The wait doubles while
+      # accept keeps failing, so a lasting condition such as fd exhaustion costs
+      # one attempt a second rather than a spinning core.
+      MIN_BACKOFF = 10.milliseconds
+      MAX_BACKOFF = 1.second
+
+      # How many times accept has failed, for tests and diagnostics.
+      getter accept_failures = 0
+
+      def initialize(@server : TCPServer, @config : Config, @host_key : HostKey::Key)
+        @limiter = ConnectionLimiter.new(@config.max_connections)
+        @address_limiter = AddressLimiter.new(@config.max_connections_per_address)
+
+        # One sweeper for the whole listener. Its per-connection deadline used to
+        # be a sleeper fiber per connection, which a peer that connects and drops
+        # could accumulate at will: those sleepers outlived the connections and
+        # kept them (and their sockets) reachable.
+        @watchdog = PreSessionWatchdog.new(@config.protocol_deadline)
+      end
+
+      # Serves until the listening socket is closed. No single failure ends it.
+      def run : Nil
+        spawn @watchdog.run
+        backoff = MIN_BACKOFF
+
+        loop do
+          begin
+            client = @server.accept?
+          rescue ex
+            break if @server.closed?
+            @accept_failures += 1
+            Logger.error("Accept failed: #{ex.message}")
+            sleep backoff
+            backoff = {backoff * 2, MAX_BACKOFF}.min
+            next
+          end
+
+          break unless client
+          backoff = MIN_BACKOFF
+          admit(client)
+        end
+      end
+
+      # Applies the limits to one accepted client and hands it to its own fiber.
+      # A failure here costs that client only: a peer that has already reset its
+      # connection makes `remote_address` raise, for one.
+      private def admit(client : TCPSocket) : Nil
+        # Records are written whole, so Nagle only ever holds back a small
+        # control record (a resize, an exit code) behind an unacknowledged one.
+        client.tcp_nodelay = true
+        client_addr = client.remote_address
+        address = client_addr.address
+
+        unless @limiter.try_acquire
+          Logger.warn("Refusing connection from #{client_addr}: #{@config.max_connections} connections already open")
+          client.close rescue nil
+          return
+        end
+
+        unless @address_limiter.try_acquire(address)
+          @limiter.release
+          Logger.warn("Refusing connection from #{client_addr}: #{@config.max_connections_per_address} connections from #{address} already open")
+          client.close rescue nil
+          return
+        end
+
+        # The slots are the connection fiber's to release once it exists, and
+        # this method's until then.
+        begin
+          Logger.info("New connection from #{client_addr}")
+          watch_connection(client, client_addr.to_s, address)
+        rescue ex
+          @address_limiter.release(address)
+          @limiter.release
+          raise ex
+        end
+      rescue ex
+        Logger.warn("Dropping connection: #{ex.message}")
+        client.close rescue nil
+      end
+
+      # Runs one connection in its own fiber, with the pre-session deadline.
+      private def watch_connection(client : TCPSocket, label : String, address : String) : Nil
+        spawn do
+          conn = Connection.new(client, @config, @host_key)
+
+          # A peer that stops talking mid-handshake would otherwise hold a fiber
+          # and an fd for as long as it likes; the connection clears this once
+          # the session is up, so an idle session is never timed out.
+          client.read_timeout = @config.protocol_timeout
+
+          # A per-read timeout alone never fires on a peer that trickles a byte
+          # just under it, so the whole pre-session phase gets an absolute
+          # deadline as well. Once the session is up the watchdog does nothing.
+          @watchdog.watch(conn, client, label)
+
+          conn.run
+          Logger.info("Connection closed from #{label}")
+        rescue ex
+          Logger.error("Connection handler error: #{ex.message}")
+          client.close rescue nil
+        ensure
+          # Deregistering here is what keeps the watchdog's list bounded by the
+          # connections in flight instead of the connections ever accepted.
+          @watchdog.unwatch(conn) if conn
+          @address_limiter.release(address)
+          @limiter.release
+        end
+      end
+    end
+  end
+end
