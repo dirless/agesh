@@ -4,8 +4,14 @@ module AgeSh
   # Fork, set user credentials, and exec the target user's shell.
   # The child process must call execve immediately: no Crystal runtime after fork.
   module UserSession
-    # Fallback PATH when the server environment supplies none.
-    DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
+    # The PATH of every session, fixed as sshd does it and never taken from the
+    # server's own environment (a server started with `sudo -E` would otherwise
+    # hand an administrator's writable ~/bin to root sessions).
+    DEFAULT_PATH   = "/usr/local/bin:/usr/bin:/bin"
+    SUPERUSER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+    # LANG of a session whose client sends none; never the server's own.
+    DEFAULT_LANG = "C.UTF-8"
 
     # Written to fd 2 by the forked child when it cannot drop privileges. Both
     # values are built before the fork, so the child only calls write(2).
@@ -65,7 +71,10 @@ module AgeSh
       home_str = required_home(user_info)
       child_env = build_env(user_info, term_type, env)
       envp = child_env.to_unsafe
-      c_argv = [shell_str.to_unsafe, Pointer(UInt8).null] # null-terminated argv
+      # A login shell, as sshd starts one: argv[0] is "-" + the shell's base
+      # name, while execve still gets the full path. Built before the fork.
+      login_name = login_argv0(shell_str)
+      c_argv = [login_name.to_unsafe, Pointer(UInt8).null] # null-terminated argv
       max_fd = ChildFds.max_open_fds
       # Clamp in the parent: a checked UInt32 -> UInt16 conversion inside the
       # child would raise with the GC in a non-fork-safe process.
@@ -286,7 +295,19 @@ module AgeSh
       end
     end
 
-    # Build the child's environment for execve.
+    # argv[0] that makes a shell a login shell: "-" plus the base name.
+    def self.login_argv0(shell : String) : String
+      "-#{File.basename(shell)}"
+    end
+
+    # The fixed PATH for a session of `uid`.
+    def self.session_path(uid : LibC::UidT) : String
+      uid == 0 ? SUPERUSER_PATH : DEFAULT_PATH
+    end
+
+    # Build the child's environment for execve. Nothing is copied from the
+    # server's own environment: PATH and LANG are fixed, the rest comes from the
+    # passwd record and the client allowlist.
     # Kept public so ExecSession can reuse it for command mode.
     # The returned Env owns the C strings as well as the pointers into them.
     def self.build_env(user_info : UserInfo, term_type : String = "", extra : Hash(String, String) = {} of String => String) : Env
@@ -296,8 +317,8 @@ module AgeSh
         "USER"    => user_info.username,
         "LOGNAME" => user_info.username,
         "SHELL"   => user_info.shell || "/bin/sh",
-        "PATH"    => ENV["PATH"]? || DEFAULT_PATH,
-        "LANG"    => ENV["LANG"]? || "en_US.UTF-8",
+        "PATH"    => session_path(user_info.uid),
+        "LANG"    => DEFAULT_LANG,
       }
 
       # Only allowlisted settings are taken from the client; none of them names

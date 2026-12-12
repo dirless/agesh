@@ -169,6 +169,48 @@ describe AgeSh::UserSession do
   end
 
   describe ".build_env" do
+    it "uses a fixed PATH that differs for root" do
+      user = AgeSh::UserInfo.new("age", 1000, 1000, "/home/age", "/bin/sh")
+      root = AgeSh::UserInfo.new("root", 0, 0, "/root", "/bin/sh")
+      assert_equal "/usr/local/bin:/usr/bin:/bin", AgeSh::UserSession.build_env(user).path
+      assert_equal "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", AgeSh::UserSession.build_env(root).path
+    end
+
+    it "ignores the server's PATH and LANG but accepts the client's LANG" do
+      old_path, old_lang = ENV["PATH"]?, ENV["LANG"]?
+      begin
+        ENV["PATH"] = "/home/admin/bin:/usr/bin"
+        ENV["LANG"] = "xx_XX.UTF-8"
+        info = AgeSh::UserInfo.new("age", 1000, 1000, "/home/age", "/bin/sh")
+        env = AgeSh::UserSession.build_env(info, "xterm")
+        assert_equal "/usr/local/bin:/usr/bin:/bin", env["PATH"]?
+        assert_equal "C.UTF-8", env["LANG"]?
+        assert_equal "sr_RS.UTF-8", AgeSh::UserSession.build_env(info, "xterm", {"LANG" => "sr_RS.UTF-8"})["LANG"]?
+      ensure
+        old_path ? (ENV["PATH"] = old_path) : ENV.delete("PATH")
+        old_lang ? (ENV["LANG"] = old_lang) : ENV.delete("LANG")
+      end
+    end
+
+    it "carries no other server variable into the session" do
+      ENV["AGESH_SPEC_LEAK"] = "1"
+      begin
+        info = AgeSh::UserInfo.new("age", 1000, 1000, "/home/age", "/bin/sh")
+        env = AgeSh::UserSession.build_env(info, "xterm")
+        assert_nil env["AGESH_SPEC_LEAK"]?
+        names = env.strings.map(&.split("=").first)
+        names.sort!
+        assert_equal %w[HOME LANG LOGNAME PATH SHELL TERM USER], names
+      ensure
+        ENV.delete("AGESH_SPEC_LEAK")
+      end
+    end
+
+    it "names a login shell with a dash and the base name" do
+      assert_equal "-bash", AgeSh::UserSession.login_argv0("/usr/bin/bash")
+      assert_equal "-sh", AgeSh::UserSession.login_argv0("/bin/sh")
+    end
+
     it "keeps the identity variables of the trusted record" do
       info = AgeSh::UserInfo.new("age", 1000, 1000, "/home/age", "/bin/zsh")
       env = AgeSh::UserSession.build_env(info, "xterm", {

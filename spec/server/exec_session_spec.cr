@@ -26,7 +26,7 @@ describe AgeSh::UserSession::Env do
     assert_nil env["AGESH_DEFINITELY_UNSET"]?
   end
 
-  it "takes PATH from the server, never from the client" do
+  it "uses a fixed PATH, never the client's or the server's" do
     info = AgeSh::UserInfo.new("age", 1000, 1000, "/home/age", "/bin/sh")
     env = AgeSh::UserSession.build_env(info, "xterm", {"PATH" => "/opt/bin"})
 
