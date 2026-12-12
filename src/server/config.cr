@@ -20,14 +20,26 @@ module AgeSh
       # peer can open every slot and lock everyone else out.
       MAX_CONNECTIONS_PER_ADDRESS = 8
 
+      # How many of the global slots connections that have not authenticated yet
+      # may take between them. The rest stay out of reach of a peer with no key.
+      MAX_UNAUTHENTICATED = 32
+
+      # The share of those one source address may take. It takes 11 addresses to fill the
+      # cap above; an honest client only occupies a slot while it authenticates.
+      MAX_UNAUTHENTICATED_PER_ADDRESS = 3
+
       getter bind_address : String
       getter port : Int32
       getter protocol_timeout : Time::Span
       getter protocol_deadline : Time::Span
       getter max_connections : Int32
       getter max_connections_per_address : Int32
+      getter max_unauthenticated : Int32
+      getter max_unauthenticated_per_address : Int32
       # The long-term key a client pins to recognise this server.
       getter host_key_path : String
+      # Whether the server may listen on an IPv6 address.
+      getter? ipv6 : Bool
 
       def initialize(
         @bind_address : String = "0.0.0.0",
@@ -37,6 +49,9 @@ module AgeSh
         @max_connections : Int32 = MAX_CONNECTIONS,
         @max_connections_per_address : Int32 = MAX_CONNECTIONS_PER_ADDRESS,
         @host_key_path : String = HostKey.default_path,
+        @max_unauthenticated : Int32 = MAX_UNAUTHENTICATED,
+        @max_unauthenticated_per_address : Int32 = MAX_UNAUTHENTICATED_PER_ADDRESS,
+        @ipv6 : Bool = false,
       )
       end
     end
@@ -65,6 +80,30 @@ module AgeSh
       # Returns a slot taken by `try_acquire`.
       def release : Nil
         @slots.send(nil)
+      end
+    end
+
+    # The two slots a connection holds until it authenticates: one of the shared
+    # pre-authentication cap and one of its address's. `release` acts once, so
+    # both authentication and the end of the connection can call it.
+    class PreAuthSlot
+      @released = Atomic(Int32).new(0)
+
+      def initialize(@total : ConnectionLimiter, @sources : AddressLimiter, @source : String)
+      end
+
+      # Takes both slots, or neither and returns nil.
+      def self.try_acquire(total : ConnectionLimiter, sources : AddressLimiter, source : String) : PreAuthSlot?
+        return unless sources.try_acquire(source)
+        return new(total, sources, source) if total.try_acquire
+        sources.release(source)
+        nil
+      end
+
+      def release : Nil
+        return unless @released.swap(1) == 0
+        @sources.release(@source)
+        @total.release
       end
     end
 

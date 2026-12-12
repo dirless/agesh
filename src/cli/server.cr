@@ -15,7 +15,7 @@ module AgeSh
       end
 
       config = begin
-        parse_args(args)
+        Server::ArgParser.parse(args)
       rescue ex : UsageError
         STDERR.puts "Error: #{ex.message}"
         print_help(STDERR)
@@ -36,7 +36,7 @@ module AgeSh
       Logger.info("Host key: #{host_key.public_key}")
 
       server = begin
-        TCPServer.new(config.bind_address, config.port)
+        Server::Listener.listen(config)
       rescue ex : Socket::BindError | Socket::Addrinfo::Error
         STDERR.puts "Error: cannot listen on #{config.bind_address}:#{config.port}: #{ex.message}"
         LibC.exit(1)
@@ -47,42 +47,6 @@ module AgeSh
       Server::Listener.new(server, config, host_key).run
     end
 
-    private def self.parse_args(args : Array(String)) : Server::Config
-      bind = "0.0.0.0"
-      port = Constants::DEFAULT_PORT
-      host_key = Server::HostKey.default_path
-
-      options, positionals = Args.split_end_of_options(args)
-
-      i = 0
-      while i < options.size
-        arg = options[i]
-        case arg
-        when "-b", "--bind"
-          i += 1
-          bind = Args.require_value(arg, options[i]?)
-        when "-p", "--port"
-          i += 1
-          port = Args.require_port(arg, options[i]?)
-        when "-k", "--host-key"
-          i += 1
-          host_key = Args.require_value(arg, options[i]?)
-        else
-          raise UsageError.new("Unknown option: #{arg}")
-        end
-        i += 1
-      end
-
-      # Everything after a bare "--" is positional; the only one a server takes
-      # is a bind address that starts with "-".
-      unless positionals.empty?
-        raise UsageError.new("unexpected argument: #{positionals[0]}") if positionals.size > 1
-        bind = positionals[0]
-      end
-
-      Server::Config.new(bind, port, host_key_path: host_key)
-    end
-
     private def self.print_help(io : IO) : Nil
       io.puts <<-HELP
         agesh-server - AGE-encrypted terminal server
@@ -91,7 +55,8 @@ module AgeSh
           agesh-server [options] [-- bind-address]
 
         Options:
-          -b, --bind ADDR      Bind address (default: 0.0.0.0)
+          -b, --bind ADDR      Bind address (default: 0.0.0.0, or :: with --ipv6)
+              --ipv6           Enable IPv6; without it the server is IPv4 only
           -p, --port PORT      Listen port (default: #{Constants::DEFAULT_PORT})
           -k, --host-key FILE  Long-term host key (default: ~/.age/host_key)
           -v, --version        Show version
@@ -104,6 +69,10 @@ module AgeSh
           The host key is generated on first start. Clients pin its public
           half in ~/.age/known_hosts and refuse a server that presents a
           different one.
+
+          Connection limits count each IPv6 address on its own, not by /64,
+          so with --ipv6 the per-address limits are weak: one host can use many
+          addresses.
         HELP
     end
   end

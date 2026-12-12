@@ -35,8 +35,10 @@ chmod 700 ~/.age && chmod 600 ~/.age/authorized_keys
 ### Server
 
 ```sh
-agesh-server [-b 0.0.0.0] [-p 2202] [-k ~/.age/host_key] [-- bind-address]
+agesh-server [-b 0.0.0.0] [-p 2202] [-k ~/.age/host_key] [--ipv6] [-- bind-address]
 ```
+
+The server is IPv4 only unless started with `--ipv6`, and refuses an IPv6 bind address without it. With `--ipv6` and no `-b` it listens on `::`, which on Linux also accepts IPv4 clients unless `net.ipv6.bindv6only` is set.
 
 On first start the server generates a long-term host key (`~/.age/host_key`, created 0600). Clients pin its public half, so the key must stay stable across restarts; replacing it makes every client refuse the server until its pin is updated. `-v`/`-h` print the version and the help text.
 
@@ -74,7 +76,7 @@ Data-channel records carry a tag: stdin/stdout, a window resize, a separate stde
 - **Dropped privileges.** Both session types run as the authenticated user: supplementary groups, gid and uid, then the user's home directory. A shell also gets a 022 umask.
 - **Filtered environment.** The client cannot set `HOME`, `PATH`, `SHELL`, `LD_*`, `BASH_FUNC_*` or the other loader and shell hooks; those come from the user's passwd entry and the server's own environment.
 - **Both ends authenticated.** The client proves possession of its AGE secret key with a keyed proof over a challenge it must unwrap, and the server proves possession of its pinned host key with a keyed proof over a challenge the client wraps to it. Comparisons are constant-time and **per-direction counters** prevent replay.
-- **Bounded resources.** Connecting gives up after 10 seconds, a peer that stalls before the session starts is dropped (30 s per read, 120 s in total), and the server serves 64 connections at a time, at most 8 of them from one address. On teardown, waits of 2 s each bound the exit, a stuck process group is sent SIGTERM and then SIGKILL, and an unresponsive one is abandoned.
+- **Bounded resources.** Connecting gives up after 10 seconds, a peer that stalls before the session starts is dropped (30 s per read, 120 s in total), and the server serves 64 connections at a time, at most 8 of them from one address. Connections that have not authenticated are capped tighter: 32 at a time, at most 3 from one address. This does not stop a peer with 11 or more addresses from filling the unauthenticated cap and so blocking new logins while it keeps reconnecting; restrict who can reach the port if that matters. The per-address limits are weak over IPv6: each address is counted on its own, with no /64 grouping, so a single host with a /64 can use as many addresses as it likes and fill the unauthenticated cap alone. On teardown, waits of 2 s each bound the exit, a stuck process group is sent SIGTERM and then SIGKILL, and an unresponsive one is abandoned.
 - **Session limits.** Before `execve` the child lowers both the soft and the hard limit, so a session cannot raise them again: 4 GiB of address space, 24 h of CPU time, 1024 processes.
 - **Minimal surface.** No OpenSSL, no certificates, no SSH daemon. `SECURITY.md` has the threat model and the private reporting channel.
 

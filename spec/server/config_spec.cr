@@ -10,6 +10,8 @@ describe AgeSh::Server::Config do
     assert_equal 120.seconds, config.protocol_deadline
     assert_equal 64, config.max_connections
     assert_equal 8, config.max_connections_per_address
+    assert_equal 32, config.max_unauthenticated
+    assert_equal 3, config.max_unauthenticated_per_address
   end
 
   it "takes its own bind address, deadline and limit" do
@@ -85,5 +87,30 @@ describe AgeSh::Server::AddressLimiter do
 
   it "rejects a limit that would never let a connection in" do
     assert_raises(ArgumentError) { AgeSh::Server::AddressLimiter.new(0) }
+  end
+end
+
+describe AgeSh::Server::PreAuthSlot do
+  it "releases both slots exactly once" do
+    total = AgeSh::Server::ConnectionLimiter.new(2)
+    sources = AgeSh::Server::AddressLimiter.new(2)
+    first = AgeSh::Server::PreAuthSlot.try_acquire(total, sources, "a") || raise "no slot"
+    AgeSh::Server::PreAuthSlot.try_acquire(total, sources, "a") || raise "no slot"
+
+    first.release
+    first.release
+
+    assert_equal 1, sources.count("a")
+    assert total.try_acquire
+    refute total.try_acquire
+  end
+
+  it "takes neither slot when the shared cap is full" do
+    total = AgeSh::Server::ConnectionLimiter.new(1)
+    sources = AgeSh::Server::AddressLimiter.new(1)
+    assert total.try_acquire
+
+    assert_nil AgeSh::Server::PreAuthSlot.try_acquire(total, sources, "a")
+    assert_equal 0, sources.count("a")
   end
 end

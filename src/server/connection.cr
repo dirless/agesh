@@ -10,12 +10,14 @@ module AgeSh
 
       # `key_paths` overrides where a user's authorized_keys is looked up. The
       # default reads it from the account's own home; a spec supplies its own so
-      # it can authenticate without touching a real ~/.age.
+      # it can authenticate without touching a real ~/.age. `on_authenticated` is
+      # called once the client has proved its key, and never if it does not.
       def initialize(
         @socket : TCPSocket,
         @config : Config,
         @host_key : HostKey::Key,
         @key_paths : Proc(String, {String, LibC::UidT}?)? = nil,
+        @on_authenticated : Proc(Nil)? = nil,
       )
       end
 
@@ -55,6 +57,7 @@ module AgeSh
         # account the session would run as rather than to whoever owns the home.
         key_paths = @key_paths || default_key_paths
         username = Authentication.server(transport, @socket, transcript, key_paths)
+        @on_authenticated.try(&.call)
 
         # Look up the user
         user_info = UserInfo.lookup(username)

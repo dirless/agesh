@@ -9,12 +9,31 @@ module AgeSh
       MIN_BACKOFF = 10.milliseconds
       MAX_BACKOFF = 1.second
 
+      # The listening socket for `config`. Without `ipv6?` a host name is resolved
+      # to IPv4 only. On "::" the system's `net.ipv6.bindv6only` decides whether
+      # IPv4 clients are accepted too; its default on Linux is that they are.
+      def self.listen(config : Config) : TCPServer
+        host = config.bind_address
+        unless config.ipv6?
+          host = Socket::Addrinfo.tcp(host, config.port, Socket::Family::INET).first.ip_address.address
+        end
+        TCPServer.new(host, config.port)
+      end
+
       # How many times accept has failed, for tests and diagnostics.
       getter accept_failures = 0
 
-      def initialize(@server : TCPServer, @config : Config, @host_key : HostKey::Key)
+      # `key_paths` is handed to every `Connection`.
+      def initialize(
+        @server : TCPServer,
+        @config : Config,
+        @host_key : HostKey::Key,
+        @key_paths : Proc(String, {String, LibC::UidT}?)? = nil,
+      )
         @limiter = ConnectionLimiter.new(@config.max_connections)
         @address_limiter = AddressLimiter.new(@config.max_connections_per_address)
+        @preauth_limiter = ConnectionLimiter.new(@config.max_unauthenticated)
+        @preauth_address_limiter = AddressLimiter.new(@config.max_unauthenticated_per_address)
 
         # One sweeper for the whole listener. Its per-connection deadline used to
         # be a sleeper fiber per connection, which a peer that connects and drops
@@ -69,12 +88,21 @@ module AgeSh
           return
         end
 
+        unless preauth = PreAuthSlot.try_acquire(@preauth_limiter, @preauth_address_limiter, address)
+          @address_limiter.release(address)
+          @limiter.release
+          Logger.warn("Refusing connection from #{client_addr}: too many unauthenticated connections (limit #{@config.max_unauthenticated}, #{@config.max_unauthenticated_per_address} from #{address})")
+          client.close rescue nil
+          return
+        end
+
         # The slots are the connection fiber's to release once it exists, and
         # this method's until then.
         begin
           Logger.info("New connection from #{client_addr}")
-          watch_connection(client, client_addr.to_s, address)
+          watch_connection(client, client_addr.to_s, address, preauth)
         rescue ex
+          preauth.release
           @address_limiter.release(address)
           @limiter.release
           raise ex
@@ -85,9 +113,9 @@ module AgeSh
       end
 
       # Runs one connection in its own fiber, with the pre-session deadline.
-      private def watch_connection(client : TCPSocket, label : String, address : String) : Nil
+      private def watch_connection(client : TCPSocket, label : String, address : String, preauth : PreAuthSlot) : Nil
         spawn do
-          conn = Connection.new(client, @config, @host_key)
+          conn = Connection.new(client, @config, @host_key, @key_paths, -> { preauth.release })
 
           # A peer that stops talking mid-handshake would otherwise hold a fiber
           # and an fd for as long as it likes; the connection clears this once
@@ -108,6 +136,7 @@ module AgeSh
           # Deregistering here is what keeps the watchdog's list bounded by the
           # connections in flight instead of the connections ever accepted.
           @watchdog.unwatch(conn) if conn
+          preauth.release
           @address_limiter.release(address)
           @limiter.release
         end
