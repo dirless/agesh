@@ -10,7 +10,7 @@ end
 
 private def with_temp_host_key(&block : AgeSh::Server::HostKey::Key ->) : Nil
   dir = File.tempname("agesh-handshake-spec")
-  Dir.mkdir_p(dir)
+  Dir.mkdir_p(dir, mode: 0o700)
   begin
     block.call(AgeSh::Server::HostKey.load_or_generate(File.join(dir, "host_key")))
   ensure

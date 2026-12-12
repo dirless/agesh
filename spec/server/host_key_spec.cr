@@ -3,7 +3,7 @@ require "../support/minitest_helper"
 
 private def with_temp_dir(&block : String ->) : Nil
   dir = File.tempname("agesh-host-key-spec")
-  Dir.mkdir_p(dir)
+  Dir.mkdir_p(dir, mode: 0o700)
   begin
     block.call(dir)
   ensure
@@ -89,6 +89,141 @@ describe AgeSh::Server::HostKey do
       AgeSh::Server::HostKey.load_or_generate(path)
 
       assert_equal 0o600, File.info(path).permissions.value & 0o777
+    end
+  end
+
+  it "refuses a host key that is a symbolic link, without touching the target" do
+    with_temp_dir do |dir|
+      target = File.join(dir, "elsewhere")
+      AgeSh::Server::HostKey.load_or_generate(target)
+      File.chmod(target, 0o644)
+      path = File.join(dir, "host_key")
+      File.symlink(target, path)
+
+      error = assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.load_or_generate(path) }
+
+      assert_includes error.message.to_s, "symbolic link"
+      assert_equal 0o644, File.info(target).permissions.value & 0o777
+    end
+  end
+
+  it "does not write a new key through a dangling symbolic link" do
+    with_temp_dir do |dir|
+      target = File.join(dir, "elsewhere")
+      path = File.join(dir, "host_key")
+      File.symlink(target, path)
+
+      assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.load_or_generate(path) }
+
+      refute File.exists?(target)
+    end
+  end
+
+  it "refuses a directory other users can write to" do
+    with_temp_dir do |dir|
+      existing = File.join(dir, "host_key")
+      AgeSh::Server::HostKey.load_or_generate(existing)
+      File.chmod(dir, 0o770)
+
+      error = assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.load(existing) }
+      assert_includes error.message.to_s, "writable"
+      assert_raises(AgeSh::Error) do
+        AgeSh::Server::HostKey.load_or_generate(File.join(dir, "new_key"))
+      end
+      refute File.exists?(File.join(dir, "new_key"))
+    end
+  end
+
+  it "refuses a symbolic link as the key directory" do
+    with_temp_dir do |dir|
+      real = File.join(dir, "real")
+      Dir.mkdir(real, 0o700)
+      link = File.join(dir, "link")
+      File.symlink(real, link)
+
+      assert_raises(AgeSh::Error) do
+        AgeSh::Server::HostKey.load_or_generate(File.join(link, "host_key"))
+      end
+      refute File.exists?(File.join(real, "host_key"))
+    end
+  end
+
+  it "refuses a host key that is not a regular file" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "host_key")
+      Dir.mkdir(path, 0o700)
+
+      error = assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.load(path) }
+      assert_includes error.message.to_s, "not a regular file"
+    end
+  end
+
+  it "refuses an oversized host key file" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "host_key")
+      AgeSh::Server::HostKey.load_or_generate(path)
+      File.open(path, "a", &.print("# padding\n" * 1000))
+
+      error = assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.load(path) }
+      assert_includes error.message.to_s, "larger than"
+    end
+  end
+
+  # What a crash in the middle of a write leaves behind. Replacing it would
+  # silently change the identity clients have pinned.
+  it "refuses a partially written host key and leaves it in place" do
+    with_temp_dir do |dir|
+      ["", "AGE-SECRET-KEY-1QQQQ"].each_with_index do |partial, index|
+        path = File.join(dir, "host_key_#{index}")
+        File.write(path, partial, perm: 0o600)
+
+        assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.load_or_generate(path) }
+        assert_equal partial, File.read(path)
+      end
+    end
+  end
+
+  it "leaves only the key file behind after generating one" do
+    with_temp_dir do |dir|
+      AgeSh::Server::HostKey.load_or_generate(File.join(dir, "host_key"))
+
+      assert_equal ["host_key"], Dir.children(dir)
+    end
+  end
+
+  it "reports a key directory it cannot create as an error" do
+    with_temp_dir do |dir|
+      blocker = File.join(dir, "file")
+      File.write(blocker, "")
+
+      assert_raises(AgeSh::Error) do
+        AgeSh::Server::HostKey.load_or_generate(File.join(blocker, "sub", "host_key"))
+      end
+    end
+  end
+
+  it "refuses a host key owned by another account" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "host_key")
+      AgeSh::Server::HostKey.load_or_generate(path)
+      foreign_uid = LibC.geteuid.to_i32 + 1
+
+      error = assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.load(path, foreign_uid) }
+      assert_includes error.message.to_s, "owned by uid"
+    end
+  end
+
+  # The loser of two concurrent first starts reaches `generate` with the
+  # winner's key already in place.
+  it "keeps a key that appeared before its own was published" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "host_key")
+      winner = AgeSh::Server::HostKey.generate(path)
+
+      loser = AgeSh::Server::HostKey.generate(path)
+
+      assert_equal winner.public_key, loser.public_key
+      assert_equal ["host_key"], Dir.children(dir)
     end
   end
 end

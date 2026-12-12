@@ -40,7 +40,7 @@ agesh-server [-b 0.0.0.0] [-p 2202] [-k ~/.age/host_key] [--ipv6] [-- bind-addre
 
 The server is IPv4 only unless started with `--ipv6`, and refuses an IPv6 bind address without it. With `--ipv6` and no `-b` it listens on `::`, which on Linux also accepts IPv4 clients unless `net.ipv6.bindv6only` is set.
 
-On first start the server generates a long-term host key (`~/.age/host_key`, created 0600). Clients pin its public half, so the key must stay stable across restarts; replacing it makes every client refuse the server until its pin is updated. `-v`/`-h` print the version and the help text.
+On first start the server generates a long-term host key (`~/.age/host_key`, created 0600). Clients pin its public half, so the key must stay stable across restarts; replacing it makes every client refuse the server until its pin is updated. The key must be a regular file, not a symbolic link, owned by the user the server runs as, and its directory must be owned by that user or root and not be writable by group or others; otherwise the server refuses to start. `-v`/`-h` print the version and the help text.
 
 ### Shell client
 
