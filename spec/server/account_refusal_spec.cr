@@ -30,7 +30,8 @@ end
 # shell, sends `setup`, and returns the server's session ready answer. The ids
 # are the spec's own, so a session the server wrongly accepts really starts.
 private def session_answer(shell : String?, setup : Bytes, uid : LibC::UidT = LibC.getuid,
-                           nologin_path : String = NO_NOLOGIN) : {Bool, String}
+                           nologin_path : String = NO_NOLOGIN,
+                           access : AgeSh::Server::AccessPolicy = AgeSh::Server::AccessPolicy.new) : {Bool, String}
   host_key = refusal_host_key
   username = System::User.find_by(id: LibC.getuid.to_s).username
   keypair = Age.keygen
@@ -48,7 +49,7 @@ private def session_answer(shell : String?, setup : Bytes, uid : LibC::UidT = Li
       AgeSh::UserInfo.new(name, uid, LibC.getgid, "/", shell)
     end
     connection = AgeSh::Server::Connection.new(
-      server_socket, AgeSh::Server::Config.new(nologin_path: nologin_path), host_key, resolver, user_lookup: lookup)
+      server_socket, AgeSh::Server::Config.new(nologin_path: nologin_path, access: access), host_key, resolver, user_lookup: lookup)
     finished = Channel(Nil).new(1)
     spawn do
       connection.run
@@ -246,5 +247,81 @@ describe AgeSh::Server::AccountPolicy do
     it "never expires an account without an expiry day" do
       refute AgeSh::Server::AccountPolicy.expired?(-1, 20_000)
     end
+  end
+end
+
+private def policy_for(deny_users : Array(String), no_root : Bool) : AgeSh::Server::AccessPolicy
+  AgeSh::Server::AccessPolicy.new(deny_users: deny_users, permit_root: !no_root)
+end
+
+describe "access control" do
+  it "refuses an account in a deny list with a generic message" do
+    name = System::User.find_by(id: LibC.getuid.to_s).username
+    ready, message = session_answer("/bin/sh", shell_setup, access: policy_for([name], false))
+    refute ready, "a denied user got a session"
+    assert_equal AgeSh::Server::AccessPolicy::REFUSAL, message
+  end
+
+  it "refuses uid 0 when root login is off" do
+    ready, message = session_answer("/bin/sh", exec_setup, uid: 0_u32, access: policy_for([] of String, true))
+    refute ready
+    assert_equal AgeSh::Server::AccessPolicy::REFUSAL, message
+  end
+
+  it "refuses an account outside every allow list" do
+    access = AgeSh::Server::AccessPolicy.new(allow_users: ["somebody-else"])
+    ready, message = session_answer("/bin/sh", exec_setup, access: access)
+    refute ready
+    assert_equal AgeSh::Server::AccessPolicy::REFUSAL, message
+  end
+
+  it "lets an allowed account through" do
+    name = System::User.find_by(id: LibC.getuid.to_s).username
+    access = AgeSh::Server::AccessPolicy.new(allow_users: [name])
+    ready, message = session_answer("/bin/sh", exec_setup, access: access)
+    assert ready, message
+  end
+end
+
+private def alice : AgeSh::UserInfo
+  AgeSh::UserInfo.new("alice", 1000_u32, 1000_u32, "/", "/bin/sh")
+end
+
+private def alice_groups : Array(String)
+  ["alice", "staff"]
+end
+
+describe AgeSh::Server::AccessPolicy do
+  it "allows everyone by default and never resolves groups" do
+    policy = AgeSh::Server::AccessPolicy.new
+    refute policy.restricts?
+    assert_nil policy.denial(alice) { raise "resolved groups" }
+  end
+
+  it "lets a deny list win over an allow list" do
+    policy = AgeSh::Server::AccessPolicy.new(allow_users: ["alice"], deny_users: ["alice"])
+    refute_nil policy.denial(alice) { alice_groups }
+  end
+
+  it "matches groups, primary or supplementary" do
+    assert_nil AgeSh::Server::AccessPolicy.new(allow_groups: ["staff"]).denial(alice) { alice_groups }
+    refute_nil AgeSh::Server::AccessPolicy.new(allow_groups: ["wheel"]).denial(alice) { alice_groups }
+    refute_nil AgeSh::Server::AccessPolicy.new(deny_groups: ["staff"]).denial(alice) { alice_groups }
+  end
+
+  it "accepts a user from either allow list" do
+    policy = AgeSh::Server::AccessPolicy.new(allow_users: ["bob"], allow_groups: ["staff"])
+    assert_nil policy.denial(alice) { alice_groups }
+  end
+
+  it "refuses uid 0 only without root login" do
+    root = AgeSh::UserInfo.new("root", 0_u32, 0_u32, "/", "/bin/sh")
+    assert_nil AgeSh::Server::AccessPolicy.new.denial(root) { alice_groups }
+    refute_nil AgeSh::Server::AccessPolicy.new(permit_root: false).denial(root) { alice_groups }
+  end
+
+  it "resolves the names of the current account's groups" do
+    info = AgeSh::UserInfo.new(System::User.find_by(id: LibC.getuid.to_s).username, LibC.getuid, LibC.getgid, "/", "/bin/sh")
+    refute_empty AgeSh::Server::AccessPolicy.group_names(info)
   end
 end

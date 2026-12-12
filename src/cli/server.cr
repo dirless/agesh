@@ -60,6 +60,17 @@ module AgeSh
               --ipv6           Enable IPv6; without it the server is IPv4 only
           -p, --port PORT      Listen port (default: #{Constants::DEFAULT_PORT})
           -k, --host-key FILE  Long-term host key (default: ~/.age/host_key)
+              --allow-users LIST
+                               Only these users may log in (comma-separated;
+                               the option may repeat)
+              --allow-groups LIST
+                               Only members of these groups (primary or
+                               supplementary) may log in
+              --deny-users LIST
+                               These users may not log in; deny wins over allow
+              --deny-groups LIST
+                               Members of these groups may not log in
+              --no-root-login  Refuse uid 0 (default: root may log in with a key)
           -v, --version        Show version
           -h, --help           Show this help
 

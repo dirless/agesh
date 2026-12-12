@@ -62,7 +62,7 @@ module AgeSh
           # Phase 1: Handshake, with the server's host key pinned in known_hosts.
           # A host key that changed aborts here, before any credentials are sent.
           known_hosts = Client::KnownHosts.new(File.expand_path(config.known_hosts_file))
-          session, transcript = Client::Connect.establish(socket, config.host, config.port, known_hosts)
+          session, transcript = Client::Connect.establish(socket, config.host, config.port, known_hosts, strict: config.strict_host_keys?)
 
           # Phase 2: Authenticate
           Authentication.client(session, socket, transcript, config.username,
@@ -164,6 +164,9 @@ module AgeSh
           -i, --identity FILE   Identity file (default: ~/.age/identity)
           -H, --known-hosts FILE
                                 Pinned server host keys (default: ~/.age/known_hosts)
+              --strict-host-keys
+                                Refuse a server whose host key is not pinned yet,
+                                instead of pinning it (also AGESH_STRICT_HOST_KEYS=1)
           -v, --version         Show version
           -h, --help            Show this help
           --                    End of options; a host after it may start with '-'

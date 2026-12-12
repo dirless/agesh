@@ -14,6 +14,7 @@ module AgeSh
         port = Constants::DEFAULT_PORT
         identity = File.expand_path(Constants::DEFAULT_IDENTITY_FILE, home: true)
         known_hosts = KnownHosts.default_path
+        strict = Connect.strict_from_env?
         username = ENV["USER"]? || raise UsageError.new("cannot determine username (USER not set); specify user@host explicitly")
 
         options, positionals = ::AgeSh::Args.split_end_of_options(args)
@@ -25,7 +26,9 @@ module AgeSh
         i = 0
         while i < options.size
           arg = options[i]
-          if arg.starts_with?("-")
+          if arg == "--strict-host-keys"
+            strict = true
+          elsif arg.starts_with?("-")
             i, port, identity, known_hosts = consume_option(options, i, port, identity, known_hosts)
           else
             raise UsageError.new("unexpected argument: #{arg}") if host_supplied
@@ -46,7 +49,7 @@ module AgeSh
 
         raise UsageError.new("no host specified") if host.empty?
 
-        Config.new(host, port, username, identity, known_hosts)
+        Config.new(host, port, username, identity, known_hosts, strict)
       end
 
       # Handle one "-x" option, returning the index of its last consumed token

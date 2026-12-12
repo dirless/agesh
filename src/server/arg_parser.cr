@@ -8,6 +8,9 @@ module AgeSh
         port = Constants::DEFAULT_PORT
         host_key = HostKey.default_path
         ipv6 = false
+        lists = {} of String => Array(String)
+        {"--allow-users", "--allow-groups", "--deny-users", "--deny-groups"}.each { |name| lists[name] = [] of String }
+        permit_root = true
 
         options, positionals = Args.split_end_of_options(args)
 
@@ -26,6 +29,11 @@ module AgeSh
             host_key = Args.require_value(arg, options[i]?)
           when "--ipv6"
             ipv6 = true
+          when "--allow-users", "--allow-groups", "--deny-users", "--deny-groups"
+            i += 1
+            lists[arg].concat(name_list(arg, options[i]?))
+          when "--no-root-login"
+            permit_root = false
           else
             raise UsageError.new("Unknown option: #{arg}")
           end
@@ -39,7 +47,18 @@ module AgeSh
           bind = positionals[0]
         end
 
-        Config.new(bind_address(bind, ipv6), port, host_key_path: host_key, ipv6: ipv6)
+        access = AccessPolicy.new(lists["--allow-users"], lists["--allow-groups"],
+          lists["--deny-users"], lists["--deny-groups"], permit_root)
+        Config.new(bind_address(bind, ipv6), port, host_key_path: host_key, ipv6: ipv6, access: access)
+      end
+
+      # A comma-separated list of names. The option may be repeated, and the
+      # lists add up. An empty list is a typo: it would silently allow nobody
+      # (or, for a deny list, nobody).
+      private def self.name_list(option : String, value : String?) : Array(String)
+        names = Args.require_value(option, value).split(',').map(&.strip).reject(&.empty?)
+        raise UsageError.new("#{option} needs at least one name") if names.empty?
+        names
       end
 
       private def self.bind_address(bind : String?, ipv6 : Bool) : String

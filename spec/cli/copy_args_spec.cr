@@ -231,3 +231,22 @@ describe AgeSh::CopyCLI do
     end
   end
 end
+
+describe "age-cp strict host keys" do
+  it "reads the flag in direct mode" do
+    assert AgeSh::CopyCLI.parse_direct_args(["--strict-host-keys", "a", "b"]).strict?
+    refute AgeSh::CopyCLI.parse_direct_args(["a", "b"]).strict?
+    assert_equal ["a", "b"], AgeSh::CopyCLI.parse_direct_args(["--strict-host-keys", "a", "b"]).positional
+  end
+
+  it "reads the flag or the environment in tunnel mode" do
+    assert AgeSh::CopyCLI.strict_host_keys?(["--strict-host-keys", "host"])
+    refute AgeSh::CopyCLI.strict_host_keys?(["host"])
+    ENV["AGESH_STRICT_HOST_KEYS"] = "1"
+    begin
+      assert AgeSh::CopyCLI.strict_host_keys?(["host"])
+    ensure
+      ENV.delete("AGESH_STRICT_HOST_KEYS")
+    end
+  end
+end

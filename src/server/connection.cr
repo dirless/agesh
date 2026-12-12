@@ -90,6 +90,12 @@ module AgeSh
         # A refusal is the answer to the setup. Command sessions are held to
         # more than shell sessions, since they bypass the account's shell.
         command = msg_type == Constants::MSG_EXEC_SETUP
+        if reason = @config.access.denial(user_info) { AccessPolicy.group_names(user_info) }
+          ready = Messages.write_session_ready(false, AccessPolicy::REFUSAL)
+          DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
+          Logger.warn("Session rejected from #{@peer}: user=#{Sanitize.text(username)}: #{reason}")
+          return
+        end
         if refusal = AccountPolicy.refusal(user_info, command, @config.nologin_path)
           ready = Messages.write_session_ready(false, refusal)
           DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
@@ -174,7 +180,12 @@ module AgeSh
         # Keystrokes are a few bytes at a time: buffered writes would sit in the
         # 8 KiB buffer and the shell would never see them.
         pty_io.sync = true
-        proxy(channel, transport, @socket, pty_io, master_fd, child_pid)
+        accounting = Utmp.session_start(slave_path, child_pid, username, @peer)
+        begin
+          proxy(channel, transport, @socket, pty_io, master_fd, child_pid)
+        ensure
+          Utmp.session_end(accounting)
+        end
       end
 
       # Command execution session: pipes + exec (no PTY).

@@ -62,6 +62,8 @@ module AgeSh
       getter? ipv6 : Bool
       # While this file exists, sessions for non-root accounts are refused.
       getter nologin_path : String
+      # Which accounts may log in at all (--allow-users and the like).
+      getter access : AccessPolicy
 
       def initialize(
         @bind_address : String = "0.0.0.0",
@@ -82,6 +84,7 @@ module AgeSh
         @penalty_max_entries : Int32 = PENALTY_MAX_ENTRIES,
         @log_interval : Time::Span = LOG_INTERVAL,
         @penalize_loopback : Bool = false,
+        @access : AccessPolicy = AccessPolicy.new,
       )
       end
     end

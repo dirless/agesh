@@ -77,3 +77,25 @@ describe "the listening socket" do
     assert ipv4_reaches?(AgeSh::Server::Config.new("::", 0, ipv6: true))
   end
 end
+
+describe "agesh-server access options" do
+  it "allows everyone by default" do
+    refute AgeSh::Server::ArgParser.parse([] of String).access.restricts?
+    assert AgeSh::Server::ArgParser.parse([] of String).access.permit_root?
+  end
+
+  it "takes comma-separated and repeated lists" do
+    access = parse("--allow-users", "a,b", "--allow-users", "c", "--deny-users", "d",
+      "--allow-groups", "g", "--deny-groups", "h, i", "--no-root-login").access
+    assert_equal ["a", "b", "c"], access.allow_users
+    assert_equal ["d"], access.deny_users
+    assert_equal ["g"], access.allow_groups
+    assert_equal ["h", "i"], access.deny_groups
+    refute access.permit_root?
+  end
+
+  it "rejects a missing or empty list" do
+    assert_raises(AgeSh::UsageError) { parse("--allow-users") }
+    assert_raises(AgeSh::UsageError) { parse("--deny-groups", ",") }
+  end
+end

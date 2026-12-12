@@ -172,3 +172,17 @@ describe AgeSh::Client::ArgParser do
     end
   end
 end
+
+describe "agesh strict host keys" do
+  it "is off by default and on with the flag or the environment" do
+    ENV.delete("AGESH_STRICT_HOST_KEYS")
+    refute AgeSh::Client::ArgParser.parse(["example.com"]).strict_host_keys?
+    assert AgeSh::Client::ArgParser.parse(["--strict-host-keys", "example.com"]).strict_host_keys?
+    ENV["AGESH_STRICT_HOST_KEYS"] = "1"
+    begin
+      assert AgeSh::Client::ArgParser.parse(["example.com"]).strict_host_keys?
+    ensure
+      ENV.delete("AGESH_STRICT_HOST_KEYS")
+    end
+  end
+end

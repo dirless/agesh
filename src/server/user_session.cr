@@ -362,6 +362,10 @@ module AgeSh
         @pointer = @groups.to_unsafe
       end
 
+      def to_a : Array(LibC::GidT)
+        @groups.dup
+      end
+
       # nil when the list cannot be resolved; the caller then falls back to the
       # child's initgroups call.
       def self.resolve(user_info : UserInfo) : GroupList?

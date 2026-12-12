@@ -17,8 +17,68 @@
   end
 {% end %}
 
+require "system/group"
+
 module AgeSh
   module Server
+    # Which accounts the operator lets log in, as sshd's AllowUsers, AllowGroups,
+    # DenyUsers, DenyGroups and PermitRootLogin do. Deny lists win; when an allow
+    # list is set, the account has to match one of them. A group matches by the
+    # account's primary or any supplementary group, by name. Entries are exact
+    # names: there are no patterns.
+    struct AccessPolicy
+      REFUSAL = "Login refused: access denied by server policy"
+
+      getter allow_users : Array(String)
+      getter allow_groups : Array(String)
+      getter deny_users : Array(String)
+      getter deny_groups : Array(String)
+      getter? permit_root : Bool
+
+      def initialize(
+        @allow_users : Array(String) = [] of String,
+        @allow_groups : Array(String) = [] of String,
+        @deny_users : Array(String) = [] of String,
+        @deny_groups : Array(String) = [] of String,
+        @permit_root : Bool = true,
+      )
+      end
+
+      # Whether any rule is set, so a server without rules never resolves groups.
+      def restricts? : Bool
+        !(@allow_users.empty? && @allow_groups.empty? && @deny_users.empty? &&
+          @deny_groups.empty? && @permit_root)
+      end
+
+      # The reason for the server's log when `user_info` may not log in, or nil.
+      # `groups` is resolved lazily, and only when a group list needs it.
+      def denial(user_info : UserInfo, & : -> Array(String)) : String?
+        name = user_info.username
+        return "root login is disabled" if !@permit_root && user_info.uid == 0
+        return "user is in DenyUsers" if @deny_users.includes?(name)
+
+        groups = (@deny_groups.empty? && @allow_groups.empty?) ? [] of String : yield
+        if group = groups.find { |candidate| @deny_groups.includes?(candidate) }
+          return "group #{group} is in DenyGroups"
+        end
+        return if allowed?(name, groups)
+        "user is not in AllowUsers or AllowGroups"
+      end
+
+      private def allowed?(name : String, groups : Array(String)) : Bool
+        return true if @allow_users.empty? && @allow_groups.empty?
+        @allow_users.includes?(name) || groups.any? { |candidate| @allow_groups.includes?(candidate) }
+      end
+
+      # The names of the account's primary and supplementary groups. A group id
+      # without a name is skipped; an unresolvable list gives only the primary.
+      def self.group_names(user_info : UserInfo) : Array(String)
+        ids = UserSession::GroupList.resolve(user_info).try(&.to_a) || [user_info.gid]
+        ids << user_info.gid unless ids.includes?(user_info.gid)
+        ids.compact_map { |id| System::Group.find_by?(id: id.to_s).try(&.name) }
+      end
+    end
+
     # Whether an authenticated account may have a session at all. A command is
     # exec'd without the account's shell, so a shell that refuses logins has to
     # be honoured here. Runs in the server, before anything is forked.

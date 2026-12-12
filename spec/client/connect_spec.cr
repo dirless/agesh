@@ -98,6 +98,37 @@ describe AgeSh::Client::Connect do
       end
     end
 
+    it "refuses an unknown host in strict mode, shows the key and pins nothing" do
+      host_key = connection_host_key
+
+      with_connection_known_hosts do |path|
+        known_hosts = AgeSh::Client::KnownHosts.new(path)
+        with_connection(host_key) do |io, _results|
+          error = assert_raises(AgeSh::Error) do
+            AgeSh::Client::Connect.establish(io, "example.com", 2202, known_hosts, IO::Memory.new, strict: true)
+          end
+          message = error.message.to_s
+          assert_includes message, AgeSh::Handshake.host_key_string(host_key.public_bytes)
+          assert_includes message, "example.com:2202"
+          assert_includes message, path
+        end
+        assert_nil known_hosts.lookup("example.com", 2202)
+      end
+    end
+
+    it "accepts a pinned host in strict mode" do
+      host_key = connection_host_key
+
+      with_connection_known_hosts do |path|
+        known_hosts = AgeSh::Client::KnownHosts.new(path)
+        known_hosts.record("example.com", 2202, AgeSh::Handshake.host_key_string(host_key.public_bytes))
+        with_connection(host_key) do |io, results|
+          AgeSh::Client::Connect.establish(io, "example.com", 2202, known_hosts, IO::Memory.new, strict: true)
+          connection_server_result(results)
+        end
+      end
+    end
+
     it "keeps control characters out of the first-contact warning" do
       host_key = connection_host_key
 

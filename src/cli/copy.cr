@@ -101,6 +101,7 @@ module AgeSh
         LibC.exit(1)
       end
       host, port, username, identity = parse_tunnel_args(flags)
+      strict = strict_host_keys?(flags)
       ident = Client::Identity.load_or_exit(File.expand_path(identity))
 
       socket : TCPSocket? = nil
@@ -117,7 +118,7 @@ module AgeSh
           # Phase 1: Handshake, with the server's host key pinned in known_hosts.
           # A host key that changed aborts here, before any credentials are sent.
           known_hosts = Client::KnownHosts.new(Client::KnownHosts.default_path)
-          session, transcript = Client::Connect.establish(socket, host, port, known_hosts)
+          session, transcript = Client::Connect.establish(socket, host, port, known_hosts, strict: strict)
 
           # Phase 2: Authenticate
           Authentication.client(session, socket, transcript, username,
@@ -174,6 +175,7 @@ module AgeSh
       # would create or overwrite "/tmp/a\ b\;c" instead of the file asked for.
       rsh_words = [age_cp_path, "-l", username, "-p", options.port.to_s, "-i", options.identity]
       rsh_words << "--debug" if debug
+      rsh_words << "--strict-host-keys" if options.strict?
       rsync_argv = ["rsync", "-az", "--protect-args"]
       rsync_argv.concat(rsync_flags)
       rsync_argv << "--rsh=#{rsh_words.map { |word| rsh_quote(word) }.join(' ')}"
@@ -211,11 +213,13 @@ module AgeSh
       property port : Int32
       property identity : String
       property? progress : Bool
+      property? strict : Bool
       getter positional : Array(String)
       getter rsync_flags : Array(String)
 
       def initialize(@username, @port, @identity)
         @progress = false
+        @strict = false
         @positional = [] of String
         @rsync_flags = [] of String
       end
@@ -250,6 +254,8 @@ module AgeSh
       when "-i"
         index += 1
         options.identity = Args.require_value(arg, args[index]?)
+      when "--strict-host-keys"
+        options.strict = true
       when "--progress"
         # age-cp convenience: a single overall, human-readable progress bar
         # (expands to rsync's --info=progress2 -h) so you don't have to know
@@ -511,6 +517,11 @@ module AgeSh
       {options.host, options.port, options.user, options.identity}
     end
 
+    # Whether the flags or the environment ask for strict host key checking.
+    def self.strict_host_keys?(flags : Array(String)) : Bool
+      flags.includes?("--strict-host-keys") || Client::Connect.strict_from_env?
+    end
+
     # Arguments for tunnel mode.
     private class TunnelOptions
       property user : String
@@ -608,6 +619,8 @@ module AgeSh
           -p, --port PORT    Server port (default: #{Constants::DEFAULT_PORT})
           -i, --identity     Identity file (default: ~/.age/identity)
           --progress         Show a transfer progress bar
+          --strict-host-keys Refuse a server whose host key is not pinned yet
+                             (also AGESH_STRICT_HOST_KEYS=1)
           --debug            Verbose connection logging
           -v, --version      Show version
           -h, --help         Show this help
