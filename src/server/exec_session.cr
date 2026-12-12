@@ -36,10 +36,12 @@ module AgeSh
       envp = child_env.to_unsafe
 
       # execve cannot search PATH and the child must stay LibC-only, so the
-      # program is resolved here against the environment the child will get.
+      # paths to try are built here. Nothing is stat'ed: the server may see
+      # files the user cannot, so only the child's execve decides.
       program = argv[0]
-      exec_path = resolve_path(program, child_env.path)
-      raise Error.new("#{program}: command not found") unless exec_path
+      candidates = exec_candidates(program, child_env.path)
+      exec_paths = candidates.map(&.to_unsafe)
+      failure = "agesh: #{Sanitize.text(program)}: command not found or not executable\n"
 
       # Build null-terminated C argv
       c_argv = argv.map(&.to_unsafe)
@@ -109,7 +111,14 @@ module AgeSh
         # execve, which turns `cmd | head` into EPIPE noise instead of a dead writer.
         LibC.signal(LibC::SIGPIPE, LibC::SIG_DFL)
 
-        LibC.execve(exec_path, c_argv_ptr, envp)
+        # Returns only on failure, so the next PATH entry is tried. Relative
+        # paths start from the home directory entered above.
+        index = 0
+        while index < exec_paths.size
+          LibC.execve(exec_paths.unsafe_fetch(index), c_argv_ptr, envp)
+          index += 1
+        end
+        LibC.write(2, failure.to_unsafe, failure.bytesize)
         LibC._exit(127)
       else
         # === PARENT PROCESS ===
@@ -133,47 +142,24 @@ module AgeSh
       LibC.close(fds[1])
     end
 
-    # Resolve a program name to an absolute path execve can use.
-    #
-    # A name containing a path separator is taken as a path and made absolute
-    # here: the child chdirs to the user's home before execve, so a path that
-    # only resolves in the server's cwd would exec a different file than the one
-    # that was checked. A bare name is looked up in each absolute directory of
-    # `path` and is never taken from the server's cwd. Returns nil when nothing
-    # is executable, so the caller reports one clear error instead of spawning a
-    # child that can only fail.
-    def self.resolve_path(program : String, path : String) : String?
-      if program.includes?('/')
-        return unless executable_file?(program)
-        return File.expand_path(program)
-      end
+    # The paths the child passes to execve, in order. A name containing a path
+    # separator is used exactly as given. A bare name is joined to each absolute
+    # directory of `path` and is never taken from the current directory.
+    def self.exec_candidates(program : String, path : String) : Array(String)
+      return [program] if program.includes?('/')
+      return [] of String if program.empty?
 
-      path.split(':').each do |dir|
-        next unless dir.starts_with?('/')
-        candidate = File.join(dir, program)
-        return candidate if executable_file?(candidate)
-      end
-      nil
+      path.split(':').select(&.starts_with?('/')).map { |dir| File.join(dir, program) }
     end
 
-    # Whether `command` names something the child could exec. The pre-check and
-    # the spawn must agree, so this is the same lookup `resolve_path` does: a
-    # name with a separator is taken as a path, a bare name is searched in the
-    # PATH the child will get.
+    # Whether the bare name `command` is in PATH. For the client's own programs
+    # only: the server must not look at files on a user's behalf. A file has to
+    # exist, be a regular file and carry at least one execute bit.
     def self.command_exists?(command : String, path : String? = nil) : Bool
-      !resolve_path(command, path || ENV["PATH"]? || UserSession::DEFAULT_PATH).nil?
-    end
-
-    # Check whether a command can run. The test is metadata based instead of
-    # `access(X_OK)` because it runs as the server, which is often root but may
-    # not be the user the command runs as: a program that is executable only for
-    # that user must not be rejected. A file has to exist, be a regular file and
-    # carry at least one execute bit.
-    private def self.executable_file?(path : String) : Bool
-      info = File.info?(path)
-      return false unless info
-      return false unless info.file?
-      (info.permissions.value & EXECUTE_BITS) != 0
+      exec_candidates(command, path || ENV["PATH"]? || UserSession::DEFAULT_PATH).any? do |candidate|
+        info = File.info?(candidate)
+        !info.nil? && info.file? && (info.permissions.value & EXECUTE_BITS) != 0
+      end
     end
   end
 end

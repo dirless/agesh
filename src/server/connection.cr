@@ -187,17 +187,6 @@ module AgeSh
           return
         end
 
-        # Check the program the argv actually names, before replying. The check
-        # runs as the server but the program runs as this user, so it only
-        # requires the file to exist and be executable for somebody.
-        cmd_name = argv[0]
-        unless ExecSession.command_exists?(cmd_name, env["PATH"]?)
-          ready = Messages.write_session_ready(false, "#{Sanitize.text(cmd_name)}: command not found")
-          channel.send_frame(Constants::TAG_DATA, ready)
-          Logger.info("Exec rejected: #{Sanitize.text(cmd_name)} not found for user=#{Sanitize.text(username)}")
-          return
-        end
-
         begin
           exec_result = ExecSession.spawn_with_pipes(argv, user_info, env)
         rescue ex
