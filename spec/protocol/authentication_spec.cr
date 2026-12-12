@@ -123,7 +123,7 @@ module AuthFlow
     material = Bytes.new(challenge.size + transcript.size)
     challenge.copy_to(material[0, challenge.size])
     transcript.copy_to(material[challenge.size, transcript.size])
-    Digest::SHA256.digest(material).to_slice.dup
+    Age::SHA256.digest(material)
   end
 end
 

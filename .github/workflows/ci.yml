@@ -26,6 +26,18 @@ jobs:
             crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings "$entry" -o /dev/null
           done
 
+      # Crystal's digest and openssl libraries link OpenSSL, which agesh does
+      # without; one stray require is enough to bring it back.
+      - name: No OpenSSL in any binary
+        run: |
+          for entry in src/cli/*.cr; do
+            crystal build "$entry" -o /tmp/bin
+            needed=$(readelf -d /tmp/bin | grep NEEDED)
+            if grep -E 'libcrypto|libssl' <<<"$needed"; then
+              echo "$entry links OpenSSL"; exit 1
+            fi
+          done
+
   spec:
     runs-on: ubuntu-latest
     strategy:
