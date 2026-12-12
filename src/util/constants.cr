@@ -1,7 +1,7 @@
 module AgeSh
   module Constants
     VERSION          = "0.5.0"
-    PROTOCOL_VERSION = 4_u8
+    PROTOCOL_VERSION = 5_u8
     DEFAULT_PORT     = 2202
 
     # Message types
@@ -50,10 +50,11 @@ module AgeSh
 
     # Domain separation prefixes for everything hashed or MACed by the
     # handshake and the authentication phase.
-    TRANSCRIPT_INFO    = "age-terminal.org/v4/transcript"
-    AUTH_PROOF_INFO    = "age-terminal.org/v4/auth-proof"
-    AUTH_CONFIRM_INFO  = "age-terminal.org/v4/auth-confirm"
-    HOST_MATERIAL_INFO = "age-terminal.org/v4/host-key-challenge"
+    TRANSCRIPT_INFO    = "age-terminal.org/v5/transcript"
+    AUTH_PROOF_INFO    = "age-terminal.org/v5/auth-proof"
+    AUTH_CONFIRM_INFO  = "age-terminal.org/v5/auth-confirm"
+    HOST_MATERIAL_INFO = "age-terminal.org/v5/host-key-challenge"
+    HOST_PROOF_INFO    = "age-terminal.org/v5/host-proof"
 
     # Paths. "~/" is what File.expand_path(..., home: true) expands; a path
     # without it would resolve against the current directory instead of $HOME.

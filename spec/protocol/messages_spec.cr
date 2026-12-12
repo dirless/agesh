@@ -84,10 +84,15 @@ describe AgeSh::Messages do
   end
 
   describe ".write_host_confirm / .read_host_confirm" do
-    it "round-trips the unwrapped material" do
-      material = Random::Secure.random_bytes(AgeSh::Constants::HOST_MATERIAL_SIZE)
-      message = AgeSh::Messages.write_host_confirm(material)
-      assert_equal material, AgeSh::Messages.read_host_confirm(message)
+    it "round-trips the host proof" do
+      proof = Random::Secure.random_bytes(AgeSh::Constants::KEY_SIZE)
+      message = AgeSh::Messages.write_host_confirm(proof)
+      assert_equal proof, AgeSh::Messages.read_host_confirm(message)
+    end
+
+    it "refuses a confirmation that is not exactly one proof long" do
+      message = AgeSh::Messages.write_host_confirm(Bytes.new(AgeSh::Constants::KEY_SIZE))
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_host_confirm(message[0, message.size - 1]) }
     end
   end
 

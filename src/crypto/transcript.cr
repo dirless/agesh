@@ -50,6 +50,17 @@ module AgeSh
         Age::HMAC.digest(wrap_secret, material(Constants::AUTH_PROOF_INFO, challenge, transcript))
       end
 
+      # HMAC-SHA256(wrap_secret, label || material): the server's answer to the
+      # host key challenge.
+      #
+      # The material is public, so echoing it would prove nothing. `wrap_secret`
+      # is known only to the client that made the wrap and to the holder of the
+      # host secret key.
+      def self.host_proof(wrap_secret : Bytes, material : Bytes) : Bytes
+        require_size!(wrap_secret, 32, "Wrap secret")
+        Age::HMAC.digest(wrap_secret, material(Constants::HOST_PROOF_INFO, material))
+      end
+
       # HMAC-SHA256(direction_key, label || transcript): the key confirmation a
       # peer sends once both sides have derived the transport keys, so the other
       # end knows the session keys match before trusting any session data. The

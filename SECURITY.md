@@ -45,7 +45,8 @@ Both ends are authenticated. The client proves possession of the AGE secret key
 with an HMAC keyed by the shared secret of an AGE wrap it must unwrap; the
 challenge itself is never sent in the clear. The server proves possession of its
 long-term host key (`~/.age/host_key`) by unwrapping a challenge the client wraps
-to it, and the client pins that key in `~/.age/known_hosts`. A relay that
+to it and answering with an HMAC keyed by the shared secret of that wrap, and the
+client pins that key in `~/.age/known_hosts`. A relay that
 splices two connections fails, because the transcript covers the protocol
 version, both ephemeral keys, the host key and a client nonce, and each leg has
 its own transcript.

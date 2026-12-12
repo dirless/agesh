@@ -98,6 +98,43 @@ describe AgeSh::Handshake do
     assert_includes error.message.to_s, "X25519"
   end
 
+  # An on-path attacker sees every value on the wire and can announce the pinned
+  # public key, but cannot unwrap the challenge, so the best it can do is MAC the
+  # public material under a key of its own.
+  it "refuses an impostor that does not hold the host secret key" do
+    with_temp_host_key do |host_key|
+      client_side, server_side = UNIXSocket.pair
+      outcomes = Channel(AgeSh::Handshake::ClientResult | Exception).new(1)
+      spawn do
+        io = DuplexIO.new(client_side, client_side)
+        outcomes.send(AgeSh::Handshake.client(io, host_key.public_bytes))
+      rescue ex
+        outcomes.send(ex)
+      end
+
+      begin
+        io = DuplexIO.new(server_side, server_side)
+        AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
+        client_pub, nonce = AgeSh::Messages.read_key_exchange(AgeSh::Framer.read_message(io))
+        _, server_pub = Age::X25519.generate_keypair
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_key(server_pub, host_key.public_bytes))
+        AgeSh::Framer.read_message(io)
+
+        material = AgeSh::Handshake.host_material(nonce, client_pub, server_pub, host_key.public_bytes)
+        guess = AgeSh::Crypto::Transcript.host_proof(Random::Secure.random_bytes(32), material)
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_confirm(guess))
+
+        outcome = outcomes.receive
+        flunk "the client accepted an impostor" unless outcome.is_a?(AgeSh::Error)
+        assert_includes outcome.message.to_s, "Host key confirmation"
+      ensure
+        client_side.close rescue nil
+        server_side.close rescue nil
+      end
+    end
+  end
+
   it "reports a low-order client key as a protocol error on the server" do
     with_temp_host_key do |host_key|
       client_side, server_side = UNIXSocket.pair

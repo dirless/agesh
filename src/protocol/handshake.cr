@@ -5,8 +5,9 @@ module AgeSh
   #
   # The ephemeral X25519 exchange alone is anonymous: whoever terminates it can
   # read everything sent afterwards. So the server also announces its long-term
-  # host key, and then has to prove it holds the matching secret by unwrapping a
-  # challenge that is addressed to that key and bound to this exact handshake.
+  # host key, and then has to prove it holds the matching secret: the client wraps
+  # a challenge to that key, bound to this exact handshake, and the server answers
+  # with a MAC keyed by the wrap's shared secret.
   # The client pins the host key (see `Client::KnownHosts`) and refuses a
   # connection whose host key changed.
   module Handshake
@@ -39,7 +40,7 @@ module AgeSh
       Age::Bech32.encode("age", public_bytes)
     end
 
-    # The value wrapped to the host key, and echoed back by the server:
+    # The value wrapped to the host key, and MACed back by the server:
     # label || client_nonce || client_ephemeral_pub || server_ephemeral_pub || host_pub.
     #
     # Naming both ephemeral keys is what defeats a relay: a server on a spliced
@@ -84,12 +85,12 @@ module AgeSh
       end
 
       material = host_material(nonce, ephem_pub, server_pub, host_pub)
-      wrap_ephem, wrapped = Crypto::AuthWrap.wrap(material, host_pub)
+      wrap_ephem, wrapped, wrap_secret = Crypto::AuthWrap.wrap_with_shared(material, host_pub)
       Framer.write_message(io, Messages.write_host_challenge(wrap_ephem, wrapped))
 
-      confirmation = Messages.read_host_confirm(Framer.read_message(io))
-      unless Age::ConstantTime.eq(confirmation, material)
-        raise Error.new("Host key confirmation failed: the server could not unwrap the challenge")
+      proof = Messages.read_host_confirm(Framer.read_message(io))
+      unless Age::ConstantTime.eq(proof, Crypto::Transcript.host_proof(wrap_secret, material))
+        raise Error.new("Host key confirmation failed: the server does not hold the host secret key")
       end
 
       shared_secret = shared_secret(ephem_priv, server_pub)
@@ -115,15 +116,15 @@ module AgeSh
 
       wrap_ephem, wrapped = Messages.read_host_challenge(Framer.read_message(io))
       expected = host_material(nonce, client_pub, ephem_pub, host_key.public_bytes)
-      opened = begin
-        Crypto::AuthWrap.unwrap(wrap_ephem, wrapped, host_key.secret_bytes, host_key.public_bytes)
+      opened, wrap_secret = begin
+        Crypto::AuthWrap.unwrap_with_shared(wrap_ephem, wrapped, host_key.secret_bytes, host_key.public_bytes)
       rescue ex : Error
         raise Error.new("Host key challenge could not be unwrapped: #{ex.message}")
       end
       unless Age::ConstantTime.eq(opened, expected)
         raise Error.new("Host key challenge is not bound to this handshake")
       end
-      Framer.write_message(io, Messages.write_host_confirm(opened))
+      Framer.write_message(io, Messages.write_host_confirm(Crypto::Transcript.host_proof(wrap_secret, expected)))
 
       shared_secret = shared_secret(ephem_priv, client_pub)
       transport_key = Crypto::SessionKey.derive(shared_secret, client_pub, ephem_pub)

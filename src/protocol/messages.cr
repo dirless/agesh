@@ -87,21 +87,23 @@ module AgeSh
       {data[1, Constants::KEY_SIZE], data[1 + Constants::KEY_SIZE, data.size - 1 - Constants::KEY_SIZE]}
     end
 
-    # Host key confirmation: [type=0x13][material]
+    # Host key confirmation: [type=0x13][proof: 32]
     #
-    # The server echoes back the material it unwrapped, which the client compares
-    # against what it wrapped.
-    def self.write_host_confirm(material : Bytes) : Bytes
-      msg = Bytes.new(1 + material.size)
+    # The proof is a MAC only the holder of the host secret key can compute (see
+    # `Crypto::Transcript.host_proof`).
+    def self.write_host_confirm(proof : Bytes) : Bytes
+      require_size!(proof, Constants::KEY_SIZE, "Host proof")
+      msg = Bytes.new(1 + Constants::KEY_SIZE)
       msg[0] = Constants::MSG_HOST_CONFIRM
-      material.copy_to(msg[1, material.size])
+      proof.copy_to(msg[1, Constants::KEY_SIZE])
       msg
     end
 
     def self.read_host_confirm(data : Bytes) : Bytes
-      raise Error.new("Host key confirmation is empty") if data.size < 2
+      expected = 1 + Constants::KEY_SIZE
+      raise Error.new("Host key confirmation must be #{expected} bytes, got #{data.size}") unless data.size == expected
       raise Error.new("Not a host key confirmation") unless data[0] == Constants::MSG_HOST_CONFIRM
-      data[1, data.size - 1]
+      data[1, Constants::KEY_SIZE]
     end
 
     # Auth request: [type=0x20][username: null-terminated][age_pubkey: null-terminated]
