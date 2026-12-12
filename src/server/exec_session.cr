@@ -99,6 +99,9 @@ module AgeSh
 
         UserSession.drop_privileges(user_info, groups)
         UserSession.apply_rlimits
+        # The umask is inherited verbatim from the server, which may be loose:
+        # set the same one a shell session gets.
+        LibC.umask(0o022)
         # A home directory the child cannot enter is fatal for the same reason as
         # in a shell session: a relative remote path would otherwise resolve
         # against the server's cwd, in the wrong place with the wrong permissions.

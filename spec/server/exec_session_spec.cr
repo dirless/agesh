@@ -53,6 +53,30 @@ describe AgeSh::ExecSession do
     end
   end
 
+  describe ".spawn_with_pipes umask" do
+    it "gives the command a 022 umask however loose the server's is" do
+      info = AgeSh::UserInfo.new("agesh-umask", LibC.getuid, LibC.getgid, "/", "/bin/sh")
+      previous = LibC.umask(0)
+      begin
+        child = AgeSh::ExecSession.spawn_with_pipes(["/bin/sh", "-c", "umask"], info)
+        stdin_io = IO::FileDescriptor.new(child.stdin_fd)
+        stdout_io = IO::FileDescriptor.new(child.stdout_fd)
+        stderr_io = IO::FileDescriptor.new(child.stderr_fd)
+        begin
+          stdin_io.close
+          stdout_io.read_timeout = 10.seconds
+          assert_equal "0022", stdout_io.gets_to_end.strip
+          AgeSh::UserSession.wait(child.child_pid)
+        ensure
+          stdout_io.close rescue nil
+          stderr_io.close rescue nil
+        end
+      ensure
+        LibC.umask(previous)
+      end
+    end
+  end
+
   describe ".resolve_path" do
     it "takes a path containing a separator as-is" do
       assert_equal "/bin/sh", AgeSh::ExecSession.resolve_path("/bin/sh", "/nonexistent")
