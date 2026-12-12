@@ -40,6 +40,102 @@ describe AgeSh::UserSession::Env do
     assert_includes AgeSh::UserSession.build_env(info, "xterm-256color").strings, "TERM=xterm-256color"
     assert_equal "xterm-256color", AgeSh::UserSession.build_env(info, "xterm-256color")["TERM"]?
   end
+end
+
+describe AgeSh::ExecSession do
+  describe ".spawn_with_pipes" do
+    it "refuses a user without a home directory instead of using the server's cwd" do
+      info = AgeSh::UserInfo.new("agesh-homeless", LibC.getuid, LibC.getgid, nil, "/bin/sh")
+
+      # The command exists, so the refusal is the missing home rather than the
+      # command lookup, and nothing is forked.
+      assert_raises(AgeSh::Error) { AgeSh::ExecSession.spawn_with_pipes(["/bin/sh"], info) }
+    end
+  end
+
+  describe ".spawn_with_pipes umask" do
+    it "gives the command a 022 umask however loose the server's is" do
+      info = AgeSh::UserInfo.new("agesh-umask", LibC.getuid, LibC.getgid, "/", "/bin/sh")
+      previous = LibC.umask(0)
+      begin
+        child = AgeSh::ExecSession.spawn_with_pipes(["/bin/sh", "-c", "umask"], info)
+        stdin_io = IO::FileDescriptor.new(child.stdin_fd)
+        stdout_io = IO::FileDescriptor.new(child.stdout_fd)
+        stderr_io = IO::FileDescriptor.new(child.stderr_fd)
+        begin
+          stdin_io.close
+          stdout_io.read_timeout = 10.seconds
+          assert_equal "0022", stdout_io.gets_to_end.strip
+          AgeSh::UserSession.wait(child.child_pid)
+        ensure
+          stdout_io.close rescue nil
+          stderr_io.close rescue nil
+        end
+      ensure
+        LibC.umask(previous)
+      end
+    end
+  end
+
+  describe ".exec_candidates" do
+    it "passes a path containing a separator through untouched" do
+      ["/bin/sh", "./tool", "../tool", "/nonexistent/tool"].each do |program|
+        assert_equal [program], AgeSh::ExecSession.exec_candidates(program, "/usr/bin")
+      end
+    end
+
+    it "joins a bare name to the absolute PATH entries only" do
+      assert_equal ["/a/tool", "/b/tool"], AgeSh::ExecSession.exec_candidates("tool", "/a:.::rel:/b")
+    end
+  end
+
+  describe ".command_exists?" do
+    it "wants a regular file with an execute bit" do
+      with_temp_dir do |dir|
+        Dir.mkdir_p(File.join(dir, "agesh-a-directory"))
+        File.write(File.join(dir, "agesh-plain"), "")
+        File.chmod(File.join(dir, "agesh-plain"), 0o644)
+
+        refute AgeSh::ExecSession.command_exists?("agesh-a-directory", dir)
+        refute AgeSh::ExecSession.command_exists?("agesh-plain", dir)
+        refute AgeSh::ExecSession.command_exists?("agesh-missing", dir)
+        assert AgeSh::ExecSession.command_exists?("sh", "#{dir}:/bin")
+      end
+    end
+  end
+
+  describe "program lookup in the child" do
+    it "runs a relative path from the user's home" do
+      with_temp_dir do |home|
+        write_script(File.join(home, "agesh-tool"), "echo home-copy")
+
+        code, output, _ = run_exec(["./agesh-tool"], home)
+        assert_equal 0, code
+        assert_equal "home-copy\n", output
+      end
+    end
+
+    it "answers 127 alike for a missing path, an unreachable one and a missing name" do
+      with_temp_dir do |dir|
+        secret = File.join(dir, "secret")
+        Dir.mkdir_p(secret)
+        write_script(File.join(secret, "present"), "exit 0")
+        File.chmod(secret, 0o000)
+        begin
+          programs = ["#{dir}/absent", "agesh-definitely-not-a-tool"]
+          # Root enters any directory, so only an ordinary user can see this one.
+          programs += ["#{secret}/present", "#{secret}/absent"] unless LibC.geteuid == 0
+          programs.each do |program|
+            code, _, errors = run_exec([program], dir)
+            assert_equal 127, code
+            assert_equal "agesh: #{program}: command not found or not executable\n", errors
+          end
+        ensure
+          File.chmod(secret, 0o700)
+        end
+      end
+    end
+  end
 
   # Needs a real privilege drop: run the specs as root, or under
   # `unshare --user --map-root-user --map-auto`.
@@ -98,115 +194,19 @@ private def write_script(path : String, body : String) : Nil
   File.chmod(path, 0o755)
 end
 
-describe AgeSh::ExecSession do
-  describe ".spawn_with_pipes" do
-    it "refuses a user without a home directory instead of using the server's cwd" do
-      info = AgeSh::UserInfo.new("agesh-homeless", LibC.getuid, LibC.getgid, nil, "/bin/sh")
-
-      # The command exists, so the refusal is the missing home rather than the
-      # command lookup, and nothing is forked.
-      assert_raises(AgeSh::Error) { AgeSh::ExecSession.spawn_with_pipes(["/bin/sh"], info) }
-    end
-  end
-
-  describe ".spawn_with_pipes umask" do
-    it "gives the command a 022 umask however loose the server's is" do
-      info = AgeSh::UserInfo.new("agesh-umask", LibC.getuid, LibC.getgid, "/", "/bin/sh")
-      previous = LibC.umask(0)
-      begin
-        child = AgeSh::ExecSession.spawn_with_pipes(["/bin/sh", "-c", "umask"], info)
-        stdin_io = IO::FileDescriptor.new(child.stdin_fd)
-        stdout_io = IO::FileDescriptor.new(child.stdout_fd)
-        stderr_io = IO::FileDescriptor.new(child.stderr_fd)
-        begin
-          stdin_io.close
-          stdout_io.read_timeout = 10.seconds
-          assert_equal "0022", stdout_io.gets_to_end.strip
-          AgeSh::UserSession.wait(child.child_pid)
-        ensure
-          stdout_io.close rescue nil
-          stderr_io.close rescue nil
-        end
-      ensure
-        LibC.umask(previous)
-      end
-    end
-  end
-
-  describe ".resolve_path" do
-    it "takes a path containing a separator as-is" do
-      assert_equal "/bin/sh", AgeSh::ExecSession.resolve_path("/bin/sh", "/nonexistent")
-    end
-
-    it "returns nil for a path that is not there" do
-      assert_nil AgeSh::ExecSession.resolve_path("./definitely-not-a-tool", "/usr/bin")
-      assert_nil AgeSh::ExecSession.resolve_path("/nonexistent/tool", "/usr/bin")
-    end
-
-    it "finds a bare name in the supplied PATH" do
-      with_temp_dir do |dir|
-        program = File.join(dir, "agesh-fake-command")
-        File.write(program, "#!/bin/sh\n")
-        File.chmod(program, 0o755)
-
-        assert_equal program, AgeSh::ExecSession.resolve_path("agesh-fake-command", "/usr/bin:#{dir}")
-        assert_equal program, AgeSh::ExecSession.resolve_path("agesh-fake-command", "#{dir}:/usr/bin")
-      end
-    end
-
-    it "makes a relative program absolute, since the child chdirs home first" do
-      with_temp_dir do |dir|
-        program = File.join(dir, "agesh-relative-command")
-        File.write(program, "#!/bin/sh\n")
-        File.chmod(program, 0o755)
-
-        relative = Path[program].relative_to(Dir.current).to_s
-        refute relative.starts_with?('/'), "#{relative.inspect} is not relative"
-        assert_equal program, AgeSh::ExecSession.resolve_path(relative, "/usr/bin")
-      end
-    end
-
-    it "skips a PATH entry that has no execute bit, like execvp does" do
-      with_temp_dir do |dir|
-        program = File.join(dir, "agesh-not-executable")
-        File.write(program, "#!/bin/sh\n")
-        File.chmod(program, 0o644)
-
-        assert_nil AgeSh::ExecSession.resolve_path("agesh-not-executable", dir)
-      end
-    end
-
-    it "keeps searching after a non-executable entry when a later one works" do
-      with_temp_dir do |dir|
-        blocked = File.join(dir, "blocked")
-        Dir.mkdir_p(blocked)
-        File.write(File.join(blocked, "agesh-twice"), "")
-        File.chmod(File.join(blocked, "agesh-twice"), 0o644)
-
-        good = File.join(dir, "good")
-        Dir.mkdir_p(good)
-        usable = File.join(good, "agesh-twice")
-        File.write(usable, "#!/bin/sh\n")
-        File.chmod(usable, 0o755)
-
-        assert_equal usable, AgeSh::ExecSession.resolve_path("agesh-twice", "#{blocked}:#{good}")
-      end
-    end
-
-    it "returns nil for a name missing from the supplied PATH" do
-      with_temp_dir do |dir|
-        assert_nil AgeSh::ExecSession.resolve_path("agesh-fake-command", "/usr/bin:#{dir}")
-      end
-    end
-
-    it "does not pick a directory or a relative PATH entry" do
-      with_temp_dir do |dir|
-        Dir.mkdir_p(File.join(dir, "agesh-a-directory"))
-
-        assert_nil AgeSh::ExecSession.resolve_path("agesh-a-directory", dir)
-        assert_nil AgeSh::ExecSession.resolve_path("agesh-a-directory", ".")
-      end
-    end
+private def run_exec(argv : Array(String), home : String) : {Int32, String, String}
+  info = AgeSh::UserInfo.new("agesh-exec", LibC.getuid, LibC.getgid, home, "/bin/sh")
+  child = AgeSh::ExecSession.spawn_with_pipes(argv, info)
+  IO::FileDescriptor.new(child.stdin_fd).close
+  stdout_io = IO::FileDescriptor.new(child.stdout_fd)
+  stderr_io = IO::FileDescriptor.new(child.stderr_fd)
+  begin
+    output = stdout_io.gets_to_end
+    errors = stderr_io.gets_to_end
+    {AgeSh::UserSession.exit_code(AgeSh::UserSession.wait(child.child_pid)), output, errors}
+  ensure
+    stdout_io.close
+    stderr_io.close
   end
 end
 
