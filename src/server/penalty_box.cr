@@ -1,0 +1,92 @@
+module AgeSh
+  module Server
+    # The key under which a source is counted: IPv4 by /32, IPv6 by /64 (a
+    # single subscriber holds a whole /64, so per-address counting is free for
+    # it), and an IPv4-mapped IPv6 address as the IPv4 address it stands for.
+    module SourceKey
+      def self.of(address : String) : String
+        v6 = uninitialized LibC::In6Addr
+        if LibC.inet_pton(LibC::AF_INET6, address, pointerof(v6).as(Void*)) == 1
+          bytes = pointerof(v6).as(UInt8*)
+          mapped = (0...10).all? { |i| bytes[i] == 0 } && bytes[10] == 0xff && bytes[11] == 0xff
+          return "#{bytes[12]}.#{bytes[13]}.#{bytes[14]}.#{bytes[15]}" if mapped
+          prefix = (0...8).map { |i| bytes[i].to_s(16).rjust(2, '0') }.join
+          return "#{prefix}/64"
+        end
+        address
+      end
+
+      def self.loopback?(address : String) : Bool
+        key = of(address)
+        key.starts_with?("127.") || key == "0000000000000000/64"
+      end
+    end
+
+    # Per-source penalties, after OpenSSH's PerSourcePenalties. A source that
+    # fails to authenticate is refused at accept for a while; each further
+    # offense doubles the wait, up to a cap. An offense is forgotten once the
+    # source has stayed quiet for `forget` after its penalty ended.
+    #
+    # The table is bounded by `max_entries`: expired entries go first, and when
+    # the table is still full a new source is simply not recorded (the box
+    # fails open rather than grow without limit or evict an active penalty).
+    class PenaltyBox
+      private class Entry
+        property offenses : Int32
+        property until : Time::Instant
+
+        def initialize(@offenses, @until)
+        end
+      end
+
+      def initialize(
+        @max_penalty : Time::Span = 10.minutes,
+        @forget : Time::Span = 10.minutes,
+        @max_entries : Int32 = 65536,
+        @clock : Proc(Time::Instant) = -> { Time.instant },
+      )
+        @entries = Hash(String, Entry).new
+        @mutex = Mutex.new
+      end
+
+      # Whether `source` (a SourceKey) is serving a penalty now.
+      def penalized?(source : String) : Bool
+        now = @clock.call
+        @mutex.synchronize do
+          entry = @entries[source]?
+          !entry.nil? && now < entry.until
+        end
+      end
+
+      # Records an offense: the penalty is `base` doubled once per earlier
+      # offense still remembered, capped at the maximum. Returns its length, or
+      # nil when the table is full and the source could not be recorded.
+      def penalize(source : String, base : Time::Span) : Time::Span?
+        now = @clock.call
+        @mutex.synchronize do
+          entry = @entries[source]?
+          entry = nil if entry && now >= entry.until + @forget
+          offenses = entry ? entry.offenses : 0
+
+          if entry.nil? && @entries.size >= @max_entries
+            @entries.reject! { |_, e| now >= e.until + @forget }
+            return if @entries.size >= @max_entries
+          end
+
+          duration = base
+          offenses.times do
+            duration *= 2
+            break if duration >= @max_penalty
+          end
+          duration = @max_penalty if duration > @max_penalty
+          @entries[source] = Entry.new(offenses + 1, now + duration)
+          duration
+        end
+      end
+
+      def size : Int32
+        @mutex.synchronize { @entries.size }
+      end
+    end
+  end
+end

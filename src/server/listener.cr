@@ -39,6 +39,7 @@ module AgeSh
         @config : Config,
         @host_key : HostKey::Key,
         @key_paths : Proc(String, {String, LibC::UidT}?)? = nil,
+        @clock : Proc(Time::Instant) = -> { Time.instant },
       )
         @limiter = ConnectionLimiter.new(@config.max_connections)
         @address_limiter = AddressLimiter.new(@config.max_connections_per_address)
@@ -49,6 +50,8 @@ module AgeSh
         # be a sleeper fiber per connection, which a peer that connects and drops
         # could accumulate at will: those sleepers outlived the connections and
         # kept them (and their sockets) reachable.
+        @penalties = PenaltyBox.new(@config.penalty_max, @config.penalty_forget, @config.penalty_max_entries, @clock)
+        @refusal_log = LogThrottle.new(@config.log_interval, clock: @clock)
         @watchdog = PreSessionWatchdog.new(@config.protocol_deadline)
       end
 
@@ -81,7 +84,13 @@ module AgeSh
       private def admit(client : TCPSocket) : Nil
         # The address is read first, so that a failure after it can name it.
         client_addr = client.remote_address
-        address = client_addr.address
+        raw_address = client_addr.address
+        address = SourceKey.of(raw_address)
+
+        if @penalties.penalized?(address)
+          refuse(client, client_addr, "penalized", "source #{address} is penalized after failed attempts")
+          return
+        end
 
         # Records are written whole, so Nagle only ever holds back a small
         # control record (a resize, an exit code) behind an unacknowledged one.
@@ -92,23 +101,20 @@ module AgeSh
         client.tcp_keepalive_count = KEEPALIVE_COUNT
 
         unless @limiter.try_acquire
-          Logger.warn("Refusing connection from #{client_addr}: #{@config.max_connections} connections already open")
-          client.close rescue nil
+          refuse(client, client_addr, "max", "#{@config.max_connections} connections already open")
           return
         end
 
         unless @address_limiter.try_acquire(address)
           @limiter.release
-          Logger.warn("Refusing connection from #{client_addr}: #{@config.max_connections_per_address} connections from #{address} already open")
-          client.close rescue nil
+          refuse(client, client_addr, "per-address", "#{@config.max_connections_per_address} connections from #{address} already open")
           return
         end
 
         unless preauth = PreAuthSlot.try_acquire(@preauth_limiter, @preauth_address_limiter, address)
           @address_limiter.release(address)
           @limiter.release
-          Logger.warn("Refusing connection from #{client_addr}: too many unauthenticated connections (limit #{@config.max_unauthenticated}, #{@config.max_unauthenticated_per_address} from #{address})")
-          client.close rescue nil
+          refuse(client, client_addr, "preauth", "too many unauthenticated connections (limit #{@config.max_unauthenticated}, #{@config.max_unauthenticated_per_address} from #{address})")
           return
         end
 
@@ -116,7 +122,7 @@ module AgeSh
         # this method's until then.
         begin
           Logger.info("New connection from #{client_addr}")
-          watch_connection(client, client_addr.to_s, address, preauth)
+          watch_connection(client, client_addr.to_s, address, preauth, exempt: !@config.penalize_loopback? && SourceKey.loopback?(raw_address))
         rescue ex
           preauth.release
           @address_limiter.release(address)
@@ -129,10 +135,37 @@ module AgeSh
         client.close rescue nil
       end
 
+      # Closes a refused client. The warning is rate-limited per reason, so a
+      # flood of refused connections costs one line per interval, with a count.
+      private def refuse(client : TCPSocket, client_addr : Socket::IPAddress, reason : String, detail : String) : Nil
+        if line = @refusal_log.line(reason, "Refusing connection from #{client_addr}: #{detail}")
+          Logger.warn(line)
+        end
+        client.close rescue nil
+      end
+
+      # A connection that ended without authenticating costs its source a
+      # penalty: the longer one if it ran into the read timeout or the
+      # deadline, the shorter one for any other failure (malformed messages, a
+      # bad proof, an unauthorized key, or a drop before finishing; a bare
+      # connect-and-close is not told apart, its first penalty is only the
+      # short one).
+      private def penalize(source : String, started : Time::Instant?) : Nil
+        elapsed = @clock.call - (started || @clock.call)
+        timed_out = elapsed >= {@config.protocol_timeout, @config.protocol_deadline}.min
+        base = timed_out ? @config.penalty_timeout : @config.penalty_auth_failure
+        return unless base > Time::Span.zero
+        if duration = @penalties.penalize(source, base)
+          Logger.info("Penalizing #{source} for #{duration.total_seconds.to_i}s")
+        end
+      end
+
       # Runs one connection in its own fiber, with the pre-session deadline.
-      private def watch_connection(client : TCPSocket, label : String, address : String, preauth : PreAuthSlot) : Nil
+      private def watch_connection(client : TCPSocket, label : String, address : String, preauth : PreAuthSlot, exempt : Bool = false) : Nil
         spawn do
-          conn = Connection.new(client, @config, @host_key, @key_paths, -> { preauth.release }, peer: label)
+          authenticated = false
+          started = @clock.call
+          conn = Connection.new(client, @config, @host_key, @key_paths, -> { authenticated = true; preauth.release }, peer: label)
 
           # A peer that stops talking mid-handshake would otherwise hold a fiber
           # and an fd for as long as it likes; the connection clears this once
@@ -146,8 +179,10 @@ module AgeSh
 
           conn.run
           Logger.info("Connection closed from #{label}")
+          penalize(address, started) unless authenticated || exempt
         rescue ex
           Logger.error("Connection handler error from #{label}: #{Sanitize.text(ex.message || "")}")
+          penalize(address, started) unless authenticated || exempt
           client.close rescue nil
         ensure
           # Deregistering here is what keeps the watchdog's list bounded by the

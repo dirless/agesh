@@ -18,6 +18,10 @@ module AgeSh
     MAX_FILE_BYTES = 64 * 1024
     MAX_LINE_BYTES = 1024
 
+    # A peer with a throwaway key can make the server open and refuse a path as
+    # often as it likes, so each path's refusal is logged once a minute.
+    REFUSAL_LOG = Server::LogThrottle.new(60.seconds)
+
     # Whether `pubkey_str` is authorized by the file at `path` for the account
     # whose uid is `target_uid`, which is the account the session would run as.
     # A missing or unreadable file authorizes nobody, and neither does one that
@@ -29,7 +33,9 @@ module AgeSh
     # written in either case.
     def self.authorized?(path : String, pubkey_str : String, target_uid : LibC::UidT) : Bool
       contents, reason = read_trusted(path, target_uid)
-      Logger.error("Refusing #{path}: #{reason}") if reason
+      if reason && (message = REFUSAL_LOG.line(path, "Refusing #{path}: #{reason}"))
+        Logger.error(message)
+      end
       return false unless contents
 
       expected = decode_public_key(pubkey_str)

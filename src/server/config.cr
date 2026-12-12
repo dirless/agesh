@@ -28,6 +28,26 @@ module AgeSh
       # cap above; an honest client only occupies a slot while it authenticates.
       MAX_UNAUTHENTICATED_PER_ADDRESS = 3
 
+      # Per-source penalties (see PenaltyBox): the first penalty for a failed
+      # authentication and for a connection that timed out, doubling per
+      # repeat up to the cap; how long a quiet source is remembered; the table
+      # size; and the interval of rate-limited refusal log lines.
+      PENALTY_AUTH_FAILURE = 5.seconds
+      PENALTY_TIMEOUT      = 30.seconds
+      PENALTY_MAX          = 10.minutes
+      PENALTY_FORGET       = 10.minutes
+      PENALTY_MAX_ENTRIES  = 65536
+      LOG_INTERVAL         = 60.seconds
+
+      getter penalty_auth_failure : Time::Span
+      getter penalty_timeout : Time::Span
+      getter penalty_max : Time::Span
+      getter penalty_forget : Time::Span
+      getter penalty_max_entries : Int32
+      getter log_interval : Time::Span
+      # Loopback sources are exempt from penalties unless this is set.
+      getter? penalize_loopback : Bool
+
       getter bind_address : String
       getter port : Int32
       getter protocol_timeout : Time::Span
@@ -55,6 +75,13 @@ module AgeSh
         @max_unauthenticated_per_address : Int32 = MAX_UNAUTHENTICATED_PER_ADDRESS,
         @ipv6 : Bool = false,
         @nologin_path : String = AccountPolicy::NOLOGIN_PATH,
+        @penalty_auth_failure : Time::Span = PENALTY_AUTH_FAILURE,
+        @penalty_timeout : Time::Span = PENALTY_TIMEOUT,
+        @penalty_max : Time::Span = PENALTY_MAX,
+        @penalty_forget : Time::Span = PENALTY_FORGET,
+        @penalty_max_entries : Int32 = PENALTY_MAX_ENTRIES,
+        @log_interval : Time::Span = LOG_INTERVAL,
+        @penalize_loopback : Bool = false,
       )
       end
     end

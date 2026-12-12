@@ -156,3 +156,64 @@ describe AgeSh::Server::Listener do
     end
   end
 end
+
+# Whether the server closes a new connection at once, as it does a penalized one.
+private def refused_at_accept?(port : Int32) : Bool
+  client = TCPSocket.new("127.0.0.1", port)
+  client.read_timeout = 300.milliseconds
+  client.read(Bytes.new(1)) == 0
+rescue IO::TimeoutError
+  false
+rescue IO::Error
+  true
+ensure
+  client.try &.close rescue nil
+end
+
+describe "AgeSh::Server::Listener penalties" do
+  def penalty_listener(config)
+    server = TCPServer.new("127.0.0.1", 0)
+    listener = AgeSh::Server::Listener.new(server, config, listener_host_key)
+    spawn { listener.run }
+    {server, server.local_address.port}
+  end
+
+  it "refuses a source after a failed handshake" do
+    config = AgeSh::Server::Config.new(penalize_loopback: true, penalty_auth_failure: 10.seconds)
+    server, port = penalty_listener(config)
+    begin
+      refused_at_accept?(port).must_equal false
+      assert_served(port) # a malformed hello, so an offense
+      sleep 100.milliseconds
+      refused_at_accept?(port).must_equal true
+    ensure
+      server.close
+    end
+  end
+
+  it "penalizes a connection that times out without authenticating" do
+    config = AgeSh::Server::Config.new(
+      penalize_loopback: true, protocol_timeout: 100.milliseconds,
+      penalty_auth_failure: Time::Span.zero, penalty_timeout: 10.seconds)
+    server, port = penalty_listener(config)
+    begin
+      idle = TCPSocket.new("127.0.0.1", port)
+      sleep 400.milliseconds
+      refused_at_accept?(port).must_equal true
+      idle.close
+    ensure
+      server.close
+    end
+  end
+
+  it "does not penalize loopback by default" do
+    server, port = penalty_listener(AgeSh::Server::Config.new)
+    begin
+      assert_served(port)
+      sleep 100.milliseconds
+      refused_at_accept?(port).must_equal false
+    ensure
+      server.close
+    end
+  end
+end
