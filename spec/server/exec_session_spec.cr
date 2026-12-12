@@ -3,12 +3,12 @@ require "../support/minitest_helper"
 describe AgeSh::UserSession::Env do
   it "keeps the C strings alive behind the pointer array" do
     info = AgeSh::UserInfo.new("age", 1000, 1000, "/home/age", "/bin/sh")
-    env = AgeSh::UserSession.build_env(info, "xterm", {"EXTRA" => "value"})
+    env = AgeSh::UserSession.build_env(info, "xterm", {"LC_ALL" => "value"})
 
     assert_includes env.strings, "TERM=xterm"
     assert_includes env.strings, "HOME=/home/age"
     assert_includes env.strings, "USER=age"
-    assert_includes env.strings, "EXTRA=value"
+    assert_includes env.strings, "LC_ALL=value"
     assert_equal env.strings.size + 1, env.pointers.size
     assert env.pointers.last.null?
 

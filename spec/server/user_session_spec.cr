@@ -146,11 +146,70 @@ describe AgeSh::UserSession do
       assert_equal "truecolor", env["COLORTERM"]?
     end
 
-    it "refuses a client key that would forge an entry of its own" do
-      refute AgeSh::UserSession.client_env_key?("LD_PRELOAD")
-      refute AgeSh::UserSession.client_env_key?("PATH=extra")
-      refute AgeSh::UserSession.client_env_key?("")
-      assert AgeSh::UserSession.client_env_key?("TERM")
+    it "does not forward interpreter and shell option variables" do
+      info = AgeSh::UserInfo.new("age", 1000, 1000, "/home/age", "/bin/sh")
+      hooks = {
+        "SHELLOPTS"  => "xtrace",
+        "PS4"        => "x",
+        "PERL5OPT"   => "x",
+        "PERL5LIB"   => "x",
+        "PYTHONPATH" => "x",
+      }
+      env = AgeSh::UserSession.build_env(info, "xterm", hooks)
+
+      hooks.each_key { |key| assert_nil env[key]?, key }
+    end
+
+    it "forwards locale and time zone settings" do
+      info = AgeSh::UserInfo.new("age", 1000, 1000, "/home/age", "/bin/sh")
+      settings = {
+        "LANG"        => "sr_RS.UTF-8@latin",
+        "LC_ALL"      => "C",
+        "LC_MESSAGES" => "el_GR.UTF-8",
+        "TZ"          => "Europe/Athens",
+      }
+      env = AgeSh::UserSession.build_env(info, "xterm", settings)
+
+      settings.each { |key, value| assert_equal value, env[key]? }
+    end
+
+    it "accepts the usual forms of TZ" do
+      ["UTC", ":Europe/Athens", "Etc/GMT+3", "<+03>-3", "EET-2EEST,M3.5.0/3,M10.5.0/4"].each do |zone|
+        assert AgeSh::UserSession.client_env_value?("TZ", zone), zone
+      end
+    end
+
+    it "refuses a TZ that points outside the zone database" do
+      ["", "/etc/passwd", ":/etc/passwd", "../../etc/passwd", "Europe/../../x", ":", "UTC\n", "UTC\0"].each do |zone|
+        refute AgeSh::UserSession.client_env_value?("TZ", zone), zone.inspect
+      end
+    end
+
+    it "refuses terminal and locale values that are not plain names" do
+      ["TERM", "COLORTERM", "LANG", "LC_ALL"].each do |key|
+        ["", "/tmp/x", "a/b", "..", "a b", "x\n", "x\0", "a" * 65, String.new(Bytes[0x61, 0xff])].each do |value|
+          refute AgeSh::UserSession.client_env_value?(key, value), "#{key}=#{value.inspect}"
+        end
+      end
+    end
+
+    it "falls back to a dumb terminal when the requested type is refused" do
+      info = AgeSh::UserInfo.new("age", 1000, 1000, "/home/age", "/bin/sh")
+
+      ["", "../x", "/tmp/x"].each do |term_type|
+        assert_equal "dumb", AgeSh::UserSession.build_env(info, term_type)["TERM"]?
+      end
+      env = AgeSh::UserSession.build_env(info, "xterm", {"TERM" => "/tmp/x"})
+      assert_equal "xterm", env["TERM"]?
+    end
+
+    it "allows only the listed keys" do
+      ["TERM", "COLORTERM", "LANG", "LC_CTYPE", "TZ"].each do |key|
+        assert AgeSh::UserSession.client_env_key?(key), key
+      end
+      ["", "PATH", "PATH=extra", "LC_", "LC_ALL=x", "LC_ALL\n", "LANGUAGE", "TERMINFO", "LD_PRELOAD"].each do |key|
+        refute AgeSh::UserSession.client_env_key?(key), key.inspect
+      end
     end
   end
 end
