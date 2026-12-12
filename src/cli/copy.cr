@@ -189,10 +189,11 @@ module AgeSh
     end
 
     # Quotes one word of the --rsh value. rsync splits that value into words
-    # with shell-like rules, so a path containing a space has to be quoted or
-    # it arrives at rsync as two words. A single quote is written as '\''.
+    # itself, not with a shell, so a path containing a space has to be quoted or
+    # it arrives at rsync as two words. Inside quotes rsync reads a doubled
+    # quote as one literal quote and gives backslashes no special meaning.
     def self.rsh_quote(word : String) : String
-      "'#{word.gsub('\'', "'\\''")}'"
+      "'#{word.gsub('\'', "''")}'"
     end
 
     # Puts an IPv6 literal back in brackets so it is unambiguous in the

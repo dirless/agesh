@@ -179,8 +179,8 @@ describe AgeSh::CopyCLI do
       assert_equal "'/home/a b/age-cp'", AgeSh::CopyCLI.rsh_quote("/home/a b/age-cp")
     end
 
-    it "escapes an embedded single quote" do
-      assert_equal "'/home/o'\\''brien/age-cp'", AgeSh::CopyCLI.rsh_quote("/home/o'brien/age-cp")
+    it "doubles an embedded single quote, as rsync expects" do
+      assert_equal "'/home/o''brien/age-cp'", AgeSh::CopyCLI.rsh_quote("/home/o'brien/age-cp")
     end
   end
 
