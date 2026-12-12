@@ -54,7 +54,8 @@ its own transcript.
 Known limitation: pinning is trust-on-first-use. The very first connection to a
 server, made over a network an attacker fully controls, can be answered by that
 attacker, who then becomes the pinned key. Compare the host key out of band
-(`agesh-server` prints it at startup) if first contact is not trusted.
+(`agesh-server` prints it at startup and the client prints it when it pins it) if
+first contact is not trusted.
 
 ## Which accounts get a session
 

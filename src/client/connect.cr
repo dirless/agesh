@@ -4,6 +4,9 @@ module AgeSh
     # copy tool: handshake, host key pinning, and the transcript both sides
     # authenticate over.
     module Connect
+      # Longer than `Sanitize::MAX_LENGTH`, so that a long path is not clipped.
+      LOG_LIMIT = 4096
+
       # Runs the handshake, refuses a host key that does not match the pin, and
       # records the key on first contact. Returns the transport session and the
       # transcript authentication is bound to.
@@ -18,12 +21,21 @@ module AgeSh
         result = Handshake.client(io, expected)
 
         unless result.host_key_known?
-          known_hosts.record(host, port, Handshake.host_key_string(result.host_pub))
-          log.puts "Warning: permanently added the host key for #{host}:#{port} to #{known_hosts.path}"
+          key = Handshake.host_key_string(result.host_pub)
+          known_hosts.record(host, port, key)
+          log_first_contact(log, "#{host}:#{port}", known_hosts.path, key)
         end
 
         transcript = Crypto::Transcript.digest(result.client_pub, result.server_pub, result.host_pub, result.nonce)
         {result.transport, transcript}
+      end
+
+      # The key is printed so that it can be compared with the one the server
+      # prints at startup. The host and path come from the command line or the
+      # environment, so nothing is printed with its control characters.
+      private def self.log_first_contact(log : IO, server : String, path : String, key : String) : Nil
+        log.puts "Warning: permanently added the host key for #{Sanitize.text(server, LOG_LIMIT)} " \
+                 "to #{Sanitize.text(path, LOG_LIMIT)}: #{Sanitize.text(key, LOG_LIMIT)}"
       end
 
       # The pinned host key for this server, as raw X25519 bytes, or nil when the

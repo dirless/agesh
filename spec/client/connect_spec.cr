@@ -94,6 +94,24 @@ describe AgeSh::Client::Connect do
 
         assert_includes log.to_s, "Warning: permanently added the host key for example.com:2202"
         assert_includes log.to_s, path
+        assert_includes log.to_s, AgeSh::Handshake.host_key_string(host_key.public_bytes)
+      end
+    end
+
+    it "keeps control characters out of the first-contact warning" do
+      host_key = connection_host_key
+
+      with_connection_known_hosts do |path|
+        known_hosts = AgeSh::Client::KnownHosts.new(path)
+        log = IO::Memory.new
+
+        with_connection(host_key) do |io, results|
+          AgeSh::Client::Connect.establish(io, "evil\e[2J.example", 2202, known_hosts, log)
+          connection_server_result(results)
+        end
+
+        assert_includes log.to_s, "evil?[2J.example:2202"
+        refute_includes log.to_s, "\e"
       end
     end
 
