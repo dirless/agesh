@@ -12,8 +12,11 @@ module AgeSh
       getter stdin_fd : Int32  # write end — write data here to send to child's stdin
       getter stdout_fd : Int32 # read end — read from here to get child's stdout
       getter stderr_fd : Int32 # read end — read from here to get child's stderr
+      # For signalling what the child started; the owner closes it.
+      getter group : Server::ProcessGroup
 
       def initialize(@child_pid : Int32, @stdin_fd : Int32, @stdout_fd : Int32, @stderr_fd : Int32)
+        @group = Server::ProcessGroup.new(@child_pid)
       end
     end
 
@@ -119,8 +122,11 @@ module AgeSh
         LibC.close(stdout_fds[1]) # close write end of stdout pipe
         LibC.close(stderr_fds[1]) # close write end of stderr pipe
 
+        # Built before the log line: writing it may yield, and the child must
+        # not have been reaped when its pidfd is opened.
+        result = ExecResult.new(pid, stdin_fds[1], stdout_fds[0], stderr_fds[0])
         Logger.debug("Exec spawned: pid=#{pid} cmd=#{Sanitize.text(argv.join(' '))}")
-        ExecResult.new(pid, stdin_fds[1], stdout_fds[0], stderr_fds[0])
+        result
       end
     end
 

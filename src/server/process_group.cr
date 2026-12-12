@@ -1,0 +1,67 @@
+module AgeSh
+  module Server
+    # The process group of a session child, signallable after the child has
+    # been reaped.
+    #
+    # Crystal's SIGCHLD handler reaps every child as soon as it exits, so the
+    # group cannot be signalled "before the reap". A number would not do
+    # afterwards: once the group is empty it can be given to somebody else. A
+    # pidfd refers to the process itself, never to a later owner of its number,
+    # and Linux 6.9 can signal the group that process led through it.
+    #
+    # Where that is not available the signal falls back to
+    # `ExecTeardown.signal_group`, which only reaches the group while the
+    # leader is still there, so background processes of an exited leader are
+    # left running.
+    class ProcessGroup
+      # The numbers are the same on every Linux architecture Crystal supports.
+      SYS_PIDFD_SEND_SIGNAL = 424
+      SYS_PIDFD_OPEN        = 434
+      SIGNAL_PROCESS_GROUP  = 1_u32 << 2
+
+      getter pid : Int32
+
+      # Must be called straight after the fork, before anything that yields:
+      # until then the child cannot have been reaped, so the pid is still its.
+      def initialize(@pid : Int32)
+        @fd = -1
+        {% if flag?(:linux) %}
+          @fd = LibC.syscall(LibC::Long.new(SYS_PIDFD_OPEN), @pid, 0_u32).to_i32 if @pid > 0
+        {% end %}
+      end
+
+      # Whether this kernel can signal a group through a pidfd.
+      def self.supported? : Bool
+        group = new(Process.pid.to_i32)
+        # Signal 0 delivers nothing. ESRCH means the flag was understood but
+        # this process does not lead a group.
+        result = group.send_signal(0)
+        group.close
+        result == 0 || result == Errno::ESRCH.value
+      end
+
+      def signal(signal : Int32) : Nil
+        result = send_signal(signal)
+        return unless result == Errno::EINVAL.value || result == Errno::ENOSYS.value || result == Errno::EBADF.value
+        ExecTeardown.signal_group(@pid, signal)
+      end
+
+      def close : Nil
+        LibC.close(@fd) if @fd >= 0
+        @fd = -1
+      end
+
+      # 0 on success, otherwise the errno.
+      protected def send_signal(signal : Int32) : Int32
+        {% if flag?(:linux) %}
+          return Errno::EBADF.value if @fd < 0
+          result = LibC.syscall(LibC::Long.new(SYS_PIDFD_SEND_SIGNAL), @fd, signal,
+            Pointer(Void).null, SIGNAL_PROCESS_GROUP)
+          result == 0 ? 0 : Errno.value.value
+        {% else %}
+          Errno::ENOSYS.value
+        {% end %}
+      end
+    end
+  end
+end

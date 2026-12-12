@@ -218,7 +218,8 @@ module AgeSh
           LibC.close(exec_result.stdin_fd) rescue nil
           LibC.close(exec_result.stdout_fd) rescue nil
           LibC.close(exec_result.stderr_fd) rescue nil
-          ExecTeardown.terminate_child(exec_result.child_pid, TEARDOWN_GRACE)
+          ExecTeardown.terminate_child(exec_result.child_pid, TEARDOWN_GRACE, exec_result.group)
+          exec_result.group.close
           Logger.info("Exec aborted before it started: user=#{Sanitize.text(username)} pid=#{exec_result.child_pid}")
           return
         end
@@ -361,7 +362,8 @@ module AgeSh
         end
 
         status = ExecTeardown.await_exec_end(
-          done, exited, exec_result.child_pid, grace: TEARDOWN_GRACE, disconnected: disconnected
+          done, exited, exec_result.child_pid, grace: TEARDOWN_GRACE, disconnected: disconnected,
+          group: exec_result.group
         )
         Logger.debug("Exec proxy loop ended")
       ensure
@@ -372,6 +374,7 @@ module AgeSh
         stdout_io.try(&.close) rescue nil
         stderr_io.try(&.close) rescue nil
         stdin_io.try(&.close) rescue nil
+        exec_result.group.close
         report_exit_code(status, send_locked)
       end
 

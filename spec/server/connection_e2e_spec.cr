@@ -185,6 +185,54 @@ describe "a client that disconnects while the child is not reading" do
   end
 end
 
+# Whether `pid` is still running: a zombie waiting for init does not count.
+private def running?(pid : Int32) : Bool
+  File.read("/proc/#{pid}/stat").rpartition(") ")[2][0] != 'Z'
+rescue File::Error | IO::Error
+  false
+end
+
+# Runs `script` with $1 naming a file, waits for the session to end, and yields
+# the pid the script wrote there: a background process this spec started.
+private def with_background_process(script : String, &block : Int32 ->) : Nil
+  pid_file = File.tempname("agesh-e2e-pid")
+  pid = nil
+  begin
+    with_e2e_session(["sh", "-c", script, "sh", pid_file]) do |session|
+      dst = Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE)
+      while record = session.reader.next(dst)
+        break if record[0] == AgeSh::Constants::TAG_EXIT_CODE
+      end
+      pid = File.read(pid_file).strip.to_i
+    end
+    pid.try { |started| block.call(started) }
+  ensure
+    pid.try { |started| LibC.kill(started, LibC::SIGKILL) if running?(started) }
+    File.delete?(pid_file)
+  end
+end
+
+describe "background processes of an exec session" do
+  it "are terminated when they hold the output open after the command exits" do
+    skip "needs Linux 6.9" unless AgeSh::Server::ProcessGroup.supported?
+
+    with_background_process(%(sleep 30 & echo $! > "$1")) do |pid|
+      deadline = Time.instant + 2.seconds
+      while running?(pid) && Time.instant < deadline
+        sleep 10.milliseconds
+      end
+      refute running?(pid), "the background process survived the session"
+    end
+  end
+
+  it "are left alone when they detached from the output" do
+    script = %(sleep 30 >/dev/null 2>&1 </dev/null & echo $! > "$1")
+    with_background_process(script) do |pid|
+      assert running?(pid), "a detached background process was killed"
+    end
+  end
+end
+
 describe "exec session over a real TCP connection" do
   it "reports the exit status when the client ends the session itself" do
     with_e2e_session(["false"]) do |session|

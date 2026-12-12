@@ -27,6 +27,7 @@ module AgeSh
         pumps : Int32 = 2,
         grace : Time::Span = DEFAULT_GRACE,
         disconnected : Channel(Nil)? = nil,
+        group : ProcessGroup? = nil,
       ) : Int32?
         status : Int32? = nil
         child_exited = false
@@ -40,14 +41,14 @@ module AgeSh
             child_exited = true
             status = result
           when gone.receive
-            return abandon_after_disconnect(done, exited, child_pid, pumps, grace)
+            return abandon_after_disconnect(done, exited, child_pid, pumps, grace, group)
           end
         end
 
         if pumps > 0
-          drain_pumps(done, pumps, child_pid, grace)
+          drain_pumps(done, pumps, child_pid, grace, group)
         elsif !child_exited
-          status = await_child_exit(exited, child_pid, grace)
+          status = await_child_exit(exited, child_pid, grace, group)
         end
 
         status
@@ -64,13 +65,14 @@ module AgeSh
         child_pid : Int32,
         pumps : Int32,
         grace : Time::Span = DEFAULT_GRACE,
+        group : ProcessGroup? = nil,
       ) : Int32?
         remaining = pumps
         child_exited = false
         kill_stage = 0
 
         Logger.debug("Client disconnected, sending SIGTERM to exec child group #{child_pid}")
-        signal_group(child_pid, LibC::SIGTERM)
+        signal(child_pid, LibC::SIGTERM, group)
 
         while remaining > 0 || !child_exited
           select
@@ -82,7 +84,7 @@ module AgeSh
             kill_stage += 1
             if kill_stage == 1
               Logger.debug("Exec session for pid=#{child_pid} survived SIGTERM, sending SIGKILL")
-              signal_group(child_pid, LibC::SIGKILL)
+              signal(child_pid, LibC::SIGKILL, group)
             else
               Logger.debug("Abandoning exec session for pid=#{child_pid} after client disconnect")
               return
@@ -100,6 +102,7 @@ module AgeSh
         exited : Channel(Int32?),
         child_pid : Int32,
         grace : Time::Span = DEFAULT_GRACE,
+        group : ProcessGroup? = nil,
       ) : Int32?
         kill_stage = 0
 
@@ -112,9 +115,9 @@ module AgeSh
             case kill_stage
             when 1
               Logger.debug("Exec child pid=#{child_pid} still running, sending SIGTERM to its group")
-              signal_group(child_pid, LibC::SIGTERM)
+              signal(child_pid, LibC::SIGTERM, group)
             when 2
-              signal_group(child_pid, LibC::SIGKILL)
+              signal(child_pid, LibC::SIGKILL, group)
             else
               Logger.debug("Abandoning wait for exec child pid=#{child_pid}")
               return
@@ -132,6 +135,7 @@ module AgeSh
         pumps : Int32,
         child_pid : Int32,
         grace : Time::Span = DEFAULT_GRACE,
+        group : ProcessGroup? = nil,
       ) : Nil
         remaining = pumps
         kill_stage = 0
@@ -145,9 +149,9 @@ module AgeSh
             case kill_stage
             when 1
               Logger.debug("Exec output still open after child exit, sending SIGTERM to group #{child_pid}")
-              signal_group(child_pid, LibC::SIGTERM)
+              signal(child_pid, LibC::SIGTERM, group)
             when 2
-              signal_group(child_pid, LibC::SIGKILL)
+              signal(child_pid, LibC::SIGKILL, group)
             else
               Logger.debug("Abandoning exec output pumps")
               return
@@ -158,7 +162,7 @@ module AgeSh
 
       # Terminates a child that will not exit on its own: SIGTERM to its group,
       # then SIGKILL, reaping it in the same channel the caller waits on.
-      def self.terminate_child(pid : Int32, grace : Time::Span = DEFAULT_GRACE) : Nil
+      def self.terminate_child(pid : Int32, grace : Time::Span = DEFAULT_GRACE, group : ProcessGroup? = nil) : Nil
         status = Channel(Int32?).new(1)
         spawn do
           status.send(UserSession.wait(pid))
@@ -169,12 +173,18 @@ module AgeSh
 
         return if receive_within(status, grace)
 
-        signal_group(pid, LibC::SIGTERM)
+        signal(pid, LibC::SIGTERM, group)
         return if receive_within(status, grace)
 
-        signal_group(pid, LibC::SIGKILL)
+        signal(pid, LibC::SIGKILL, group)
         receive_within(status, grace)
         nil
+      end
+
+      # Signals through the handle when the caller has one, which also reaches
+      # a group whose leader has already been reaped.
+      private def self.signal(pid : Int32, signal : Int32, group : ProcessGroup?) : Nil
+        group ? group.signal(signal) : signal_group(pid, signal)
       end
 
       # Sends a signal to a child's whole process group. Both session types
