@@ -73,14 +73,14 @@ build-static:
 
 # --- Statically linked binaries via Docker (Alpine/musl) ---
 #
-# Builds portable static binaries inside a Crystal Alpine container.
+# Builds portable static binaries inside a Crystal Alpine container, for the
+# architecture of the host (x86_64 or aarch64). The release workflow uses this.
 #
 # Supply chain: the image is pinned to a version tag *and* its manifest digest,
-# and the GMP tarball is checked against a published SHA-256 before it is
-# unpacked, so neither a moved tag nor a compromised mirror can change what
-# goes into the binaries. Both pins are updated by hand when versions move.
+# so a moved tag cannot change what goes into the binaries. The pin is updated
+# by hand when versions move.
 #
-# No local static libraries required — Alpine's zstd-dev provides libzstd.a.
+# The image already ships every static library the link needs.
 # Skips development dependencies (ameba) during shards install.
 build-static-with-docker:
   #!/usr/bin/env bash
@@ -88,25 +88,17 @@ build-static-with-docker:
   mkdir -p {{bin_dir}}
   # crystallang/crystal 1.22.3-alpine pinned to the multi-arch manifest digest
   # published for that tag on Docker Hub; the tag and digest name one image.
-  crystal_image="crystallang/crystal:1.22.3-alpine@sha256:450f111328d83be86117c96a795e3ebb1694f6249c45041f94e1a571ccf935ec"
-  # SHA-256 of https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz, computed from the
-  # published tarball and cross-checked against Fedora's SHA-512 of the same
-  # file. Bump it only when the GMP version moves.
-  gmp_sha256="a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898"
+  crystal_image="docker.io/crystallang/crystal:1.22.3-alpine@sha256:450f111328d83be86117c96a795e3ebb1694f6249c45041f94e1a571ccf935ec"
   docker run --rm \
     -v "$PWD":/src \
     -w /src \
     "$crystal_image" \
-    sh -c "apk add --no-cache zstd-dev gmp-dev build-base wget m4 && \
-             wget -q -O gmp-6.3.0.tar.xz https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz && \
-             echo '$gmp_sha256  gmp-6.3.0.tar.xz' | sha256sum -c - && \
-             tar xf gmp-6.3.0.tar.xz && cd gmp-6.3.0 && \
-             ./configure --enable-static --disable-shared --prefix=/usr && \
-             make -j\$(nproc) install && cd .. && rm -rf gmp-6.3.0 gmp-6.3.0.tar.xz && \
-             shards install --without-development && \
-             crystal build src/cli/server.cr -o {{bin_dir}}/agesh-server --release --no-debug --static && \
-             crystal build src/cli/client.cr  -o {{bin_dir}}/agesh         --release --no-debug --static && \
-             strip {{bin_dir}}/agesh-server {{bin_dir}}/agesh"
-  echo "  ✓ Server  ({{bin_dir}}/agesh-server, static, $(ls -lh {{bin_dir}}/agesh-server | awk '{print $5}'))"
-  echo "  ✓ Client  ({{bin_dir}}/agesh, static, $(ls -lh {{bin_dir}}/agesh | awk '{print $5}'))"
-
+    sh -ec 'shards install --without-development --frozen
+            for target in server:agesh-server client:agesh copy_main:age-cp; do
+              out="{{bin_dir}}/${target#*:}"
+              crystal build "src/cli/${target%:*}.cr" -o "$out" --release --no-debug --static
+              strip "$out"
+            done'
+  for name in agesh-server agesh age-cp; do
+    echo "  ✓ {{bin_dir}}/$name (static, $(ls -lh {{bin_dir}}/$name | awk '{print $5}'))"
+  done

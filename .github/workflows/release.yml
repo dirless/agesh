@@ -1,9 +1,12 @@
 name: Release
 
+# A pushed v* tag builds and publishes a release. Running the workflow by hand
+# builds the same files and leaves them as run artifacts, publishing nothing.
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 # Read-only by default. Only the publish job, which runs no repository or
 # dependency code, gets write access.
@@ -11,31 +14,103 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: Test
+  source:
+    name: Source tarball
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
+      - name: Check the tag against the version in the source
+        run: |
+          version=$(sed -n 's/^version: *//p' shard.yml)
+          grep -qF "VERSION          = \"$version\"" src/util/constants.cr ||
+            { echo "shard.yml says $version, src/util/constants.cr does not"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $version"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - run: git archive --prefix="agesh-$VERSION/" -o "agesh-$VERSION.tar.gz" HEAD
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          crystal: 1.22.3
+          name: source
+          path: agesh-*.tar.gz
+          if-no-files-found: error
 
-      - run: shards install
-      - run: crystal spec
+  binaries:
+    name: Static binaries (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-  release:
-    name: Create release
-    needs: test
+      # The specs run against musl on each architecture, in the image the
+      # binaries are built with. They run as an unprivileged user on a copy of
+      # the tree, and expect /bin/sh to be a shell of its own, not busybox.
+      - name: Specs
+        run: |
+          image=$(sed -n 's/^ *crystal_image="\(.*\)"$/\1/p' justfile)
+          docker run --rm -v "$PWD":/src:ro "$image" sh -ec '
+            apk add --no-cache dash
+            ln -sf "$(command -v dash)" /bin/sh
+            adduser -D spec
+            cp -r /src /tmp/agesh
+            chown -R spec /tmp/agesh
+            su spec -c "cd /tmp/agesh && export USER=spec && shards install --frozen && crystal spec"'
+
+      - run: sudo apt-get update && sudo apt-get install -y just
+
+      - run: just build-static-with-docker
+
+      - name: Package
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          version=$(sed -n 's/^version: *//p' shard.yml)
+          name="agesh-$version-linux-$ARCH"
+          mkdir "$name"
+          cp bin/agesh bin/agesh-server bin/age-cp LICENSE README.md SECURITY.md "$name/"
+          "$name/agesh-server" -v
+          tar czf "$name.tar.gz" --owner=0 --group=0 "$name"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: agesh-*-linux-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    if: github.ref_type == 'tag'
+    needs: [source, binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - run: cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS
+
       - name: Create release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS

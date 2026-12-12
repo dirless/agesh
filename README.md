@@ -15,6 +15,8 @@ shards build age-cp                                 # age-cp; or: crystal build 
 
 Requires Crystal >= 1.20.0 and the `age-crystal` shard (see `shard.yml`). `just build-static` and `just build-static-with-docker` produce statically linked binaries; the `justfile` header lists their prerequisites.
 
+[Releases](https://github.com/dirless/agesh/releases) carry a source tarball, static Linux binaries for x86_64 and aarch64, and a `SHA256SUMS` file to check them against (`sha256sum -c SHA256SUMS --ignore-missing`).
+
 ## Setup
 
 ```sh
