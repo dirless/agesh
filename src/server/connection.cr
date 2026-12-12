@@ -76,8 +76,10 @@ module AgeSh
         # caller must not outlive it: an idle session reads nothing for hours.
         @socket.read_timeout = nil
 
-        # Both session kinds are refused alike, as the answer to their setup.
-        if refusal = AccountPolicy.refusal(user_info)
+        # A refusal is the answer to the setup. Command sessions are held to
+        # more than shell sessions, since they bypass the account's shell.
+        command = msg_type == Constants::MSG_EXEC_SETUP
+        if refusal = AccountPolicy.refusal(user_info, command)
           ready = Messages.write_session_ready(false, refusal)
           DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
           Logger.warn("Session rejected for user=#{Sanitize.text(username)} shell=#{Sanitize.text(user_info.shell || "")}: #{refusal}")

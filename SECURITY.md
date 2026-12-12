@@ -60,9 +60,18 @@ attacker, who then becomes the pinned key. Compare the host key out of band
 
 A key in `~/.age/authorized_keys` is not enough when the account's shell is
 `nologin` or `false`, or its shadow expiry date has passed: shell and command
-sessions are both refused. Commands are otherwise executed directly, not through
-the account's shell, so restricted shells (`git-shell`, `rbash`, a forced menu)
-do not limit what a key holder can run.
+sessions are both refused.
+
+Commands are executed directly, not through the account's shell, so a command
+session (which `age-cp` uses) is only allowed when the shell is known to be
+unrestricted: `sh`, `ash`, `bash`, `dash`, `zsh`, `ksh`, `ksh93`, `mksh`,
+`fish`, `csh` or `tcsh`, or an empty field (`/bin/sh`). Both the name in the
+passwd entry and the file it resolves to through symlinks are checked, and
+`rbash`, `rksh`, `git-shell`, menu shells and anything else are refused. This
+goes by name: a restricted shell copied or hard linked under a listed name, or
+a wrapper script called `bash`, is not detected. Restrictions applied elsewhere,
+such as in startup files, do not apply to commands either. Shell sessions run
+the account's shell and are not subject to this list.
 
 ## Copying files
 

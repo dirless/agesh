@@ -66,6 +66,20 @@ private def session_answer(shell : String?, setup : Bytes) : {Bool, String}
   end
 end
 
+# Yields a symlink called `name`, in a directory of its own, leading to `target`.
+private def with_shell_link(name : String, target : String, &)
+  dir = File.tempname("agesh-shells")
+  Dir.mkdir(dir, 0o700)
+  path = File.join(dir, name)
+  begin
+    File.symlink(target, path)
+    yield path
+  ensure
+    File.delete(path) rescue nil
+    Dir.delete(dir) rescue nil
+  end
+end
+
 private def exec_setup : Bytes
   AgeSh::Messages.write_exec_setup(["true"])
 end
@@ -93,8 +107,10 @@ describe "sessions for an account that may not log in" do
   end
 
   it "runs a command for an ordinary shell, listed in /etc/shells or not" do
-    ready, message = session_answer("/opt/custom/bin/fish", exec_setup)
-    assert ready, message
+    with_shell_link("fish", "/bin/sh") do |shell|
+      ready, message = session_answer(shell, exec_setup)
+      assert ready, message
+    end
   end
 
   it "runs a command for an empty shell field, which means /bin/sh" do
@@ -103,7 +119,81 @@ describe "sessions for an account that may not log in" do
   end
 end
 
+describe "command sessions for a restricted shell" do
+  it "refuses a command for rbash, although it is a link to an ordinary shell" do
+    with_shell_link("rbash", "/bin/sh") do |shell|
+      ready, message = session_answer(shell, exec_setup)
+      refute ready, "a command ran for an rbash account"
+      assert_includes message, "not known to be unrestricted"
+    end
+  end
+
+  it "refuses a command for git-shell" do
+    ready, _ = session_answer("/usr/bin/git-shell", exec_setup)
+    refute ready, "a command ran for a git-shell account"
+  end
+
+  it "still starts an interactive session for a restricted shell" do
+    with_shell_link("rbash", "/bin/sh") do |shell|
+      ready, message = session_answer(shell, shell_setup)
+      assert ready, message
+    end
+  end
+end
+
 describe AgeSh::Server::AccountPolicy do
+  describe ".unrestricted_shell?" do
+    it "accepts the standard shell this system has" do
+      assert AgeSh::Server::AccountPolicy.unrestricted_shell?("/bin/sh")
+    end
+
+    it "accepts each listed name" do
+      %w[sh ash bash dash zsh ksh ksh93 mksh fish csh tcsh].each do |name|
+        with_shell_link(name, "/bin/sh") do |shell|
+          assert AgeSh::Server::AccountPolicy.unrestricted_shell?(shell), name
+        end
+      end
+    end
+
+    it "refuses restricted and menu shells whatever they link to" do
+      %w[rbash rksh rzsh git-shell menu scponly rssh].each do |name|
+        with_shell_link(name, "/bin/sh") do |shell|
+          refute AgeSh::Server::AccountPolicy.unrestricted_shell?(shell), name
+        end
+      end
+    end
+
+    it "refuses a standard name that links to another program" do
+      with_shell_link("menu", "/bin/sh") do |menu|
+        # A regular file under an unlisted name, then a `bash` leading to it.
+        File.delete(menu)
+        File.write(menu, "#!/bin/sh\n")
+        with_shell_link("bash", menu) do |shell|
+          refute AgeSh::Server::AccountPolicy.unrestricted_shell?(shell)
+        end
+      end
+    end
+
+    it "accepts busybox only as the target of sh or ash" do
+      with_shell_link("busybox", "/bin/sh") do |busybox|
+        File.delete(busybox)
+        File.write(busybox, "")
+        with_shell_link("ash", busybox) do |shell|
+          assert AgeSh::Server::AccountPolicy.unrestricted_shell?(shell)
+        end
+        with_shell_link("bash", busybox) do |shell|
+          refute AgeSh::Server::AccountPolicy.unrestricted_shell?(shell)
+        end
+        refute AgeSh::Server::AccountPolicy.unrestricted_shell?(busybox)
+      end
+    end
+
+    it "refuses a path that is missing or not absolute" do
+      refute AgeSh::Server::AccountPolicy.unrestricted_shell?("/nonexistent/bash")
+      refute AgeSh::Server::AccountPolicy.unrestricted_shell?("bash")
+    end
+  end
+
   describe ".expired?" do
     it "expires an account from its expiry day on" do
       refute AgeSh::Server::AccountPolicy.expired?(20_000, 19_999)

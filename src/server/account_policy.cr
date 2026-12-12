@@ -32,15 +32,50 @@ module AgeSh
       # whose shell was never listed there.
       REFUSING_SHELLS = %w[nologin false]
 
+      COMMAND_REFUSAL = "Command refused: the account's shell is not known to be unrestricted"
+
+      # The shells whose accounts may run commands. A command is exec'd without
+      # the shell, so a shell that limits what its user can do (rbash, rksh,
+      # git-shell, a menu) would be bypassed: anything not named here is refused.
+      UNRESTRICTED_SHELLS = %w[sh ash bash dash zsh ksh ksh93 mksh fish csh tcsh]
+
+      # Names a shell above may resolve to through symlinks without being a
+      # shell anyone would put in passwd: Debian's alternatives for csh and ksh.
+      SHELL_TARGETS = %w[bsd-csh ksh2020]
+
+      # Alpine and other busybox systems link these to the busybox binary.
+      BUSYBOX_SHELLS = %w[sh ash]
+
       SECONDS_PER_DAY = 86_400
 
       # The reason to give the client, or nil when the session may start.
-      def self.refusal(user_info : UserInfo) : String?
+      # `command` asks for a command session, which needs a shell known to be
+      # unrestricted; in a shell session the shell itself does the restricting.
+      def self.refusal(user_info : UserInfo, command : Bool = false) : String?
         # An empty shell field is nil here and means /bin/sh, as in passwd(5).
         shell = user_info.shell
         return SHELL_REFUSAL if shell && REFUSING_SHELLS.includes?(File.basename(shell))
 
+        return COMMAND_REFUSAL if command && !unrestricted_shell?(shell || "/bin/sh")
+
         expiry_refusal(user_info.username)
+      end
+
+      # The configured name and the name of the file it resolves to must both be
+      # known: the first refuses `rbash`, a link to bash, and the second a link
+      # named `sh` that leads to a menu. A path that cannot be resolved is not
+      # known to be anything.
+      def self.unrestricted_shell?(shell : String) : Bool
+        return false unless shell.starts_with?('/')
+
+        name = File.basename(shell)
+        return false unless UNRESTRICTED_SHELLS.includes?(name)
+
+        target = File.basename(File.realpath(shell))
+        UNRESTRICTED_SHELLS.includes?(target) || SHELL_TARGETS.includes?(target) ||
+          (target == "busybox" && BUSYBOX_SHELLS.includes?(name))
+      rescue File::Error
+        false
       end
 
       # `expire_day` is shadow(5)'s day number since the epoch, -1 when unset.
