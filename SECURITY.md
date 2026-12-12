@@ -31,6 +31,9 @@ Reports of the following kinds are especially welcome:
 Fixes are made on the latest release only. Please update to the newest
 version before reporting, and say which version you tested.
 
+Versions before 0.6.2 are not supported; do not run them. Many predate the
+security hardening, and their releases and tags have been removed.
+
 ## Scope
 
 agesh is a remote shell that encrypts its transport with age primitives
