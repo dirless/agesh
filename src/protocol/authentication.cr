@@ -75,12 +75,14 @@ module AgeSh
     # key_resolver is called with the username and returns the authorized_keys
     # path to check together with the uid that must own it, which is the uid the
     # session would run as. A nil result denies authentication.
+    # `peer` is the client's address, quoted in the log lines.
     # Raises Error on auth failure.
     def self.server(
       transport : Transport::Session,
       io : IO,
       transcript : Bytes,
       key_resolver : Proc(String, {String, LibC::UidT}?),
+      peer : String = "unknown",
     ) : String
       # Read auth request
       encrypted_request = Framer.read_message(io)
@@ -92,7 +94,7 @@ module AgeSh
         raise Error.new("Malformed auth request: #{ex.message}")
       end
 
-      Logger.info("Auth attempt: user=#{Sanitize.text(username)} key=#{Sanitize.text(pubkey_prefix(pubkey_str))}")
+      Logger.info("Auth attempt from #{Sanitize.text(peer)}: user=#{Sanitize.text(username)} key=#{Sanitize.text(pubkey_prefix(pubkey_str))}")
 
       # Parse the public key to get raw bytes
       begin
@@ -141,7 +143,7 @@ module AgeSh
 
       confirmation = Crypto::Transcript.confirmation(transport.send, transcript)
       send_auth_result(transport, io, true, confirmation: confirmation)
-      Logger.info("Auth success: user=#{Sanitize.text(username)}")
+      Logger.info("Auth success from #{Sanitize.text(peer)}: user=#{Sanitize.text(username)}")
       username
     end
 

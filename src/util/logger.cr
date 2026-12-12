@@ -15,6 +15,9 @@ module AgeSh
       {% end %}
     {% end %}
 
+    # Where the lines go. A spec points it at a buffer to read them back.
+    class_property io : IO = STDERR
+
     def self.level=(level : Int32) : Nil
       @@level = level
     end
@@ -25,21 +28,21 @@ module AgeSh
 
     def self.debug(msg : String)
       return if @@level > DEBUG
-      STDERR.puts "[DEBUG] #{msg}"
+      @@io.puts "[DEBUG] #{msg}"
     end
 
     def self.info(msg : String)
       return if @@level > INFO
-      STDERR.puts "[INFO] #{msg}"
+      @@io.puts "[INFO] #{msg}"
     end
 
     def self.warn(msg : String)
       return if @@level > WARN
-      STDERR.puts "[WARN] #{msg}"
+      @@io.puts "[WARN] #{msg}"
     end
 
     def self.error(msg : String)
-      STDERR.puts "[ERROR] #{msg}"
+      @@io.puts "[ERROR] #{msg}"
     end
   end
 end
