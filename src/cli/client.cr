@@ -84,9 +84,11 @@ module AgeSh
         # would hand fd 0/1 back to the OS while the process still uses them.
         stdin_io = IO::FileDescriptor.new(0, close_on_finalize: false)
         stdout_io = IO::FileDescriptor.new(1, close_on_finalize: false)
-        AgeSh::Client::Terminal.raw do
-          proxy(transport, socket, stdin_io, stdout_io)
+        result = AgeSh::Client::Terminal.raw do
+          Client::SessionProxy.run(transport, socket, stdin_io, stdout_io)
         end
+        socket.close rescue nil
+        exit_with(result)
       rescue ex : IO::TimeoutError
         STDERR.puts "Error: connection to #{config.host}:#{config.port} timed out (#{ex.message})"
         LibC.exit(1)
@@ -101,96 +103,17 @@ module AgeSh
       end
     end
 
-    # Two-fiber proxy: one reads stdin and writes socket, one reads socket and
-    # writes stdout. Whichever fiber stops first ends the proxy.
-    private def self.proxy(
-      transport : Transport::Session,
-      socket : TCPSocket,
-      stdin : IO::FileDescriptor,
-      stdout : IO::FileDescriptor,
-    ) : Nil
-      done = Channel(Nil).new(2)
-      writer = Client::Writer.new(transport, socket)
-      failure = Client::Failure.new
-
-      # Fiber 1: stdin -> socket
-      spawn do
-        buf = Bytes.new(1 + Constants::MAX_PAYLOAD_SIZE)
-        buf[0] = Constants::TAG_DATA
-        loop do
-          count = stdin.read(buf[1, buf.size - 1])
-          break if count == 0
-          writer.send_prefaced(buf[0, 1 + count])
-        end
-      rescue ex
-        failure.record(ex) unless ex.is_a?(IO::Error)
-      ensure
-        writer.send_session_end
-        done.send(nil) rescue nil
+    # Ends with the remote shell's status. Called once the terminal is restored.
+    # Without a status the stream was cut short, which must not pass for success.
+    private def self.exit_with(result : Client::SessionProxy::Result) : NoReturn
+      if status = result.status
+        LibC.exit(status)
       end
-
-      # Fiber 2: socket -> stdout
-      spawn do
-        reader = RecordReader.new(transport, socket)
-        dst = Bytes.new(Constants::MAX_RECORD_SIZE)
-        loop do
-          break unless read_socket_record(reader, dst, stdout)
-        end
-      rescue ex
-        failure.record(ex) unless ex.is_a?(IO::Error)
-      ensure
-        done.send(nil) rescue nil
+      if error = result.error
+        STDERR.puts "Error: #{error.message}"
       end
-
-      # SIGWINCH -> resize. Crystal runs a trap on a fiber of its own, so the
-      # handler can take the writer mutex like any other fiber. A failing resize
-      # must not take the session down, but it is worth a line: a silent rescue
-      # would hide a real handler bug.
-      Signal::WINCH.trap do
-        AgeSh::Client::Terminal.update_winsize
-        rows, cols = AgeSh::Client::Terminal.winsize
-        send_resize(writer, rows, cols)
-      rescue ex
-        Logger.debug("SIGWINCH handler failed: #{ex.message}")
-      end
-
-      # Block until one direction signals done, then drop the trap and close the
-      # socket so the other fiber cannot keep the process waiting on it.
-      begin
-        done.receive
-      ensure
-        Signal::WINCH.reset
-        socket.close rescue nil
-      end
-
-      if ex = failure.get
-        raise ex
-      end
-      Logger.debug("Proxy ended")
-    end
-
-    private def self.read_socket_record(reader : RecordReader, dst : Bytes, stdout : IO::FileDescriptor) : Bool
-      record = reader.next(dst)
-      return false unless record
-      tag, payload = record
-
-      case tag
-      when Constants::TAG_DATA
-        stdout.write(payload)
-        stdout.flush
-      when Constants::TAG_SESSION_END
-        return false
-      else
-        Logger.warn("Unknown data channel tag: #{tag}")
-      end
-      true
-    end
-
-    private def self.send_resize(writer : Client::Writer, rows : UInt32, cols : UInt32) : Nil
-      payload = Bytes.new(8)
-      IO::ByteFormat::BigEndian.encode(rows, payload[0, 4])
-      IO::ByteFormat::BigEndian.encode(cols, payload[4, 4])
-      writer.send_frame(Constants::TAG_WINDOW_RESIZE, payload)
+      STDERR.puts "Warning: the session ended without reporting an exit status"
+      LibC.exit(Client::SessionProxy::NO_STATUS)
     end
 
     private def self.run_keygen(args : Array(String)) : Nil

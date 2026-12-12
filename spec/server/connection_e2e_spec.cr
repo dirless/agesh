@@ -282,3 +282,96 @@ describe "exec session over a real TCP connection" do
     end
   end
 end
+
+# Reads data records until the output holds `marker`.
+private def read_until(session : E2ESession, marker : String) : Nil
+  dst = Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE)
+  output = IO::Memory.new
+  until output.to_s.includes?(marker)
+    record = session.reader.next(dst) || raise "the stream ended before #{marker}"
+    output.write(record[1]) if record[0] == AgeSh::Constants::TAG_DATA
+  end
+end
+
+# The status the server reports before it closes, nil when it reports none.
+private def reported_status(session : E2ESession) : Int32?
+  dst = Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE)
+  while record = session.reader.next(dst)
+    return record[1][0].to_i32 if record[0] == AgeSh::Constants::TAG_EXIT_CODE
+  end
+  nil
+end
+
+private def with_shell_script(body : String, &block : String ->) : Nil
+  script = File.tempfile("agesh-e2e-shell") do |file|
+    file.print "#!/bin/sh\n#{body}\n"
+  end
+  File.chmod(script.path, 0o700)
+  begin
+    block.call(script.path)
+  ensure
+    script.delete
+  end
+end
+
+describe "a client that disconnects during an upload" do
+  it "does not give the command an end of input" do
+    marker = File.tempname("agesh-e2e-eof")
+    # TERM is ignored, so only the pipe could end cat before SIGKILL does.
+    script = %(trap '' TERM; echo ready; cat >/dev/null; : > "$1")
+    begin
+      with_e2e_session(["sh", "-c", script, "sh", marker]) do |session|
+        read_until(session, "ready")
+        AgeSh::Framer.write_frame(
+          session.socket, session.transport.send_frame(AgeSh::Constants::TAG_DATA, "half".to_slice))
+        session.socket.close
+
+        select
+        when session.finished.receive
+        when timeout(8.seconds)
+          flunk "the connection stayed allocated after the client disconnected"
+        end
+        sleep 100.milliseconds
+        refute File.exists?(marker), "the command saw a complete upload"
+      end
+    ensure
+      File.delete?(marker)
+    end
+  end
+end
+
+describe "the exit status of a shell session" do
+  it "is reported when the shell exits" do
+    with_shell_script("echo done; exit 7") do |shell|
+      with_e2e_session(nil, shell: shell) do |session|
+        assert_equal 7, reported_status(session)
+        session.socket.close
+        select
+        when session.finished.receive
+        when timeout(5.seconds)
+          flunk "the connection stayed allocated after the shell exited"
+        end
+      end
+    end
+  end
+
+  it "is reported after the client ends the session" do
+    with_shell_script("sleep 0.3; exit 5") do |shell|
+      with_e2e_session(nil, shell: shell) do |session|
+        AgeSh::Framer.write_frame(
+          session.socket, session.transport.send_frame(AgeSh::Constants::TAG_SESSION_END, Bytes.empty))
+        assert_equal 5, reported_status(session)
+      end
+    end
+  end
+
+  it "is reported for a shell that had to be hung up" do
+    with_shell_script("exec sleep 30") do |shell|
+      with_e2e_session(nil, shell: shell) do |session|
+        AgeSh::Framer.write_frame(
+          session.socket, session.transport.send_frame(AgeSh::Constants::TAG_SESSION_END, Bytes.empty))
+        assert_equal 129, reported_status(session)
+      end
+    end
+  end
+end

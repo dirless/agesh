@@ -1,7 +1,7 @@
 module AgeSh
   module Constants
     VERSION          = "0.6.0"
-    PROTOCOL_VERSION = 6_u8
+    PROTOCOL_VERSION = 7_u8
     DEFAULT_PORT     = 2202
 
     # Message types

@@ -227,3 +227,11 @@ private def remove_tree(path : String) : Nil
   end
   Dir.delete(path)
 end
+
+describe "AgeSh::ExecSession.log_summary" do
+  it "names the program and counts the arguments without showing them" do
+    summary = AgeSh::ExecSession.log_summary(["mysql\n", "--password=hunter2", "db"])
+
+    assert_equal "cmd=mysql? args=2", summary
+  end
+end

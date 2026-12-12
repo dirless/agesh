@@ -224,14 +224,50 @@ module AgeSh
           return
         end
 
-        Logger.info("Exec started: user=#{Sanitize.text(username)} pid=#{exec_result.child_pid} cmd=#{Sanitize.text(argv.join(' '))}")
+        Logger.info("Exec started: user=#{Sanitize.text(username)} pid=#{exec_result.child_pid} #{ExecSession.log_summary(argv)}")
 
         mark_session_started
 
         exec_proxy(channel, transport, @socket, exec_result)
       end
 
-      # Two-fiber proxy for PTY sessions.
+      # What stopped one of the two directions of a PTY session.
+      private enum ProxyEnd
+        # The shell's side is over: the PTY gave EOF or EIO, or sending failed.
+        Output
+        # The client's authenticated TAG_SESSION_END.
+        SessionEnd
+        # The client's stream stopped any other way.
+        Disconnect
+      end
+
+      # The shell process of a PTY session, waited for exactly once.
+      private class ShellChild
+        @status : Int32?
+        @reaped = false
+
+        def initialize(@pid : Int32)
+          @exited = Channel(Int32?).new(1)
+          spawn do
+            @exited.send(UserSession.wait(@pid))
+          rescue ex
+            Logger.debug("Shell wait fiber error: #{ex.message}")
+            @exited.send(nil)
+          end
+        end
+
+        # Waits for the shell, terminating one that does not exit within the
+        # grace. Returns its raw wait status, nil when it had to be abandoned.
+        def reap : Int32?
+          return @status if @reaped
+          @reaped = true
+          @status = ExecTeardown.await_child_exit(@exited, @pid, TEARDOWN_GRACE)
+        end
+      end
+
+      # Two-fiber proxy for PTY sessions. The shell's exit status goes to the
+      # client as TAG_EXIT_CODE before the socket is closed, unless the client
+      # disconnected.
       private def proxy(
         channel : DataChannel,
         transport : Transport::Session,
@@ -240,22 +276,11 @@ module AgeSh
         master_fd : Int32,
         child_pid : Int32,
       ) : Nil
-        done = Channel(Nil).new(2)
+        done = Channel(ProxyEnd).new(2)
+        child = ShellChild.new(child_pid)
 
         # Fiber 1: PTY -> Socket (shell output)
-        spawn do
-          buf = Bytes.new(1 + Constants::MAX_PAYLOAD_SIZE)
-          buf[0] = Constants::TAG_DATA
-          loop do
-            count = pty_io.read(buf[1, buf.size - 1])
-            break if count == 0
-            channel.send_prefaced(buf[0, 1 + count])
-          end
-        rescue ex
-          Logger.debug("PTY->Socket fiber error: #{ex.message}")
-        ensure
-          done.send(nil) rescue nil
-        end
+        pump_pty_output(channel, pty_io, done)
 
         # A client that leaves while the shell is not reading is not seen by the
         # fiber below. Closing both ends stops both fibers.
@@ -267,23 +292,104 @@ module AgeSh
         # Fiber 2: Socket -> PTY (client input)
         pump_pty_input(RecordReader.new(transport, socket), pty_io, master_fd, watcher, done)
 
-        # When either direction stops, tear the session down instead of returning
-        # with a fiber still using the PTY. Closing both ends is what unblocks the
-        # other fiber: closing the PTY stops the reader, and closing the whole
-        # socket (not just its read side) is what fails a write parked inside
-        # Framer.write_frame. With only close_read that write never returns, so
-        # the second wait below would hang and the fds would leak.
-        done.receive
-        pty_io.close rescue nil
-        socket.close rescue nil
-        unless ExecTeardown.receive_within(done, TEARDOWN_GRACE)
-          Logger.debug("Proxy fiber did not stop within the teardown grace")
+        case done.receive
+        in .output?
+          finish_shell_exit(channel, socket, pty_io, watcher, child, done)
+        in .session_end?
+          finish_session_end(channel, pty_io, watcher, child, done)
+        in .disconnect?
+          finish_disconnect(socket, pty_io, done)
         end
         Logger.debug("Proxy loop ended")
       ensure
         watcher.try(&.stop)
         pty_io.try(&.close) rescue nil
-        ExecTeardown.terminate_child(child_pid, TEARDOWN_GRACE)
+        socket.try(&.close) rescue nil
+        child.try(&.reap)
+      end
+
+      # The shell's side ended: report its status, then let the client go.
+      private def finish_shell_exit(
+        channel : DataChannel,
+        socket : TCPSocket,
+        pty_io : IO::FileDescriptor,
+        watcher : HangupWatcher,
+        child : ShellChild,
+        done : Channel(ProxyEnd),
+      ) : Nil
+        pty_io.close rescue nil
+        watcher.stop
+        send_exit_code(channel, child.reap)
+        # Closing with the client's input still unread would reset the
+        # connection and could lose the status, so let the client go first.
+        socket.close_write rescue nil
+        ExecTeardown.receive_within(done, TEARDOWN_GRACE)
+      end
+
+      # The client asked to end and still listens: give the shell a chance to
+      # finish by itself, then hang it up and report how it went.
+      private def finish_session_end(
+        channel : DataChannel,
+        pty_io : IO::FileDescriptor,
+        watcher : HangupWatcher,
+        child : ShellChild,
+        done : Channel(ProxyEnd),
+      ) : Nil
+        drained = ExecTeardown.receive_within(done, TEARDOWN_GRACE)
+        pty_io.close rescue nil
+        # An output fiber still parked means the client is not reading.
+        return unless drained || ExecTeardown.receive_within(done, TEARDOWN_GRACE)
+        watcher.stop
+        send_exit_code(channel, child.reap)
+      end
+
+      # Nobody is left to report to. Closing both ends is what unblocks the
+      # other fiber: closing the PTY stops the reader, and closing the whole
+      # socket (not just its read side) is what fails a write parked inside
+      # Framer.write_frame.
+      private def finish_disconnect(
+        socket : TCPSocket,
+        pty_io : IO::FileDescriptor,
+        done : Channel(ProxyEnd),
+      ) : Nil
+        pty_io.close rescue nil
+        socket.close rescue nil
+        unless ExecTeardown.receive_within(done, TEARDOWN_GRACE)
+          Logger.debug("Proxy fiber did not stop within the teardown grace")
+        end
+      end
+
+      # Reading the PTY raises EIO once the shell has exited, which ends this
+      # like an EOF does.
+      private def pump_pty_output(
+        channel : DataChannel,
+        pty_io : IO::FileDescriptor,
+        done : Channel(ProxyEnd),
+      ) : Nil
+        spawn do
+          buf = Bytes.new(1 + Constants::MAX_PAYLOAD_SIZE)
+          buf[0] = Constants::TAG_DATA
+          loop do
+            count = pty_io.read(buf[1, buf.size - 1])
+            break if count == 0
+            channel.send_prefaced(buf[0, 1 + count])
+          end
+        rescue ex
+          Logger.debug("PTY->Socket fiber error: #{ex.message}")
+        ensure
+          done.send(ProxyEnd::Output) rescue nil
+        end
+      end
+
+      # Sends the shell's exit status, waiting a bounded time for a client that
+      # is not reading.
+      private def send_exit_code(channel : DataChannel, status : Int32?) : Nil
+        sent = Channel(Nil).new(1)
+        spawn do
+          report_exit_code(status, ->(tag : UInt8, payload : Bytes) { channel.send_frame(tag, payload) })
+          sent.send(nil)
+        end
+        ExecTeardown.receive_within(sent, TEARDOWN_GRACE)
       end
 
       private def pump_pty_input(
@@ -291,17 +397,21 @@ module AgeSh
         pty_io : IO::FileDescriptor,
         master_fd : Int32,
         watcher : HangupWatcher,
-        done : Channel(Nil),
+        done : Channel(ProxyEnd),
       ) : Nil
         spawn do
+          ending = ProxyEnd::Disconnect
           dst = Bytes.new(Constants::MAX_RECORD_SIZE)
-          loop do
-            break unless read_socket_record(reader, dst, pty_io, master_fd, watcher)
+          while record = reader.next(dst)
+            tag, payload = record
+            next if apply_socket_record(tag, payload, pty_io, master_fd, watcher)
+            ending = ProxyEnd::SessionEnd
+            break
           end
         rescue ex
           Logger.debug("Socket->PTY fiber error: #{ex.message}")
         ensure
-          done.send(nil) rescue nil
+          done.send(ending || ProxyEnd::Disconnect) rescue nil
         end
       end
 
@@ -341,7 +451,9 @@ module AgeSh
         pump_output(stderr_io, Constants::TAG_STDERR, done, send_prefaced_locked, "Exec stderr->Socket")
 
         # Fiber 2: Socket -> child stdin.
-        # On TAG_SESSION_END or error, closes child stdin so the child gets EOF.
+        # Only TAG_SESSION_END closes child stdin early. After a disconnect the
+        # child must not see EOF, or a truncated upload would look complete: its
+        # group is signalled first and the ensure below closes the pipe.
         # An end that is not the client's explicit session end is a disconnect,
         # and is reported so the teardown does not wait on a session nobody is
         # left to read: see `ExecTeardown.abandon_after_disconnect`.
@@ -419,8 +531,9 @@ module AgeSh
           Logger.debug("Exec stdin pump error: #{ex.message}")
           clean_end = false
         ensure
-          # The pump owns this IO: closing it here is what gives the child EOF.
-          stdin_io.close rescue nil
+          # Closing here is what gives the child EOF, so only the client's own
+          # session end does it. Otherwise exec_proxy closes it after teardown.
+          stdin_io.close rescue nil if clean_end
           # A pump that stopped for any reason other than the client's own
           # session end means the socket is gone: the session cannot finish on
           # its own once the child stops reading, so teardown has to be told.
@@ -441,7 +554,7 @@ module AgeSh
         return unless status
 
         code = UserSession.exit_code(status)
-        Logger.debug("Exec exited with code #{code}")
+        Logger.debug("Session child exited with code #{code}")
         payload = Bytes.new(1)
         payload[0] = code.to_u8
         if sf = send_locked
@@ -449,20 +562,22 @@ module AgeSh
         end
       end
 
-      private def read_socket_record(
-        reader : RecordReader,
-        dst : Bytes,
+      # Applies one client record to the PTY; false for a session end. A PTY
+      # that can no longer be written (the shell has gone) drops the input but
+      # keeps the socket read, so the client's departure is still seen.
+      private def apply_socket_record(
+        tag : UInt8,
+        payload : Bytes,
         pty_io : IO::FileDescriptor,
         master_fd : Int32,
         watcher : HangupWatcher,
       ) : Bool
-        record = reader.next(dst)
-        return false unless record
-        tag, payload = record
-
         # A resize for a PTY that is already gone has nothing to apply.
         resize = ->(bytes : Bytes) { handle_resize(bytes, master_fd) unless pty_io.closed? }
         watcher.writing { DataTags.dispatch(tag, payload, pty_io, resize) }
+      rescue ex : IO::Error
+        Logger.debug("PTY write failed: #{ex.message}")
+        true
       end
 
       # Reads decrypted exec data records into `dst` (a whole plaintext record)

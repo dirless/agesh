@@ -129,9 +129,15 @@ module AgeSh
         # Built before the log line: writing it may yield, and the child must
         # not have been reaped when its pidfd is opened.
         result = ExecResult.new(pid, stdin_fds[1], stdout_fds[0], stderr_fds[0])
-        Logger.debug("Exec spawned: pid=#{pid} cmd=#{Sanitize.text(argv.join(' '))}")
+        Logger.debug("Exec spawned: pid=#{pid} #{log_summary(argv)}")
         result
       end
+    end
+
+    # What a log line may say about a command: the program and how many
+    # arguments it got. The arguments can hold passwords and tokens.
+    def self.log_summary(argv : Array(String)) : String
+      "cmd=#{Sanitize.text(argv.first? || "")} args=#{Math.max(argv.size - 1, 0)}"
     end
 
     # Close both ends of a pipe pair. Only the parent's error paths need it: a

@@ -1,0 +1,132 @@
+module AgeSh
+  module Client
+    # The data channel of an interactive session: stdin to the server, the
+    # shell's output to stdout, and the shell's exit status at the end.
+    module SessionProxy
+      # The exit status when the server never reported one.
+      NO_STATUS = 255
+
+      # How long the server may take to report the status once local stdin has
+      # ended. Longer than its own teardown escalation.
+      END_TIMEOUT = 10.seconds
+
+      # `status` is nil when the stream stopped without TAG_EXIT_CODE; `error`
+      # is the first failure a pump ran into, if any.
+      record Result, status : Int32?, error : Exception?
+
+      private enum End
+        Input
+        Output
+      end
+
+      def self.run(
+        transport : Transport::Session,
+        socket : Socket,
+        stdin : IO,
+        stdout : IO,
+        end_timeout : Time::Span = END_TIMEOUT,
+      ) : Result
+        done = Channel(End).new(2)
+        writer = Writer.new(transport, socket)
+        failure = Failure.new
+        status : Int32? = nil
+
+        # Fiber 1: stdin -> socket
+        spawn do
+          pump_input(stdin, writer)
+        rescue ex
+          failure.record(ex) unless ex.is_a?(IO::Error)
+        ensure
+          writer.send_session_end
+          done.send(End::Input) rescue nil
+        end
+
+        # Fiber 2: socket -> stdout
+        spawn do
+          status = pump_output(RecordReader.new(transport, socket), stdout)
+        rescue ex
+          failure.record(ex) unless ex.is_a?(IO::Error)
+        ensure
+          done.send(End::Output) rescue nil
+        end
+
+        trap_resize(writer)
+
+        begin
+          wait_for_end(done, end_timeout)
+        ensure
+          Signal::WINCH.reset
+          socket.close rescue nil
+        end
+
+        Logger.debug("Proxy ended")
+        Result.new(status, failure.get)
+      end
+
+      private def self.pump_input(stdin : IO, writer : Writer) : Nil
+        buf = Bytes.new(1 + Constants::MAX_PAYLOAD_SIZE)
+        buf[0] = Constants::TAG_DATA
+        loop do
+          count = stdin.read(buf[1, buf.size - 1])
+          break if count == 0
+          writer.send_prefaced(buf[0, 1 + count])
+        end
+      end
+
+      # Writes the shell's output until the server is done, and returns the exit
+      # status it reported, or nil when the stream ended without one.
+      private def self.pump_output(reader : RecordReader, stdout : IO) : Int32?
+        dst = Bytes.new(Constants::MAX_RECORD_SIZE)
+        while record = reader.next(dst)
+          tag, payload = record
+          case tag
+          when Constants::TAG_DATA
+            stdout.write(payload)
+            stdout.flush
+          when Constants::TAG_EXIT_CODE
+            return payload[0]?.try(&.to_i32)
+          when Constants::TAG_SESSION_END
+            break
+          else
+            Logger.warn("Unknown data channel tag: #{tag}")
+          end
+        end
+        nil
+      end
+
+      # The server's stream decides when the session is over. The end of local
+      # input only starts a bounded wait for it: closing straight away would
+      # lose the status.
+      private def self.wait_for_end(done : Channel(End), end_timeout : Time::Span) : Nil
+        return unless done.receive.input?
+
+        select
+        when done.receive
+        when timeout(end_timeout)
+          Logger.debug("No end of session from the server within #{end_timeout}")
+        end
+      end
+
+      # SIGWINCH -> resize. Crystal runs a trap on a fiber of its own, so the
+      # handler can take the writer mutex like any other fiber. A failing resize
+      # must not take the session down, but it is worth a line: a silent rescue
+      # would hide a real handler bug.
+      private def self.trap_resize(writer : Writer) : Nil
+        Signal::WINCH.trap do
+          Terminal.update_winsize
+          rows, cols = Terminal.winsize
+          send_resize(writer, rows, cols)
+        rescue ex
+          Logger.debug("SIGWINCH handler failed: #{ex.message}")
+        end
+      end
+
+      private def self.send_resize(writer : Writer, rows : UInt32, cols : UInt32) : Nil
+        payload = Bytes.new(8)
+        IO::ByteFormat::BigEndian.encode(rows, payload[0, 4])
+        IO::ByteFormat::BigEndian.encode(cols, payload[4, 4])
+        writer.send_frame(Constants::TAG_WINDOW_RESIZE, payload)
+      end
+    end
+  end
+end
