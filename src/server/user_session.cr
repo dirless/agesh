@@ -16,14 +16,22 @@ module AgeSh
     PRIVILEGE_MISMATCH_FAILED      = "agesh: server is not running as the requested user\n"
     PRIVILEGE_MISMATCH_FAILED_SIZE = PRIVILEGE_MISMATCH_FAILED.bytesize
 
-    # Environment variables a client may never set: they name the account, the
-    # program search path, or a file the linker and the shell would load. Those
-    # come from the trusted passwd record instead, or are simply not forwarded.
-    PROTECTED_ENV_KEYS = %w[HOME PATH USER LOGNAME SHELL ENV IFS BASH_ENV]
+    # The only variables a client may set, besides the LC_* locale categories:
+    # terminal, locale and time zone settings. Everything else in the session
+    # environment comes from the passwd record and the server.
+    CLIENT_ENV_KEYS = %w[TERM COLORTERM LANG TZ]
+    LOCALE_KEY      = /\ALC_[A-Z_]+\z/
 
-    # Prefixes of loader and shell hooks that point at a library or a function
-    # to run, so a client could inject code into everything the session starts.
-    PROTECTED_ENV_PREFIXES = %w[LD_ DYLD_ _RLD GCONV_PATH BASH_FUNC_]
+    # A terminal or locale name. No '/', so it can only name an installed entry
+    # and never a path.
+    CLIENT_ENV_NAME = /\A[A-Za-z0-9][A-Za-z0-9_.@+-]{0,63}\z/
+
+    # A zone name such as Europe/Athens or a POSIX rule, optionally after ':'.
+    # The first character rules out an absolute path.
+    CLIENT_ENV_ZONE = /\A:?[A-Za-z0-9<][A-Za-z0-9_.+,:<>\/-]{0,127}\z/
+
+    # TERM for a session whose requested terminal type is missing or refused.
+    FALLBACK_TERM = "dumb"
 
     # Session limits, applied in the child before execve. They have to keep a
     # fork bomb or a runaway allocation from taking the machine down without
@@ -241,7 +249,7 @@ module AgeSh
     # The returned Env owns the C strings as well as the pointers into them.
     def self.build_env(user_info : UserInfo, term_type : String = "", extra : Hash(String, String) = {} of String => String) : Env
       base = {
-        "TERM"    => term_type,
+        "TERM"    => client_env_value?("TERM", term_type) ? term_type : FALLBACK_TERM,
         "HOME"    => user_info.home || "/",
         "USER"    => user_info.username,
         "LOGNAME" => user_info.username,
@@ -250,26 +258,27 @@ module AgeSh
         "LANG"    => ENV["LANG"]? || "en_US.UTF-8",
       }
 
-      # The trusted record is laid down first and wins: a client may add the
-      # terminal settings a session legitimately needs (TERM, LANG, TZ) but not
-      # the identity or the search path of the account it is logging into.
+      # Only allowlisted settings are taken from the client; none of them names
+      # the account or its search path, so those stay as the record has them.
       extra.each do |key, value|
-        next unless client_env_key?(key)
-        next if value.includes?('\0')
+        next unless client_env_key?(key) && client_env_value?(key, value)
         base[key] = value
       end
 
       Env.new(base.map { |k, v| "#{k}=#{v}" })
     end
 
-    # Whether a client-supplied variable may reach the child. A key with a '='
-    # in it would forge an entry of its own once the pair is joined, and a value
-    # holding a NUL would be cut short by the C string.
+    # Whether a client may set this variable at all.
     def self.client_env_key?(key : String) : Bool
-      return false if key.empty? || key.includes?('=') || key.includes?('\0')
-      return false if PROTECTED_ENV_KEYS.includes?(key)
-      return false if PROTECTED_ENV_PREFIXES.any? { |prefix| key.starts_with?(prefix) }
-      true
+      return false unless key.valid_encoding?
+      CLIENT_ENV_KEYS.includes?(key) || key.matches?(LOCALE_KEY)
+    end
+
+    # Whether `value` is acceptable for the allowlisted variable `key`.
+    def self.client_env_value?(key : String, value : String) : Bool
+      return false unless value.valid_encoding?
+      return value.matches?(CLIENT_ENV_NAME) unless key == "TZ"
+      value.matches?(CLIENT_ENV_ZONE) && !value.includes?("..")
     end
 
     # The supplementary group list a session child installs with setgroups(2).
