@@ -40,6 +40,8 @@ module AgeSh
       getter host_key_path : String
       # Whether the server may listen on an IPv6 address.
       getter? ipv6 : Bool
+      # While this file exists, sessions for non-root accounts are refused.
+      getter nologin_path : String
 
       def initialize(
         @bind_address : String = "0.0.0.0",
@@ -52,6 +54,7 @@ module AgeSh
         @max_unauthenticated : Int32 = MAX_UNAUTHENTICATED,
         @max_unauthenticated_per_address : Int32 = MAX_UNAUTHENTICATED_PER_ADDRESS,
         @ipv6 : Bool = false,
+        @nologin_path : String = AccountPolicy::NOLOGIN_PATH,
       )
       end
     end

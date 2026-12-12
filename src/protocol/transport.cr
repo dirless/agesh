@@ -18,12 +18,14 @@ module AgeSh
     # One direction of the encrypted channel.
     class Direction
       @key : Bytes
+      @mac_key : Bytes
       @counter : UInt32
       @nonce_buf : Bytes
 
       # `counter` is the first nonce counter to use. Sessions start at zero;
       # specs use it to start a direction at the end of the 32-bit range.
       def initialize(@key : Bytes, counter : UInt32 = 0_u32)
+        @mac_key = Age::HKDF.sha256(@key, Bytes.new(0), Constants::CONFIRM_KEY_INFO.to_slice, 32)
         @counter = counter
         @nonce_buf = Bytes.new(NONCE_SIZE)
       end
@@ -55,12 +57,13 @@ module AgeSh
         dst[0, payload.size + TAG_SIZE]
       end
 
-      # HMAC-SHA256 of `data` under this direction's key. Used for the key
+      # HMAC-SHA256 of `data` under this direction's MAC key, which is derived
+      # from the record key so that no key serves two primitives. Used for the key
       # confirmation the peers exchange once the session keys are derived: the
       # peer verifies it under its own opposite-direction key, which proves both
       # ends hold the same session keys. It does not consume a nonce.
       def mac(data : Bytes) : Bytes
-        Age::HMAC.digest(@key, data)
+        Age::HMAC.digest(@mac_key, data)
       end
 
       # Decrypt a record (ciphertext + tag). Returns plaintext.

@@ -49,6 +49,16 @@ describe AgeSh::Transport do
       end
     end
 
+    it "MACs under a key of its own, not the record key" do
+      key = Random::Secure.random_bytes(32)
+      data = "confirm".to_slice
+      mac = AgeSh::Transport::Direction.new(key).mac(data)
+
+      assert_equal mac, AgeSh::Transport::Direction.new(key).mac(data)
+      refute_equal Age::HMAC.digest(key, data), mac
+      refute_equal mac, AgeSh::Transport::Direction.new(Random::Secure.random_bytes(32)).mac(data)
+    end
+
     it "round-trips empty payload" do
       key = Random::Secure.random_bytes(32)
       sender = AgeSh::Transport::Direction.new(key)
