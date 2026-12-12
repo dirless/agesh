@@ -40,6 +40,62 @@ describe AgeSh::UserSession::Env do
     assert_includes AgeSh::UserSession.build_env(info, "xterm-256color").strings, "TERM=xterm-256color"
     assert_equal "xterm-256color", AgeSh::UserSession.build_env(info, "xterm-256color")["TERM"]?
   end
+
+  # Needs a real privilege drop: run the specs as root, or under
+  # `unshare --user --map-root-user --map-auto`.
+  describe "parent death signal after the privilege drop" do
+    it "is still set for an exec session" do
+      skip "needs root and setpriv" unless LibC.geteuid == 0 && File.exists?("/usr/bin/setpriv")
+
+      info = AgeSh::UserInfo.new("nobody", 1_u32, 1_u32, "/", "/bin/sh")
+      child = AgeSh::ExecSession.spawn_with_pipes(["/usr/bin/setpriv", "--dump"], info)
+      IO::FileDescriptor.new(child.stdin_fd).close
+      stdout_io = IO::FileDescriptor.new(child.stdout_fd)
+      stderr_io = IO::FileDescriptor.new(child.stderr_fd)
+      begin
+        assert_includes stdout_io.gets_to_end, "Parent death signal: KILL"
+        AgeSh::UserSession.wait(child.child_pid)
+      ensure
+        stdout_io.close
+        stderr_io.close
+      end
+    end
+
+    it "is still set for a shell session" do
+      skip "needs root and setpriv" unless LibC.geteuid == 0 && File.exists?("/usr/bin/setpriv")
+
+      with_temp_dir do |dir|
+        File.chmod(dir, 0o755)
+        shell = File.join(dir, "agesh-shell")
+        write_script(shell, "exec /usr/bin/setpriv --dump")
+        info = AgeSh::UserInfo.new("nobody", 1_u32, 1_u32, "/", shell)
+        master_fd, slave_path = AgeSh::PTY.allocate
+        master = IO::FileDescriptor.new(master_fd)
+        master.read_timeout = 10.seconds
+        begin
+          pid = AgeSh::UserSession.spawn_with_master(master_fd, slave_path, info, "dumb", 24_u32, 80_u32)
+          output = String::Builder.new
+          buffer = Bytes.new(4096)
+          begin
+            while (count = master.read(buffer)) > 0
+              output.write(buffer[0, count])
+            end
+          rescue IO::Error
+            # EIO: the child has closed the slave side.
+          end
+          AgeSh::UserSession.wait(pid)
+          assert_includes output.to_s, "Parent death signal: KILL"
+        ensure
+          master.close
+        end
+      end
+    end
+  end
+end
+
+private def write_script(path : String, body : String) : Nil
+  File.write(path, "#!/bin/sh\n#{body}\n")
+  File.chmod(path, 0o755)
 end
 
 describe AgeSh::ExecSession do

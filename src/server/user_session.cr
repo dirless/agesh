@@ -90,14 +90,8 @@ module AgeSh
 
       if pid == 0
         # === CHILD PROCESS — no Crystal GC calls past this point ===
-        {% if flag?(:linux) %}
-          # Die with the parent if it crashes (SIGKILL = 9). prctl is Linux-only.
-          # It is the first thing the child does because the parent may die at
-          # any moment; if it died before the call, getppid no longer names it
-          # and the session must not outlive it as an orphan.
-          LibC.prctl(LibC::PR_SET_PDEATHSIG, 9_u64)
-          LibC._exit(1) if LibC.getppid != parent_pid
-        {% end %}
+        # First thing in the child, because the parent may die at any moment.
+        die_with_parent(parent_pid)
 
         LibC.setsid
         ret = LibC.ioctl(slave_fd, LibC::TIOCSCTTY, 0)
@@ -112,6 +106,7 @@ module AgeSh
         ChildFds.close_inherited(max_fd)
 
         drop_privileges(user_info, groups)
+        die_with_parent(parent_pid)
         apply_rlimits
 
         # A home directory the user cannot enter is fatal: the shell would
@@ -132,6 +127,17 @@ module AgeSh
         Logger.debug("Child process spawned: pid=#{pid}")
         pid
       end
+    end
+
+    # Have the kernel SIGKILL this child when the server dies. Linux clears the
+    # setting whenever the credentials change, so it is called again after the
+    # privilege drop. A parent that died before the call is only noticed by
+    # getppid no longer naming it. LibC-only; prctl is Linux-only.
+    def self.die_with_parent(parent_pid : LibC::PidT) : Nil
+      {% if flag?(:linux) %}
+        LibC.prctl(LibC::PR_SET_PDEATHSIG, 9_u64)
+        LibC._exit(1) if LibC.getppid != parent_pid
+      {% end %}
     end
 
     # The user's home directory, without which no session may start: an empty
