@@ -33,6 +33,21 @@ private def with_authorized_keys(contents : String, &)
   end
 end
 
+# Comment lines without end, as a file still being appended to would look.
+private class EndlessIO < IO
+  getter served = 0
+
+  def read(slice : Bytes) : Int32
+    slice.fill('\n'.ord.to_u8)
+    @served += slice.size
+    slice.size
+  end
+
+  def write(slice : Bytes) : Nil
+    raise IO::Error.new("read only")
+  end
+end
+
 describe AgeSh::AuthorizedKeys do
   it "authorizes a key written exactly as it was sent" do
     key = age_recipient(0_u8)
@@ -148,6 +163,67 @@ describe AgeSh::AuthorizedKeys do
         Dir.delete(path)
         Dir.delete(dir)
         Dir.delete(home)
+      end
+    end
+  end
+
+  describe "bounded, single-open reading" do
+    it "refuses a symbolic link in place of the key file" do
+      key = age_recipient(0_u8)
+      with_authorized_keys("#{key}\n") do |path|
+        target = "#{path}.real"
+        File.rename(path, target)
+        File.symlink(target, path)
+        begin
+          refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+          assert AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
+        ensure
+          File.delete(path)
+          File.rename(target, path)
+        end
+      end
+    end
+
+    it "refuses a FIFO without waiting for a writer" do
+      key = age_recipient(0_u8)
+      with_authorized_keys("") do |path|
+        File.delete(path)
+        assert_equal 0, LibC.mkfifo(path, 0o600)
+        refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+        assert AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
+      end
+    end
+
+    it "accepts a file exactly at the size cap and refuses one byte more" do
+      key = age_recipient(0_u8)
+      head = "#{key}\n"
+      filler = "#\n" * ((65_536 - head.bytesize) // 2)
+      contents = head + filler
+      contents += "\n" * (65_536 - contents.bytesize)
+      with_authorized_keys(contents) do |path|
+        assert AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+        File.write(path, "#{contents}\n")
+        refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+        assert AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
+      end
+    end
+
+    it "stops reading a source that never ends, whatever size it reported" do
+      endless = EndlessIO.new
+      contents, reason = AgeSh::AuthorizedKeys.read_capped("endless", endless)
+      assert_nil contents
+      assert reason
+      assert endless.served <= 2 * AgeSh::AuthorizedKeys::MAX_FILE_BYTES
+    end
+
+    it "accepts a line exactly at the length cap and refuses the file for a longer one" do
+      key = age_recipient(0_u8)
+      comment = "#" + "x" * 1023
+      with_authorized_keys("#{comment}\r\n#{key}\n") do |path|
+        assert AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+        File.write(path, "#{key}\n#{comment}x\n")
+        refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+        assert AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
       end
     end
   end

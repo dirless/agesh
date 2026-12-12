@@ -24,7 +24,7 @@ echo "age1..." >> ~/.age/authorized_keys       # server: authorize a client key
 
 `agesh keygen -f` overwrites an existing identity. `authorized_keys` is one `age1...` key per line; `#` comments are allowed, and the same key matches in either bech32 case.
 
-The server refuses an `authorized_keys` file, a `~/.age` directory, or a home directory that another user could write to (the same rule as `sshd`'s `StrictModes`). The key file and its directory must also belong to the user, root, or the account the server runs as. Since an upgrade may start enforcing this on a file that used to work, tighten the permissions:
+The server refuses an `authorized_keys` file, a `~/.age` directory, or a home directory that another user could write to (the same rule as `sshd`'s `StrictModes`). The key file and its directory must also belong to the user or root. The key file must be a regular file, not a symbolic link, of at most 64 KiB with no line over 1024 bytes; otherwise it authorizes nobody and the server logs why. Since an upgrade may start enforcing this on a file that used to work, tighten the permissions:
 
 ```sh
 chmod 700 ~/.age && chmod 600 ~/.age/authorized_keys

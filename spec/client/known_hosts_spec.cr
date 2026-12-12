@@ -252,4 +252,13 @@ describe AgeSh::Client::KnownHosts do
       end
     end
   end
+
+  it "refuses a FIFO without waiting for a writer" do
+    with_known_hosts do |path|
+      assert_equal 0, LibC.mkfifo(path, 0o600)
+      known = AgeSh::Client::KnownHosts.new(path)
+      error = assert_raises(AgeSh::Error) { known.lookup("example.com", 2202) }
+      assert_includes error.message.to_s, "not a regular file"
+    end
+  end
 end

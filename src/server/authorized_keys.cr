@@ -11,24 +11,30 @@ module AgeSh
     # Mode bits that let somebody other than the owner write.
     GROUP_OR_WORLD_WRITE = 0o022
 
+    # The server reads this user-controlled file before the peer has proved
+    # anything, so both sizes are bounded and a file over either authorizes
+    # nobody. 64 KiB holds several hundred keys with comments; a key is 62
+    # characters, so 1 KiB a line leaves ample room for one.
+    MAX_FILE_BYTES = 64 * 1024
+    MAX_LINE_BYTES = 1024
+
     # Whether `pubkey_str` is authorized by the file at `path` for the account
     # whose uid is `target_uid`, which is the account the session would run as.
     # A missing or unreadable file authorizes nobody, and neither does one that
-    # another local user could have written: see `insecure_path_reason`.
+    # is refused: see `insecure_path_reason`.
     #
     # A line matches when it spells the key exactly (the fast path, and what
     # the client sends) or when it decodes to the same public-key bytes: age
     # keys are bech32, which is case-insensitive, so the same key may be
     # written in either case.
     def self.authorized?(path : String, pubkey_str : String, target_uid : LibC::UidT) : Bool
-      if reason = insecure_path_reason(path, target_uid)
-        Logger.error("Refusing #{path}: #{reason}")
-        return false
-      end
+      contents, reason = read_trusted(path, target_uid)
+      Logger.error("Refusing #{path}: #{reason}") if reason
+      return false unless contents
 
       expected = decode_public_key(pubkey_str)
 
-      File.each_line(path) do |line|
+      contents.each_line do |line|
         key = key_on(line)
         next unless key
 
@@ -36,22 +42,65 @@ module AgeSh
         return true if expected && decode_public_key(key) == expected
       end
       false
-    rescue File::NotFoundError | IO::Error
-      false
     end
 
-    # The sshd StrictModes check, applied at read time: the key file and the
-    # .age directory holding it must not be writable by group or other, and must
-    # belong to the account the session is for or to root, as sshd accepts a key
-    # file root provisioned. Without it a local user who can write anywhere in a
-    # home directory can plant a key there and log in as its owner.
+    # Why the file at `path` is refused: it is a link or not a regular file, it
+    # is over a size cap, or it fails the sshd StrictModes check, under which the
+    # key file and the .age directory holding it must not be writable by group or
+    # other, and must belong to the account the session is for or to root, as
+    # sshd accepts a key file root provisioned. Without that a local user who can
+    # write anywhere in a home directory can plant a key there and log in as its
+    # owner.
     #
-    # nil means the path is acceptable; anything else is the reason it is not.
+    # nil means the file is acceptable; anything else is the reason it is not.
     # A path that does not exist is not "insecure", it just authorizes nobody.
     def self.insecure_path_reason(path : String, target_uid : LibC::UidT) : String?
-      file = File.info?(path)
-      return unless file
+      read_trusted(path, target_uid)[1]
+    end
 
+    # The contents of an acceptable file, or why it is refused; neither for a
+    # file that is not there. The file is opened once, and both the checks and
+    # the read use that descriptor, so it cannot be swapped between them.
+    private def self.read_trusted(path : String, target_uid : LibC::UidT) : {String?, String?}
+      io = SafeOpen.read_only(path)
+      if io.is_a?(Errno)
+        return {nil, nil} if io == Errno::ENOENT || io == Errno::ENOTDIR
+        return {nil, "#{path} is a symbolic link"} if io == Errno::ELOOP
+        return {nil, "cannot open #{path}: #{io.message}"}
+      end
+
+      begin
+        if reason = permission_reason(path, io.info, target_uid)
+          {nil, reason}
+        else
+          read_capped(path, io)
+        end
+      ensure
+        io.close
+      end
+    rescue ex : File::Error | IO::Error
+      {nil, "cannot read #{path}: #{ex.message}"}
+    end
+
+    # Bounded by the bytes actually read, not by the size `fstat` reported, so a
+    # file that grows while it is read is refused like any other oversized one.
+    # Returns the contents or why they are refused.
+    def self.read_capped(path : String, io : IO) : {String?, String?}
+      buffer = IO::Memory.new
+      if IO.copy(io, buffer, MAX_FILE_BYTES + 1) > MAX_FILE_BYTES
+        return {nil, "#{path} is larger than #{MAX_FILE_BYTES} bytes"}
+      end
+
+      contents = buffer.to_s
+      if contents.each_line.any? { |line| line.bytesize > MAX_LINE_BYTES }
+        return {nil, "#{path} has a line longer than #{MAX_LINE_BYTES} bytes"}
+      end
+      {contents, nil}
+    end
+
+    # `file` is the open descriptor's own stat. The directories are looked up by
+    # path: only their owner, root, or anyone these checks refuse can swap them.
+    private def self.permission_reason(path : String, file : File::Info, target_uid : LibC::UidT) : String?
       dir_path = File.dirname(path)
       dir = File.info?(dir_path)
       home_path = File.dirname(dir_path)

@@ -98,17 +98,16 @@ module AgeSh
         content.to_s.lchop(BOM)
       end
 
-      # O_NOFOLLOW refuses a link planted at the path, and the checks run on the
-      # open descriptor's own stat, so a file swapped in between a path check and
-      # the open is still caught.
+      # The checks run on the open descriptor's own stat, so a file swapped in
+      # between a path check and the open is still caught. See `SafeOpen` for
+      # what the open itself refuses.
       private def open_verified(& : IO::FileDescriptor ->) : Nil
-        fd = LibC.open(@path, LibC::O_RDONLY | LibC::O_NOFOLLOW | LibC::O_CLOEXEC)
-        if fd < 0
-          reason = Errno.value == Errno::ELOOP ? "is a symbolic link" : Errno.value.to_s
+        io = SafeOpen.read_only(@path)
+        if io.is_a?(Errno)
+          reason = io == Errno::ELOOP ? "is a symbolic link" : io.to_s
           raise Error.new("cannot open known_hosts #{@path}: #{reason}")
         end
 
-        io = IO::FileDescriptor.new(fd)
         begin
           check_file(io.info)
           yield io
