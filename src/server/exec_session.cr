@@ -78,13 +78,7 @@ module AgeSh
 
       if pid == 0
         # === CHILD PROCESS — no Crystal GC calls past this point ===
-        {% if flag?(:linux) %}
-          # Die with the parent if it crashes, and be early about it: a parent
-          # that died before the call leaves this process orphaned, and the
-          # getppid re-check is the only way to notice.
-          LibC.prctl(LibC::PR_SET_PDEATHSIG, 9_u64)
-          LibC._exit(1) if LibC.getppid != parent_pid
-        {% end %}
+        UserSession.die_with_parent(parent_pid)
         LibC.setsid
 
         # Wire up pipes: child reads from stdin, writes to stdout/stderr.
@@ -101,6 +95,7 @@ module AgeSh
         ChildFds.close_inherited(max_fd)
 
         UserSession.drop_privileges(user_info, groups)
+        UserSession.die_with_parent(parent_pid)
         UserSession.apply_rlimits
         # The umask is inherited verbatim from the server, which may be loose:
         # set the same one a shell session gets.
