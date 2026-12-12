@@ -354,4 +354,25 @@ describe AgeSh::Client::KnownHosts do
       assert_nil known.lookup("fe80::a%eth0", 2202)
     end
   end
+
+  # Split on LF only, a CR-only file starting with "#" would be one long comment.
+  it "refuses a bare CR instead of ignoring the pins behind it" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      {
+        "# pins\rexample.com:2202 age1pinned\r"   => 1,
+        "# pins\nexample.com:2202 age1pinned\r"   => 2,
+        "# pins\r\n# old\rexample.com:2202 k\r\n" => 2,
+      }.each do |content, line|
+        File.write(path, content)
+        File.chmod(path, 0o600)
+
+        error = assert_raises(AgeSh::Error) { known.lookup("example.com", 2202) }
+        assert_includes error.message.to_s, "#{path} line #{line}"
+        assert_includes error.message.to_s, "carriage return"
+        assert_raises(AgeSh::Error) { known.record("b.example", 2202, "age1b") }
+        assert_equal content, File.read(path)
+      end
+    end
+  end
 end

@@ -121,7 +121,22 @@ module AgeSh
       private def read_verified : String
         content = IO::Memory.new
         open_verified { |io| IO.copy(io, content) }
-        content.to_s.lchop(BOM)
+        text = content.to_s.lchop(BOM)
+        refuse_bare_carriage_return(text)
+        text
+      end
+
+      # Lines end in LF or CRLF. A CR alone would hide the lines after it inside
+      # the one before, and behind a comment that drops every pin in the file.
+      private def refuse_bare_carriage_return(text : String) : Nil
+        bytes = text.to_slice
+        bytes.each_with_index do |byte, index|
+          next unless byte == '\r'.ord
+          next if bytes[index + 1]? == '\n'.ord
+          number = bytes[0, index].count('\n'.ord.to_u8) + 1
+          raise Error.new(
+            "bare carriage return in known_hosts #{@path} line #{number}; end lines with LF or CRLF")
+        end
       end
 
       # The checks run on the open descriptor's own stat, so a file swapped in
