@@ -9,6 +9,16 @@ module AgeSh
       MIN_BACKOFF = 10.milliseconds
       MAX_BACKOFF = 1.second
 
+      # TCP keepalive on accepted sockets. A client that vanishes without a FIN
+      # or RST would otherwise hold its session slot for as long as the session
+      # is idle. A quiet peer is probed after KEEPALIVE_IDLE seconds and given up
+      # after KEEPALIVE_COUNT unanswered probes, KEEPALIVE_INTERVAL seconds
+      # apart: two minutes in all. A live but idle client's kernel answers the
+      # probes, so it is never cut off.
+      KEEPALIVE_IDLE     = 60
+      KEEPALIVE_INTERVAL = 10
+      KEEPALIVE_COUNT    =  6
+
       # The listening socket for `config`. Without `ipv6?` a host name is resolved
       # to IPv4 only. On "::" the system's `net.ipv6.bindv6only` decides whether
       # IPv4 clients are accepted too; its default on Linux is that they are.
@@ -76,6 +86,10 @@ module AgeSh
         # Records are written whole, so Nagle only ever holds back a small
         # control record (a resize, an exit code) behind an unacknowledged one.
         client.tcp_nodelay = true
+        client.keepalive = true
+        client.tcp_keepalive_idle = KEEPALIVE_IDLE
+        client.tcp_keepalive_interval = KEEPALIVE_INTERVAL
+        client.tcp_keepalive_count = KEEPALIVE_COUNT
 
         unless @limiter.try_acquire
           Logger.warn("Refusing connection from #{client_addr}: #{@config.max_connections} connections already open")

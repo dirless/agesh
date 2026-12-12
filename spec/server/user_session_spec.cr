@@ -18,6 +18,24 @@ private def drop_privileges_exit_code(user_info : AgeSh::UserInfo) : Int32
   AgeSh::UserSession.exit_code(AgeSh::UserSession.wait(pid))
 end
 
+private def with_slave_pty(&)
+  master_fd, slave_path = AgeSh::PTY.allocate
+  slave_fd = LibC.open(slave_path, LibC::O_RDWR | LibC::O_NOCTTY | LibC::O_CLOEXEC)
+  begin
+    raise "cannot open #{slave_path}: #{Errno.value}" if slave_fd < 0
+    yield slave_fd
+  ensure
+    LibC.close(slave_fd) if slave_fd >= 0
+    LibC.close(master_fd)
+  end
+end
+
+private def terminal_stat(fd : Int32) : LibC::Stat
+  stat = uninitialized LibC::Stat
+  raise "fstat failed: #{Errno.value}" if LibC.fstat(fd, pointerof(stat)) < 0
+  stat
+end
+
 describe AgeSh::UserSession do
   describe ".wait" do
     it "reports the child's exit code after Crystal's reaper already reaped it" do
@@ -83,6 +101,51 @@ describe AgeSh::UserSession do
       end
 
       assert_equal 0, AgeSh::UserSession.exit_code(AgeSh::UserSession.wait(pid))
+    end
+  end
+
+  describe ".assign_terminal" do
+    # Handing a terminal to somebody else takes root; to oneself it does not, so
+    # the mode and the failure paths are testable without it.
+    it "lets the tty group write when the slave belongs to it" do
+      with_slave_pty do |slave|
+        LibC.fchmod(slave, 0o666)
+        AgeSh::UserSession.assign_terminal(slave, LibC.getuid, terminal_stat(slave).st_gid)
+
+        stat = terminal_stat(slave)
+        assert_equal LibC.getuid, stat.st_uid
+        assert_equal 0o620, (stat.st_mode & 0o7777).to_i
+      end
+    end
+
+    it "gives the group nothing when it is not the tty group, and keeps the group" do
+      with_slave_pty do |slave|
+        gid = terminal_stat(slave).st_gid
+        [gid + 1, nil].each do |tty_gid|
+          LibC.fchmod(slave, 0o666)
+          AgeSh::UserSession.assign_terminal(slave, LibC.getuid, tty_gid)
+
+          assert_equal 0o600, (terminal_stat(slave).st_mode & 0o7777).to_i
+          assert_equal gid, terminal_stat(slave).st_gid
+        end
+      end
+    end
+
+    it "raises when the owner cannot be changed" do
+      skip "the server is root" if LibC.geteuid == 0
+
+      with_slave_pty do |slave|
+        error = assert_raises(AgeSh::Error) do
+          AgeSh::UserSession.assign_terminal(slave, LibC.getuid + 1)
+        end
+        assert_includes error.message.to_s, "fchown"
+      end
+    end
+
+    it "raises on a descriptor that is not open" do
+      assert_raises(AgeSh::Error) do
+        AgeSh::UserSession.assign_terminal(-1, LibC.getuid)
+      end
     end
   end
 

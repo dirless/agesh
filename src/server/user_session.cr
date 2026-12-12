@@ -1,3 +1,5 @@
+require "system/group"
+
 module AgeSh
   # Fork, set user credentials, and exec the target user's shell.
   # The child process must call execve immediately: no Crystal runtime after fork.
@@ -81,6 +83,18 @@ module AgeSh
       slave_fd = LibC.open(slave_path, LibC::O_RDWR | LibC::O_NOCTTY | LibC::O_CLOEXEC)
       raise Error.new("Failed to open slave PTY: #{Errno.value}") if slave_fd < 0
 
+      # grantpt left the terminal owned by the server. A server that is going to
+      # drop privileges hands it to the session user first, or the user cannot
+      # reopen their own tty; a session without that does not start.
+      if LibC.geteuid == 0
+        begin
+          assign_terminal(slave_fd, user_info.uid)
+        rescue ex
+          LibC.close(slave_fd)
+          raise ex
+        end
+      end
+
       pid = LibC.fork
       if pid < 0
         errno = Errno.value
@@ -127,6 +141,28 @@ module AgeSh
         Logger.debug("Child process spawned: pid=#{pid}")
         pid
       end
+    end
+
+    # Make `uid` the owner of the terminal open on `fd`, as sshd does. The group
+    # is left as devpts set it: when that is `tty_gid` it may write (mode 0620,
+    # for write(1) and wall), otherwise nobody but the owner gets access (0600).
+    # Runs in the parent, before the fork. Raises Error when any step fails.
+    def self.assign_terminal(fd : Int32, uid : LibC::UidT, tty_gid : LibC::GidT? = tty_group_id) : Nil
+      # A gid of -1 tells fchown to keep the current group.
+      if LibC.fchown(fd, uid, LibC::GidT::MAX) < 0
+        raise Error.new("fchown of the slave PTY failed: #{Errno.value}")
+      end
+
+      stat = uninitialized LibC::Stat
+      raise Error.new("fstat of the slave PTY failed: #{Errno.value}") if LibC.fstat(fd, pointerof(stat)) < 0
+
+      mode = stat.st_gid == tty_gid ? 0o620 : 0o600
+      raise Error.new("fchmod of the slave PTY failed: #{Errno.value}") if LibC.fchmod(fd, mode) < 0
+    end
+
+    # The gid of the tty group, nil on a system without one.
+    def self.tty_group_id : LibC::GidT?
+      System::Group.find_by?(name: "tty").try(&.id.to_u32)
     end
 
     # Have the kernel SIGKILL this child when the server dies. Linux clears the

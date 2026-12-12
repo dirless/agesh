@@ -61,6 +61,18 @@ private def without_free_fds(&)
   end
 end
 
+# The kernel's timer column for the server's end of a loopback connection, from
+# /proc/net/tcp; "02" is the keepalive timer.
+private def server_socket_timer(server_port : Int32, client_port : Int32) : {String, Int64}?
+  File.each_line("/proc/net/tcp") do |line|
+    fields = line.split
+    next unless fields[1].ends_with?(":%04X" % server_port) && fields[2].ends_with?(":%04X" % client_port)
+    kind, ticks = fields[5].split(':')
+    return {kind, ticks.to_i64(16)}
+  end
+  nil
+end
+
 private def with_listener(&)
   server = TCPServer.new("127.0.0.1", 0)
   config = AgeSh::Server::Config.new(max_connections: 1, max_connections_per_address: 1)
@@ -108,6 +120,25 @@ describe AgeSh::Server::Listener do
       sleep 1.second
       assert_running(ended)
       assert_served(port)
+    end
+  end
+
+  it "enables keepalive on accepted sockets" do
+    skip "needs /proc/net/tcp" unless File.exists?("/proc/net/tcp")
+
+    with_listener do |listener, _server, port|
+      client = TCPSocket.new("127.0.0.1", port)
+      begin
+        run_listener(listener)
+        sleep 200.milliseconds
+
+        kind, ticks = server_socket_timer(port, client.local_address.port) || raise "no server socket"
+        assert_equal "02", kind
+        # In USER_HZ (100 a second); the system default is two hours.
+        assert ticks <= AgeSh::Server::Listener::KEEPALIVE_IDLE * 100, "idle time is #{ticks} ticks"
+      ensure
+        client.close rescue nil
+      end
     end
   end
 
