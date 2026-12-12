@@ -324,4 +324,34 @@ describe AgeSh::Client::KnownHosts do
       refute File.exists?(path)
     end
   end
+
+  it "treats case and a trailing dot as the same host" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      known.record("Example.COM.", 2202, "age1pinned")
+
+      assert_equal "example.com:2202 age1pinned\n", File.read(path)
+      ["example.com", "EXAMPLE.com", "example.com.", "Example.Com."].each do |host|
+        assert_equal "age1pinned", known.lookup(host, 2202)
+      end
+    end
+  end
+
+  it "still matches pins recorded with mixed case or a trailing dot" do
+    with_known_hosts do |path|
+      File.write(path, "Build.Example.com:2202 age1mixed\n" \
+                       "dotted.example.:2202 age1dotted\n" \
+                       "[FE80::A%Eth0]:2202 age1v6\n", perm: 0o600)
+      File.chmod(path, 0o600)
+
+      known = AgeSh::Client::KnownHosts.new(path)
+      assert_equal "age1mixed", known.lookup("Build.Example.com", 2202)
+      assert_equal "age1mixed", known.lookup("build.example.com", 2202)
+      assert_equal "age1dotted", known.lookup("dotted.example.", 2202)
+      assert_equal "age1dotted", known.lookup("dotted.example", 2202)
+      assert_equal "age1v6", known.lookup("fe80::a%Eth0", 2202)
+      # An interface name is case sensitive, so the zone is compared as written.
+      assert_nil known.lookup("fe80::a%eth0", 2202)
+    end
+  end
 end

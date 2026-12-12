@@ -58,7 +58,7 @@ module AgeSh
         pinned = nil
         read_verified.each_line.with_index(1) do |line, number|
           host_label, key = parse_line(line, number) || next
-          pinned ||= key if host_label == label
+          pinned ||= key if normalize_label(host_label) == label
         end
         pinned
       rescue ex : File::Error
@@ -172,7 +172,27 @@ module AgeSh
 
       # A bracketed IPv6 host keeps the port separator unambiguous.
       private def label_for(host : String, port : Int32) : String
+        host = normalize_host(host)
         host.includes?(':') ? "[#{host}]:#{port}" : "#{host}:#{port}"
+      end
+
+      # A label as the file spells it, in the form `label_for` builds, so that a
+      # pin written with capitals or a trailing dot still matches.
+      private def normalize_label(label : String) : String
+        host, _, port = label.rpartition(':')
+        if host.starts_with?('[')
+          "[#{normalize_host(host[1...-1])}]:#{port}"
+        else
+          "#{normalize_host(host)}:#{port}"
+        end
+      end
+
+      # Host names are case-insensitive (in ASCII only) and a trailing dot names
+      # the same host. The zone of an IPv6 address is an interface name, which
+      # is case-sensitive, so it is kept as written.
+      private def normalize_host(host : String) : String
+        address, separator, zone = host.partition('%')
+        "#{address.downcase(Unicode::CaseOptions::ASCII).rchop('.')}#{separator}#{zone}"
       end
     end
   end
