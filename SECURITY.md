@@ -56,6 +56,14 @@ server, made over a network an attacker fully controls, can be answered by that
 attacker, who then becomes the pinned key. Compare the host key out of band
 (`agesh-server` prints it at startup) if first contact is not trusted.
 
+## Which accounts get a session
+
+A key in `~/.age/authorized_keys` is not enough when the account's shell is
+`nologin` or `false`, or its shadow expiry date has passed: shell and command
+sessions are both refused. Commands are otherwise executed directly, not through
+the account's shell, so restricted shells (`git-shell`, `rbash`, a forced menu)
+do not limit what a key holder can run.
+
 ## Copying files
 
 The copy path executes the remote command without a shell, so a remote path is

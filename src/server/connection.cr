@@ -12,12 +12,15 @@ module AgeSh
       # default reads it from the account's own home; a spec supplies its own so
       # it can authenticate without touching a real ~/.age. `on_authenticated` is
       # called once the client has proved its key, and never if it does not.
+      # `user_lookup` replaces the passwd lookup of the session's account, so a
+      # spec can give its own account another shell.
       def initialize(
         @socket : TCPSocket,
         @config : Config,
         @host_key : HostKey::Key,
         @key_paths : Proc(String, {String, LibC::UidT}?)? = nil,
         @on_authenticated : Proc(Nil)? = nil,
+        @user_lookup : Proc(String, UserInfo?) = ->(name : String) { UserInfo.lookup(name) },
       )
       end
 
@@ -60,7 +63,7 @@ module AgeSh
         @on_authenticated.try(&.call)
 
         # Look up the user
-        user_info = UserInfo.lookup(username)
+        user_info = @user_lookup.call(username)
         raise Error.new("User #{Sanitize.text(username)} not found") unless user_info
 
         # Phase 3: Read next message to determine session type
@@ -72,6 +75,14 @@ module AgeSh
         # The pre-session protocol is over, so the read deadline set by the
         # caller must not outlive it: an idle session reads nothing for hours.
         @socket.read_timeout = nil
+
+        # Both session kinds are refused alike, as the answer to their setup.
+        if refusal = AccountPolicy.refusal(user_info)
+          ready = Messages.write_session_ready(false, refusal)
+          DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
+          Logger.warn("Session rejected for user=#{Sanitize.text(username)} shell=#{Sanitize.text(user_info.shell || "")}: #{refusal}")
+          return
+        end
 
         case msg_type
         when Constants::MSG_SESSION_SETUP

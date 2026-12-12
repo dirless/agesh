@@ -1,0 +1,119 @@
+require "socket"
+require "system/user"
+require "../support/minitest_helper"
+
+private def refusal_host_key : AgeSh::Server::HostKey::Key
+  keypair = Age.keygen
+  _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
+  _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
+  AgeSh::Server::HostKey::Key.new(keypair.public_key.value, public_bytes, secret_bytes)
+end
+
+# Authenticates against a `Connection` whose account has `shell` as its login
+# shell, sends `setup`, and returns the server's session ready answer. The ids
+# are the spec's own, so a session the server wrongly accepts really starts.
+private def session_answer(shell : String?, setup : Bytes) : {Bool, String}
+  host_key = refusal_host_key
+  username = System::User.find_by(id: LibC.getuid.to_s).username
+  keypair = Age.keygen
+  _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
+  _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
+
+  key_path = File.tempname("agesh-refusal-keys")
+  File.write(key_path, "#{keypair.public_key.value}\n", perm: 0o600)
+  listener = TCPServer.new("127.0.0.1", 0)
+  socket = TCPSocket.new("127.0.0.1", listener.local_address.port)
+  server_socket = listener.accept
+  begin
+    resolver = Proc(String, {String, LibC::UidT}?).new { |_name| {key_path, LibC.getuid} }
+    lookup = Proc(String, AgeSh::UserInfo?).new do |name|
+      AgeSh::UserInfo.new(name, LibC.getuid, LibC.getgid, "/", shell)
+    end
+    connection = AgeSh::Server::Connection.new(
+      server_socket, AgeSh::Server::Config.new, host_key, resolver, user_lookup: lookup)
+    finished = Channel(Nil).new(1)
+    spawn do
+      connection.run
+      finished.send(nil)
+    end
+
+    result = AgeSh::Handshake.client(socket, host_key.public_bytes)
+    transcript = AgeSh::Crypto::Transcript.digest(
+      result.client_pub, result.server_pub, result.host_pub, result.nonce
+    )
+    AgeSh::Authentication.client(
+      result.transport, socket, transcript, username,
+      keypair.public_key.value, secret_bytes, public_bytes
+    )
+    AgeSh::Framer.write_frame(socket, result.transport.send_frame(AgeSh::Constants::TAG_DATA, setup))
+    record = AgeSh::RecordReader.new(result.transport, socket)
+      .next(Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE))
+    raise "expected a session ready" unless record
+    answer = AgeSh::Messages.read_session_ready(record[1])
+
+    socket.close
+    select
+    when finished.receive
+    when timeout(10.seconds)
+      raise "the connection did not end"
+    end
+    answer
+  ensure
+    socket.close rescue nil
+    server_socket.close rescue nil
+    listener.close rescue nil
+    File.delete(key_path) rescue nil
+  end
+end
+
+private def exec_setup : Bytes
+  AgeSh::Messages.write_exec_setup(["true"])
+end
+
+private def shell_setup : Bytes
+  AgeSh::Messages.write_session_setup("xterm", 24_u32, 80_u32, {} of String => String)
+end
+
+describe "sessions for an account that may not log in" do
+  it "refuses a command for a nologin shell" do
+    ready, message = session_answer("/usr/sbin/nologin", exec_setup)
+    refute ready, "a command ran for a nologin account"
+    assert_includes message, "does not permit"
+  end
+
+  it "refuses a command for a false shell at any path" do
+    ready, _ = session_answer("/opt/custom/bin/false", exec_setup)
+    refute ready, "a command ran for a false-shell account"
+  end
+
+  it "refuses an interactive shell for a nologin shell" do
+    ready, message = session_answer("/sbin/nologin", shell_setup)
+    refute ready, "a shell session started for a nologin account"
+    assert_includes message, "does not permit"
+  end
+
+  it "runs a command for an ordinary shell, listed in /etc/shells or not" do
+    ready, message = session_answer("/opt/custom/bin/fish", exec_setup)
+    assert ready, message
+  end
+
+  it "runs a command for an empty shell field, which means /bin/sh" do
+    ready, message = session_answer(nil, exec_setup)
+    assert ready, message
+  end
+end
+
+describe AgeSh::Server::AccountPolicy do
+  describe ".expired?" do
+    it "expires an account from its expiry day on" do
+      refute AgeSh::Server::AccountPolicy.expired?(20_000, 19_999)
+      assert AgeSh::Server::AccountPolicy.expired?(20_000, 20_000)
+      assert AgeSh::Server::AccountPolicy.expired?(20_000, 20_001)
+      assert AgeSh::Server::AccountPolicy.expired?(0, 20_000)
+    end
+
+    it "never expires an account without an expiry day" do
+      refute AgeSh::Server::AccountPolicy.expired?(-1, 20_000)
+    end
+  end
+end
