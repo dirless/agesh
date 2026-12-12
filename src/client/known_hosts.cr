@@ -20,6 +20,13 @@ module AgeSh
       # renamed over the old one, so a reader never sees a half-written file.
       TEMP_PREFIX = ".known_hosts"
 
+      # The first field of a pin, `host:port` or `[ipv6]:port`.
+      LABEL = /\A(\[[^\]]+\]|[^\[\]:]+):\d+\z/
+
+      # Some editors put this in front of the first line, which would otherwise
+      # become part of its host name.
+      BOM = "\uFEFF"
+
       getter path : String
 
       # `AGESH_KNOWN_HOSTS` overrides the default so both binaries (and tests)
@@ -38,19 +45,18 @@ module AgeSh
       #
       # A pin read from a file another local user could have written, or through
       # a link, is an `Error`: trusting it would defeat the pin entirely, so the
-      # connection is refused instead.
+      # connection is refused instead. So is any line that is not a pin, a comment
+      # or blank: skipping it could make a pinned host look new.
       def lookup(host : String, port : Int32) : String?
         return unless File.info?(@path, follow_symlinks: false)
         SafePath.check_directory(File.dirname(@path), "known_hosts directory")
         label = label_for(host, port)
-        read_verified.each_line do |line|
-          entry = line.strip
-          next if entry.empty? || entry.starts_with?('#')
-          fields = entry.split
-          next unless fields.size == 2
-          return fields[1] if fields[0] == label
+        pinned = nil
+        read_verified.each_line.with_index(1) do |line, number|
+          host_label, key = parse_line(line, number) || next
+          pinned ||= key if host_label == label
         end
-        nil
+        pinned
       rescue ex : File::Error
         raise Error.new("cannot read known_hosts #{@path}: #{ex.message}")
       end
@@ -69,11 +75,27 @@ module AgeSh
         raise Error.new("cannot write known_hosts #{@path}: #{ex.message}")
       end
 
+      # The label and key of a pin line, or nil for a blank or comment line. A
+      # pin may be followed by a `#` comment.
+      private def parse_line(line : String, number : Int32) : {String, String}?
+        entry = line.strip
+        return if entry.empty? || entry.starts_with?('#')
+        if entry.valid_encoding?
+          fields = entry.split
+          comment = fields[2]?
+          if fields.size >= 2 && LABEL.matches?(fields[0]) && (!comment || comment.starts_with?('#'))
+            return {fields[0], fields[1]}
+          end
+        end
+        raise Error.new(
+          "malformed entry at #{@path} line #{number}; expected \"host:port key [# comment]\"")
+      end
+
       # Reads the whole file through a descriptor opened no-follow.
       private def read_verified : String
         content = IO::Memory.new
         open_verified { |io| IO.copy(io, content) }
-        content.to_s
+        content.to_s.lchop(BOM)
       end
 
       # O_NOFOLLOW refuses a link planted at the path, and the checks run on the

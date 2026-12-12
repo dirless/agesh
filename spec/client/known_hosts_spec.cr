@@ -63,6 +63,83 @@ describe AgeSh::Client::KnownHosts do
     end
   end
 
+  it "keeps the pin on a line with a trailing comment" do
+    with_known_hosts do |path|
+      File.write(path, "example.com:2202 age1pinned # build box\n" \
+                       "other.example:2202\tage1other\t#tagged\n")
+      File.chmod(path, 0o600)
+
+      known = AgeSh::Client::KnownHosts.new(path)
+      assert_equal "age1pinned", known.lookup("example.com", 2202)
+      assert_equal "age1other", known.lookup("other.example", 2202)
+    end
+  end
+
+  # Skipping a line it cannot parse would make a pinned host look new.
+  it "refuses a malformed line instead of skipping it" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      [
+        "example.com:2202",
+        "example.com:2202 age1pinned build box",
+        "example.com:2202,age1pinned",
+        "example.com age1pinned",
+        "[::1] age1pinned",
+        "example.com 2202 # age1pinned",
+        "example.com:2202 age1a\rother.example:2202 age1b",
+      ].each do |line|
+        File.write(path, "# pins\n#{line}\n")
+        File.chmod(path, 0o600)
+
+        error = assert_raises(AgeSh::Error) { known.lookup("example.com", 2202) }
+        assert_includes error.message.to_s, "#{path} line 2"
+      end
+    end
+  end
+
+  it "refuses a malformed line that follows the matching entry" do
+    with_known_hosts do |path|
+      File.write(path, "example.com:2202 age1pinned\ngarbage\n")
+      File.chmod(path, 0o600)
+
+      known = AgeSh::Client::KnownHosts.new(path)
+      assert_raises(AgeSh::Error) { known.lookup("example.com", 2202) }
+    end
+  end
+
+  it "keeps the pin on the first line of a file with a BOM and CRLF endings" do
+    with_known_hosts do |path|
+      File.write(path, "﻿example.com:2202 age1pinned\r\nother.example:2202 age1other\r\n")
+      File.chmod(path, 0o600)
+
+      known = AgeSh::Client::KnownHosts.new(path)
+      assert_equal "age1pinned", known.lookup("example.com", 2202)
+      assert_equal "age1other", known.lookup("other.example", 2202)
+    end
+  end
+
+  it "does not merge a new pin into a last line that lacks a newline" do
+    with_known_hosts do |path|
+      File.write(path, "a.example:2202 age1a # no newline")
+      File.chmod(path, 0o600)
+
+      known = AgeSh::Client::KnownHosts.new(path)
+      known.record("b.example", 2202, "age1b")
+      assert_equal "age1a", known.lookup("a.example", 2202)
+      assert_equal "age1b", known.lookup("b.example", 2202)
+    end
+  end
+
+  it "refuses a pin line that is not valid UTF-8" do
+    with_known_hosts do |path|
+      File.write(path, Bytes[0xff, 0xfe, 'a'.ord, 0, '\n'.ord, 0])
+      File.chmod(path, 0o600)
+
+      known = AgeSh::Client::KnownHosts.new(path)
+      assert_raises(AgeSh::Error) { known.lookup("example.com", 2202) }
+    end
+  end
+
   it "refuses a group or world writable known_hosts file" do
     with_known_hosts do |path|
       known = AgeSh::Client::KnownHosts.new(path)

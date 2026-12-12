@@ -168,6 +168,25 @@ describe AgeSh::Client::Connect do
       end
     end
 
+    it "refuses a malformed known_hosts line instead of trusting on first contact" do
+      host_key = connection_host_key
+
+      with_connection_known_hosts do |path|
+        File.write(path, "example.com:2202 age1pinned build box\n")
+        File.chmod(path, 0o600)
+        known_hosts = AgeSh::Client::KnownHosts.new(path)
+
+        with_connection(host_key) do |io, _results|
+          error = assert_raises(AgeSh::Error) do
+            AgeSh::Client::Connect.establish(io, "example.com", 2202, known_hosts, IO::Memory.new)
+          end
+          assert_includes error.message.to_s, "malformed entry"
+        end
+
+        assert_equal "example.com:2202 age1pinned build box\n", File.read(path)
+      end
+    end
+
     it "refuses a known_hosts entry that decodes to the wrong length" do
       host_key = connection_host_key
 
