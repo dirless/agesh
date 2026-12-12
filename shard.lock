@@ -2,7 +2,7 @@ version: 2.0
 shards:
   age-crystal:
     git: https://github.com/dirless/age-crystal.git
-    version: 0.6.0
+    version: 0.6.0+git.commit.df1c50fde93fc6a45331bc83e4357dc7900c32c3
 
   ameba:
     git: https://github.com/crystal-ameba/ameba.git

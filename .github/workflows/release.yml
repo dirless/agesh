@@ -5,15 +5,20 @@ on:
     tags:
       - "v*"
 
+# Read-only by default. Only the publish job, which runs no repository or
+# dependency code, gets write access.
+permissions:
+  contents: read
+
 jobs:
-  release:
-    name: Create release
+  test:
+    name: Test
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
         with:
@@ -22,6 +27,14 @@ jobs:
       - run: shards install
       - run: crystal spec
 
+  release:
+    name: Create release
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
       - name: Create release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:

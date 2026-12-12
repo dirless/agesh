@@ -13,7 +13,8 @@ crystal: ">= 1.20.0"
 dependencies:
   age-crystal:
     github: dirless/age-crystal
-    version: ~> 0.6.0
+    # v0.6.0, pinned by commit because an upstream tag can be moved.
+    commit: df1c50fde93fc6a45331bc83e4357dc7900c32c3
 
 targets:
   agesh:
