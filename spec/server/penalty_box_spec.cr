@@ -34,6 +34,9 @@ describe AgeSh::Server::SourceKey do
     AgeSh::Server::SourceKey.loopback?("::1").must_equal true
     AgeSh::Server::SourceKey.loopback?("::ffff:127.0.0.1").must_equal true
     AgeSh::Server::SourceKey.loopback?("192.0.2.1").must_equal false
+    # Same /64 as ::1, but not loopback.
+    AgeSh::Server::SourceKey.loopback?("::2").must_equal false
+    AgeSh::Server::SourceKey.loopback?("::").must_equal false
   end
 end
 

@@ -16,9 +16,14 @@ module AgeSh
         address
       end
 
+      # 127.0.0.0/8 (also as IPv4-mapped IPv6) and ::1 exactly; the rest of
+      # ::/64 is not loopback.
       def self.loopback?(address : String) : Bool
-        key = of(address)
-        key.starts_with?("127.") || key == "0000000000000000/64"
+        return true if of(address).starts_with?("127.")
+        v6 = uninitialized LibC::In6Addr
+        return false unless LibC.inet_pton(LibC::AF_INET6, address, pointerof(v6).as(Void*)) == 1
+        bytes = pointerof(v6).as(UInt8*)
+        (0...15).all? { |i| bytes[i] == 0 } && bytes[15] == 1
       end
     end
 

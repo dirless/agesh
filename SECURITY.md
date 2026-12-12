@@ -51,13 +51,26 @@ splices two connections fails, because the transcript covers the protocol
 version, both ephemeral keys, the host key and a client nonce, and each leg has
 its own transcript.
 
+The challenge wraps reuse age's X25519 construction with agesh's own HKDF
+labels, one for the client challenge and one for the host challenge, so an
+identity also used for age files cannot be fed an age file stanza as a
+challenge (protocol version 8).
+
 Known limitation: pinning is trust-on-first-use. The very first connection to a
 server, made over a network an attacker fully controls, can be answered by that
 attacker, who then becomes the pinned key. Compare the host key out of band
 (`agesh-server` prints it at startup and the client prints it when it pins it) if
-first contact is not trusted.
+first contact is not trusted, or connect with `--strict-host-keys`
+(`AGESH_STRICT_HOST_KEYS=1`), which refuses a server that has no pin yet.
 
 ## Which accounts get a session
+
+The operator can restrict logins with `--allow-users`, `--allow-groups`,
+`--deny-users`, `--deny-groups` and `--no-root-login` (see the README).
+Without them, any account with a usable key file may log in, root included.
+There is no PAM: PAM account and session modules (`pam_access`,
+`pam_faillock`, `pam_limits`, `pam_systemd` and the like) do not apply to
+agesh sessions.
 
 A key in `~/.age/authorized_keys` is not enough when the account's shell is
 `nologin` or `false`, or its shadow expiry date has passed: shell and command
@@ -75,6 +88,16 @@ goes by name: a restricted shell copied or hard linked under a listed name, or
 a wrapper script called `bash`, is not detected. Restrictions applied elsewhere,
 such as in startup files, do not apply to commands either. Shell sessions run
 the account's shell and are not subject to this list.
+
+## Unauthenticated peers
+
+Proving possession only proves that a client holds the key it named, and anyone
+can generate a key, so any peer can get past the proof and cause one passwd
+lookup and one `authorized_keys` read per connection. A source whose connection
+ends without authenticating is penalized and refused at accept for a growing
+time (README, Bounded resources), which throttles repeated attempts. A peer
+with very many addresses can still hold the 32 unauthenticated slots and delay
+new logins; restrict who can reach the port if that matters.
 
 ## Copying files
 

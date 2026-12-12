@@ -82,9 +82,9 @@ module AgeSh
           half in ~/.age/known_hosts and refuse a server that presents a
           different one.
 
-          Connection limits count each IPv6 address on its own, not by /64,
-          so with --ipv6 the per-address limits are weak: one host can use many
-          addresses.
+          Connection limits count a source by its IPv4 address or IPv6 /64.
+          A source whose connection ends without authenticating is refused
+          for a while (5 s, or 30 s after a timeout, doubling up to 10 min).
         HELP
     end
   end

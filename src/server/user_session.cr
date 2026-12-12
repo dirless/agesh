@@ -147,7 +147,9 @@ module AgeSh
       else
         # === PARENT PROCESS ===
         LibC.close(slave_fd)
-        Logger.debug("Child process spawned: pid=#{pid}")
+        # c_argv holds only a raw pointer into login_name, so the string is
+        # named here to keep it reachable until the fork is done.
+        Logger.debug("Child process spawned: pid=#{pid} argv0=#{login_name}")
         pid
       end
     end
