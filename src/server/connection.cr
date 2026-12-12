@@ -13,7 +13,9 @@ module AgeSh
       # it can authenticate without touching a real ~/.age. `on_authenticated` is
       # called once the client has proved its key, and never if it does not.
       # `user_lookup` replaces the passwd lookup of the session's account, so a
-      # spec can give its own account another shell.
+      # spec can give its own account another shell. `peer` is the client's
+      # address for the log lines; by default it is read here, while the socket
+      # is still open.
       def initialize(
         @socket : TCPSocket,
         @config : Config,
@@ -21,7 +23,16 @@ module AgeSh
         @key_paths : Proc(String, {String, LibC::UidT}?)? = nil,
         @on_authenticated : Proc(Nil)? = nil,
         @user_lookup : Proc(String, UserInfo?) = ->(name : String) { UserInfo.lookup(name) },
+        peer : String? = nil,
       )
+        @peer = Sanitize.text(peer || Connection.peer_of(@socket))
+      end
+
+      # A peer that has already reset its connection has no address to report.
+      protected def self.peer_of(socket : TCPSocket) : String
+        socket.remote_address.to_s
+      rescue Socket::Error | IO::Error
+        "unknown"
       end
 
       # True once the data channel is running. The accept loop's pre-session
@@ -59,7 +70,7 @@ module AgeSh
         # uid of the account it belongs to, so authorization binds to the
         # account the session would run as rather than to whoever owns the home.
         key_paths = @key_paths || default_key_paths
-        username = Authentication.server(transport, @socket, transcript, key_paths)
+        username = Authentication.server(transport, @socket, transcript, key_paths, @peer)
         @on_authenticated.try(&.call)
 
         # Look up the user
@@ -82,7 +93,7 @@ module AgeSh
         if refusal = AccountPolicy.refusal(user_info, command)
           ready = Messages.write_session_ready(false, refusal)
           DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
-          Logger.warn("Session rejected for user=#{Sanitize.text(username)} shell=#{Sanitize.text(user_info.shell || "")}: #{refusal}")
+          Logger.warn("Session rejected from #{@peer}: user=#{Sanitize.text(username)} shell=#{Sanitize.text(user_info.shell || "")}: #{refusal}")
           return
         end
 
@@ -95,7 +106,7 @@ module AgeSh
           raise Error.new("Unknown session setup type: #{msg_type ? "0x#{msg_type.to_s(16)}" : "empty"}")
         end
       rescue ex : Exception
-        Logger.error("Connection error: #{Sanitize.text(ex.message || "")}")
+        Logger.error("Connection error from #{@peer}: #{Sanitize.text(ex.message || "")}")
       ensure
         @socket.close rescue nil
       end

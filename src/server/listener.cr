@@ -69,11 +69,13 @@ module AgeSh
       # A failure here costs that client only: a peer that has already reset its
       # connection makes `remote_address` raise, for one.
       private def admit(client : TCPSocket) : Nil
+        # The address is read first, so that a failure after it can name it.
+        client_addr = client.remote_address
+        address = client_addr.address
+
         # Records are written whole, so Nagle only ever holds back a small
         # control record (a resize, an exit code) behind an unacknowledged one.
         client.tcp_nodelay = true
-        client_addr = client.remote_address
-        address = client_addr.address
 
         unless @limiter.try_acquire
           Logger.warn("Refusing connection from #{client_addr}: #{@config.max_connections} connections already open")
@@ -108,14 +110,15 @@ module AgeSh
           raise ex
         end
       rescue ex
-        Logger.warn("Dropping connection: #{ex.message}")
+        from = client_addr ? " from #{client_addr}" : ""
+        Logger.warn("Dropping connection#{from}: #{ex.message}")
         client.close rescue nil
       end
 
       # Runs one connection in its own fiber, with the pre-session deadline.
       private def watch_connection(client : TCPSocket, label : String, address : String, preauth : PreAuthSlot) : Nil
         spawn do
-          conn = Connection.new(client, @config, @host_key, @key_paths, -> { preauth.release })
+          conn = Connection.new(client, @config, @host_key, @key_paths, -> { preauth.release }, peer: label)
 
           # A peer that stops talking mid-handshake would otherwise hold a fiber
           # and an fd for as long as it likes; the connection clears this once
@@ -130,7 +133,7 @@ module AgeSh
           conn.run
           Logger.info("Connection closed from #{label}")
         rescue ex
-          Logger.error("Connection handler error: #{ex.message}")
+          Logger.error("Connection handler error from #{label}: #{Sanitize.text(ex.message || "")}")
           client.close rescue nil
         ensure
           # Deregistering here is what keeps the watchdog's list bounded by the
