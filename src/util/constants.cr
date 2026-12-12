@@ -1,7 +1,7 @@
 module AgeSh
   module Constants
     VERSION          = "0.6.0"
-    PROTOCOL_VERSION = 7_u8
+    PROTOCOL_VERSION = 8_u8
     DEFAULT_PORT     = 2202
 
     # Message types
@@ -56,6 +56,12 @@ module AgeSh
     CONFIRM_KEY_INFO   = "age-terminal.org/v6/confirm-key"
     HOST_MATERIAL_INFO = "age-terminal.org/v6/host-key-challenge"
     HOST_PROOF_INFO    = "age-terminal.org/v6/host-proof"
+
+    # HKDF info labels of the two challenge wraps. They differ from each other
+    # and from the age file label, so neither wrap opens as the other or as an
+    # age file stanza.
+    AUTH_WRAP_INFO = "age-terminal.org/v8/auth-wrap"
+    HOST_WRAP_INFO = "age-terminal.org/v8/host-wrap"
 
     # Paths. "~/" is what File.expand_path(..., home: true) expands; a path
     # without it would resolve against the current directory instead of $HOME.

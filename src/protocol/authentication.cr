@@ -40,7 +40,7 @@ module AgeSh
       end
 
       ephemeral_pub, wrapped = Messages.read_auth_challenge(challenge_data)
-      decrypted, wrap_secret = Crypto::AuthWrap.unwrap_with_shared(ephemeral_pub, wrapped, secret_key_bytes, pub_bytes)
+      decrypted, wrap_secret = Crypto::AuthWrap.unwrap_with_shared(ephemeral_pub, wrapped, secret_key_bytes, pub_bytes, Constants::AUTH_WRAP_INFO)
       expected_size = Constants::CHALLENGE_SIZE + Crypto::Transcript::DIGEST_SIZE
       unless decrypted.size == expected_size
         raise Error.new("Auth failed: wrapped payload is #{decrypted.size} bytes, expected #{expected_size}")
@@ -56,6 +56,7 @@ module AgeSh
       # Send a proof keyed by the wrap secret, so only a holder of the AGE
       # secret key can produce it
       response = Messages.write_auth_response(Crypto::Transcript.proof(wrap_secret, challenge, transcript))
+      Age::Secure.zeroize(wrap_secret, challenge, decrypted)
       Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, response))
 
       # Read auth result and verify the server's key confirmation
@@ -128,7 +129,9 @@ module AgeSh
 
       # Verify the proof is the MAC over this challenge and transcript
       expected = Crypto::Transcript.proof(wrap_secret, challenge, transcript)
-      unless Age::ConstantTime.eq(response, expected)
+      verified = Age::ConstantTime.eq(response, expected)
+      Age::Secure.zeroize(wrap_secret, challenge, plaintext, expected)
+      unless verified
         send_auth_result(transport, io, false, "Authentication failed")
         raise Error.new("Challenge verification failed for #{Sanitize.text(username)}")
       end
@@ -155,8 +158,9 @@ module AgeSh
     # Age::Error for a string that is not an age public key, decodes to the
     # wrong length, or is a low-order point.
     private def self.wrap_to(pubkey_str : String, plaintext : Bytes) : {Bytes, Bytes, Bytes}
-      _, pub_bytes = Age::Bech32.decode(Age::PublicKey.new(pubkey_str).value)
-      Crypto::AuthWrap.wrap_with_shared(plaintext, pub_bytes)
+      hrp, pub_bytes = Age::Bech32.decode(Age::PublicKey.new(pubkey_str).value)
+      raise Error.new("not an age X25519 public key") unless hrp == "age" && pub_bytes.size == 32
+      Crypto::AuthWrap.wrap_with_shared(plaintext, pub_bytes, Constants::AUTH_WRAP_INFO)
     end
 
     # A key is public, but it still ends up in a log line, so only a short

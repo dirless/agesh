@@ -16,6 +16,7 @@ module AgeSh
     HANDSHAKE_TIMEOUT = 60.seconds
 
     def self.run(args : Array(String)) : Nil
+      Dumpable.disable || Logger.warn("could not make the process non-dumpable")
       # Only treat -v/-h as age-cp's own flags when they lead the command line.
       # Mid-command they belong to the wrapped rsync (e.g. -h = human-readable,
       # -v = verbose) and must be forwarded, not intercepted.

@@ -157,7 +157,7 @@ describe AgeSh::Handshake do
         AgeSh::Framer.write_message(io, AgeSh::Messages.write_key_exchange(low_order, nonce))
         server_pub, host_pub = AgeSh::Messages.read_host_key(AgeSh::Framer.read_message(io))
         material = AgeSh::Handshake.host_material(nonce, low_order, server_pub, host_pub)
-        wrap_ephem, wrapped = AgeSh::Crypto::AuthWrap.wrap(material, host_pub)
+        wrap_ephem, wrapped = AgeSh::Crypto::AuthWrap.wrap(material, host_pub, AgeSh::Constants::HOST_WRAP_INFO)
         AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_challenge(wrap_ephem, wrapped))
 
         case outcome = outcomes.receive

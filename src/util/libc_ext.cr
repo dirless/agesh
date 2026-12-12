@@ -206,3 +206,36 @@ module AgeSh
     end
   end
 end
+
+module AgeSh
+  module Dumpable
+    PR_SET_DUMPABLE = 4
+    PR_GET_DUMPABLE = 3
+
+    # Marks the process non-dumpable so a core dump cannot be written and a
+    # same-uid process cannot ptrace it or read /proc/PID/mem, which keeps the
+    # identity, host and session keys out of reach. Linux only; a no-op
+    # elsewhere. Returns false when the call failed.
+    #
+    # RLIMIT_CORE is deliberately left alone: session children inherit rlimits.
+    # The dumpable flag is reset by execve (to 1 for a normal binary, or 0 for
+    # a setuid change of credentials), so the user's shell and commands are
+    # unaffected, and the forked pre-exec child only lives for a few LibC calls.
+    def self.disable : Bool
+      {% if flag?(:linux) %}
+        LibC.prctl(PR_SET_DUMPABLE, 0_u64) == 0
+      {% else %}
+        true
+      {% end %}
+    end
+
+    # Current dumpable flag (1 or 0), or -1 where unsupported.
+    def self.current : Int32
+      {% if flag?(:linux) %}
+        LibC.prctl(PR_GET_DUMPABLE, 0_u64)
+      {% else %}
+        -1
+      {% end %}
+    end
+  end
+end

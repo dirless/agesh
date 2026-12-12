@@ -2,8 +2,13 @@ require "age-crystal"
 
 module AgeSh
   module Crypto
-    # Wraps and unwraps the authentication challenge using the same
-    # X25519 + HKDF + ChaCha20-Poly1305 construction as AGE file encryption.
+    # Wraps and unwraps the authentication challenge using the X25519 + HKDF +
+    # ChaCha20-Poly1305 construction of AGE file encryption, but with an HKDF
+    # info label chosen by the caller (Constants::AUTH_WRAP_INFO or
+    # HOST_WRAP_INFO), never Age::X25519_INFO. An age file stanza made for the
+    # same identity therefore does not open as a challenge, and a client
+    # challenge does not open as a host challenge. There is deliberately no
+    # default label.
     #
     # This proves that the client holds the private key corresponding to the
     # public key in authorized_keys, without exposing the secret key.
@@ -13,15 +18,15 @@ module AgeSh
 
       # Wrap a payload for a recipient's AGE public key.
       # Returns {ephemeral_public_key, wrapped (payload + 16-byte tag)}.
-      def self.wrap(payload : Bytes, recipient_pub_bytes : Bytes) : {Bytes, Bytes}
-        ephem_pub, wrapped, _shared = wrap_with_shared(payload, recipient_pub_bytes)
+      def self.wrap(payload : Bytes, recipient_pub_bytes : Bytes, info : String) : {Bytes, Bytes}
+        ephem_pub, wrapped, _shared = wrap_with_shared(payload, recipient_pub_bytes, info)
         {ephem_pub, wrapped}
       end
 
       # Wrap a payload and also return the X25519 shared secret the wrap is built
       # on. The wrapping side keeps it as the MAC key that the unwrapping side
       # proves possession of the secret key with.
-      def self.wrap_with_shared(payload : Bytes, recipient_pub_bytes : Bytes) : {Bytes, Bytes, Bytes}
+      def self.wrap_with_shared(payload : Bytes, recipient_pub_bytes : Bytes, info : String) : {Bytes, Bytes, Bytes}
         raise Error.new("Payload must not be empty") if payload.empty?
         raise Error.new("Recipient pubkey must be 32 bytes") unless recipient_pub_bytes.size == 32
 
@@ -32,21 +37,22 @@ module AgeSh
         ephem_pub.copy_to(salt[0, 32])
         recipient_pub_bytes.copy_to(salt[32, 32])
 
-        wrap_key = Age::HKDF.sha256(shared, salt, Age::X25519_INFO.to_slice, 32)
+        wrap_key = Age::HKDF.sha256(shared, salt, info.to_slice, 32)
         begin
           wrapped = Age::ChaCha20Poly1305.encrypt(wrap_key, ZERO_NONCE, payload)
         rescue ex : Age::Error
           raise Error.new(ex.message)
         end
 
+        Age::Secure.zeroize(ephem_priv, wrap_key)
         {ephem_pub, wrapped, shared}
       end
 
       # Unwrap a payload using the client's AGE secret key.
       # pub_bytes is the caller's own public key (avoids a redundant scalar mult).
       # Returns the plaintext payload if successful.
-      def self.unwrap(ephemeral_pub : Bytes, wrapped : Bytes, secret_key_bytes : Bytes, pub_bytes : Bytes) : Bytes
-        unwrap_with_shared(ephemeral_pub, wrapped, secret_key_bytes, pub_bytes).first
+      def self.unwrap(ephemeral_pub : Bytes, wrapped : Bytes, secret_key_bytes : Bytes, pub_bytes : Bytes, info : String) : Bytes
+        unwrap_with_shared(ephemeral_pub, wrapped, secret_key_bytes, pub_bytes, info).first
       end
 
       # Unwrap a payload and also return the X25519 shared secret the wrap was
@@ -58,6 +64,7 @@ module AgeSh
         wrapped : Bytes,
         secret_key_bytes : Bytes,
         pub_bytes : Bytes,
+        info : String,
       ) : {Bytes, Bytes}
         raise Error.new("Ephemeral pubkey must be 32 bytes") unless ephemeral_pub.size == 32
         raise Error.new("Wrapped payload must be at least #{TAG_SIZE + 1} bytes") if wrapped.size < TAG_SIZE + 1
@@ -70,12 +77,13 @@ module AgeSh
         ephemeral_pub.copy_to(salt[0, 32])
         pub_bytes.copy_to(salt[32, 32])
 
-        wrap_key = Age::HKDF.sha256(shared, salt, Age::X25519_INFO.to_slice, 32)
+        wrap_key = Age::HKDF.sha256(shared, salt, info.to_slice, 32)
         begin
           plaintext = Age::ChaCha20Poly1305.decrypt(wrap_key, ZERO_NONCE, wrapped)
         rescue ex : Age::Error
           raise Error.new(ex.message)
         end
+        Age::Secure.zeroize(wrap_key)
         {plaintext, shared}
       end
 

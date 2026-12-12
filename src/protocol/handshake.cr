@@ -85,7 +85,7 @@ module AgeSh
       end
 
       material = host_material(nonce, ephem_pub, server_pub, host_pub)
-      wrap_ephem, wrapped, wrap_secret = Crypto::AuthWrap.wrap_with_shared(material, host_pub)
+      wrap_ephem, wrapped, wrap_secret = Crypto::AuthWrap.wrap_with_shared(material, host_pub, Constants::HOST_WRAP_INFO)
       Framer.write_message(io, Messages.write_host_challenge(wrap_ephem, wrapped))
 
       proof = Messages.read_host_confirm(Framer.read_message(io))
@@ -95,6 +95,7 @@ module AgeSh
 
       shared_secret = shared_secret(ephem_priv, server_pub)
       transport_key = Crypto::SessionKey.derive(shared_secret, ephem_pub, server_pub)
+      Age::Secure.zeroize(shared_secret, ephem_priv, wrap_secret)
       transport = Transport::Session.new(transport_key, Transport::Role::Client)
 
       Logger.debug("Client handshake complete: host key #{host_key_string(host_pub)}")
@@ -117,7 +118,7 @@ module AgeSh
       wrap_ephem, wrapped = Messages.read_host_challenge(Framer.read_message(io))
       expected = host_material(nonce, client_pub, ephem_pub, host_key.public_bytes)
       opened, wrap_secret = begin
-        Crypto::AuthWrap.unwrap_with_shared(wrap_ephem, wrapped, host_key.secret_bytes, host_key.public_bytes)
+        Crypto::AuthWrap.unwrap_with_shared(wrap_ephem, wrapped, host_key.secret_bytes, host_key.public_bytes, Constants::HOST_WRAP_INFO)
       rescue ex : Error
         raise Error.new("Host key challenge could not be unwrapped: #{ex.message}")
       end
@@ -128,6 +129,7 @@ module AgeSh
 
       shared_secret = shared_secret(ephem_priv, client_pub)
       transport_key = Crypto::SessionKey.derive(shared_secret, client_pub, ephem_pub)
+      Age::Secure.zeroize(shared_secret, ephem_priv, wrap_secret)
       transport = Transport::Session.new(transport_key, Transport::Role::Server)
 
       Logger.debug("Server handshake complete")

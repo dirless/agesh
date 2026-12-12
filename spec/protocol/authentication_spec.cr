@@ -100,7 +100,7 @@ module AuthFlow
           _, sec_bytes = Age::Bech32.decode(secret.secret_key.value.downcase)
           _, pub_bytes = Age::Bech32.decode(secret.public_key.value)
           ephemeral_pub, wrapped = AgeSh::Messages.read_auth_challenge(data)
-          plaintext, wrap_secret = AgeSh::Crypto::AuthWrap.unwrap_with_shared(ephemeral_pub, wrapped, sec_bytes, pub_bytes)
+          plaintext, wrap_secret = AgeSh::Crypto::AuthWrap.unwrap_with_shared(ephemeral_pub, wrapped, sec_bytes, pub_bytes, AgeSh::Constants::AUTH_WRAP_INFO)
           proof = AgeSh::Crypto::Transcript.proof(
             wrap_secret, plaintext[0, AgeSh::Constants::CHALLENGE_SIZE], transcript)
         end
@@ -132,7 +132,7 @@ describe AgeSh::Authentication do
     keypair = Age.keygen
     _, pub_bytes = Age::Bech32.decode(keypair.public_key.value)
     challenge = Random::Secure.random_bytes(AgeSh::Constants::CHALLENGE_SIZE)
-    ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(challenge, pub_bytes)
+    ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(challenge, pub_bytes, AgeSh::Constants::AUTH_WRAP_INFO)
 
     message = AgeSh::Messages.write_auth_challenge(ephem_pub, wrapped)
 
@@ -250,7 +250,7 @@ describe AgeSh::Authentication do
       plaintext = Bytes.new(AgeSh::Constants::CHALLENGE_SIZE + AgeSh::Crypto::Transcript::DIGEST_SIZE)
       challenge.copy_to(plaintext[0, AgeSh::Constants::CHALLENGE_SIZE])
       transcript.copy_to(plaintext[AgeSh::Constants::CHALLENGE_SIZE, AgeSh::Crypto::Transcript::DIGEST_SIZE])
-      ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(plaintext, pub_bytes)
+      ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(plaintext, pub_bytes, AgeSh::Constants::AUTH_WRAP_INFO)
       challenge_msg = AgeSh::Messages.write_auth_challenge(ephem_pub, wrapped)
       AgeSh::Framer.write_frame(server_io, server_transport.send_frame(AgeSh::Constants::TAG_DATA, challenge_msg))
 
@@ -314,6 +314,7 @@ describe AgeSh::Authentication do
       "wrong prefix"    => "ssh-ed25519 AAAA",
       "short"           => Age::Bech32.encode("age", Bytes.new(31, 7_u8)),
       "long"            => Age::Bech32.encode("age", Bytes.new(33, 7_u8)),
+      "plugin hrp"      => Age::Bech32.encode("age1foo", Bytes.new(32, 7_u8)),
       "low-order point" => Age::Bech32.encode("age", Bytes.new(32)),
     }
 

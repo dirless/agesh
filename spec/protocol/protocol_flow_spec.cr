@@ -322,12 +322,12 @@ describe "protocol flow" do
     _, pub_bytes = Age::Bech32.decode(keypair.public_key.value)
     transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
     challenge = Random::Secure.random_bytes(AgeSh::Constants::CHALLENGE_SIZE)
-    ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(challenge, pub_bytes)
+    ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(challenge, pub_bytes, AgeSh::Constants::AUTH_WRAP_INFO)
 
     tampered = AgeSh::Messages.write_auth_challenge(ephem_pub, wrapped)
     tampered[tampered.size - 1] ^= 0xFF_u8
     short_wrap = AgeSh::Messages.write_auth_challenge(
-      ephem_pub, AgeSh::Crypto::AuthWrap.wrap(Bytes.new(16), pub_bytes)[1]
+      ephem_pub, AgeSh::Crypto::AuthWrap.wrap(Bytes.new(16), pub_bytes, AgeSh::Constants::AUTH_WRAP_INFO)[1]
     )
 
     payloads = {
