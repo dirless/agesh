@@ -55,7 +55,11 @@ lib LibC
   # already defines VMIN, IEXTEN and O_CLOEXEC on every platform below.
   {% if flag?(:linux) %}
     fun prctl(option : Int32, arg : UInt64, ...) : Int32
-    fun close_range(first : UInt32, last : UInt32, flags : Int32) : Int32
+    fun syscall(number : Long, ...) : Long
+
+    # musl has no close_range wrapper, so it is called by number (the same on
+    # x86_64 and aarch64).
+    SYS_close_range = 436
 
     PR_SET_PDEATHSIG =      1
     TIOCSCTTY        = 0x540E
@@ -190,12 +194,12 @@ module AgeSh
     end
 
     # Close every fd above 2 in a forked child. close_range is one syscall and
-    # only exists on Linux (glibc >= 2.34 / musl >= 1.2.3); where it is missing
-    # at compile time or fails at run time the bounded loop is the only path.
+    # only exists on Linux (5.9 or later); elsewhere, or if it fails at run
+    # time, the bounded loop is the only path.
     # Plain LibC calls only: this runs with the parent's GC after fork.
     def self.close_inherited(max_fd : Int32) : Nil
       {% if flag?(:linux) %}
-        return if LibC.close_range(3_u32, UInt32::MAX, 0) == 0
+        return if LibC.syscall(LibC::SYS_close_range, 3_u32, UInt32::MAX, 0) == 0
       {% end %}
 
       fd = 3
