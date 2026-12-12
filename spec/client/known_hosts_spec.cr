@@ -228,12 +228,40 @@ describe AgeSh::Client::KnownHosts do
     with_known_hosts do |path|
       known = AgeSh::Client::KnownHosts.new(path)
       known.record("example.com", 2202, "age1first")
-      known.record("example.com", 2202, "age1second")
+      known.record("other.example", 2202, "age1second")
 
       # The rewrite leaves no temporary file behind and keeps the mode private.
       assert_equal ["known_hosts", "known_hosts.lock"], Dir.children(File.dirname(path)).sort
       assert_equal 0o600, File.info("#{path}.lock").permissions.value & 0o777
       assert_equal 0o600, File.info(path).permissions.value & 0o777
+    end
+  end
+
+  # Two first contacts can both find no pin, and only then take turns to record.
+  it "leaves the file alone when the host already has the same key" do
+    with_known_hosts do |path|
+      content = "# pins\nExample.COM.:2202 age1first # from a colleague"
+      File.write(path, content)
+      File.chmod(path, 0o600)
+
+      known = AgeSh::Client::KnownHosts.new(path)
+      known.record("example.com", 2202, "age1first")
+      assert_equal content, File.read(path)
+    end
+  end
+
+  it "refuses to record a second key for a pinned host" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      known.record("example.com", 2202, "age1first")
+
+      error = assert_raises(AgeSh::Client::KnownHosts::Error) do
+        known.record("EXAMPLE.com.", 2202, "age1second")
+      end
+      assert_includes error.message.to_s, "example.com:2202"
+      assert_includes error.message.to_s, "does not match"
+      assert_includes error.message.to_s, path
+      assert_equal "example.com:2202 age1first\n", File.read(path)
     end
   end
 
