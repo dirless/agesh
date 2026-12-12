@@ -58,6 +58,66 @@ module AuthFlow
     nil
   end
 
+  # What a client sees, and the server's outcome, for one attempt made by hand.
+  record Attempt,
+    challenge_size : Int32?,
+    result : {Bool, String},
+    username : String?,
+    error : String,
+    lookups : Int32
+
+  # Sends an auth request for `pubkey` and answers any challenge: with a real
+  # proof when `secret` is given, otherwise with random bytes. `listed` is the
+  # authorized_keys content; nil stands for a user that does not exist.
+  def attempt(pubkey : String, listed : String?, secret : Age::Keypair? = nil) : Attempt
+    left, right = UNIXSocket.pair
+    client_io = DuplexIO.new(left, left)
+    key = Random::Secure.random_bytes(32)
+    client = client_transport(key)
+    server = server_transport(key)
+    transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+    lookups = 0
+
+    authorized_keys_file(listed || "") do |path|
+      resolver = Proc(String, {String, LibC::UidT}?).new do |_username|
+        lookups += 1
+        listed ? {path, LibC.getuid} : nil
+      end
+      done = Channel(Side(String)).new(1)
+      in_fiber(done) do
+        AgeSh::Authentication.server(server, DuplexIO.new(right, right), transcript, resolver)
+      end
+
+      request = AgeSh::Messages.write_auth_request("testuser", pubkey)
+      AgeSh::Framer.write_frame(client_io, client.send_frame(AgeSh::Constants::TAG_DATA, request))
+      _, data = client.recv_record(AgeSh::Framer.read_message(client_io))
+
+      challenge_size = nil
+      if data[0] == AgeSh::Constants::MSG_AUTH_CHALLENGE
+        challenge_size = data.size
+        proof = Random::Secure.random_bytes(32)
+        if secret
+          _, sec_bytes = Age::Bech32.decode(secret.secret_key.value.downcase)
+          _, pub_bytes = Age::Bech32.decode(secret.public_key.value)
+          ephemeral_pub, wrapped = AgeSh::Messages.read_auth_challenge(data)
+          plaintext, wrap_secret = AgeSh::Crypto::AuthWrap.unwrap_with_shared(ephemeral_pub, wrapped, sec_bytes, pub_bytes)
+          proof = AgeSh::Crypto::Transcript.proof(
+            wrap_secret, plaintext[0, AgeSh::Constants::CHALLENGE_SIZE], transcript)
+        end
+        response = AgeSh::Messages.write_auth_response(proof)
+        AgeSh::Framer.write_frame(client_io, client.send_frame(AgeSh::Constants::TAG_DATA, response))
+        _, data = client.recv_record(AgeSh::Framer.read_message(client_io))
+      end
+
+      success, message, _ = AgeSh::Messages.read_auth_result(data)
+      side = done.receive
+      Attempt.new(challenge_size, {success, message}, side.value, side.error.try(&.message) || "", lookups)
+    ensure
+      left.close
+      right.close
+    end
+  end
+
   # The proof this project used to accept: a bare hash over public data.
   def proof_without_secret(challenge : Bytes, transcript : Bytes) : Bytes
     material = Bytes.new(challenge.size + transcript.size)
@@ -208,5 +268,65 @@ describe AgeSh::Authentication do
       )
     end
     assert_includes error.message.to_s, "could not confirm"
+  end
+
+  it "shows a peer without the secret key the same thing whether or not the key is authorized" do
+    key = Age.keygen.public_key.value
+    other = Age.keygen.public_key.value
+    listed = AuthFlow.attempt(key, key)
+    unlisted = AuthFlow.attempt(key, other)
+    unknown_user = AuthFlow.attempt(key, nil)
+
+    [listed, unlisted, unknown_user].each do |seen|
+      refute_nil seen.challenge_size
+      assert_equal listed.challenge_size, seen.challenge_size
+      assert_equal({false, "Authentication failed"}, seen.result)
+      assert_nil seen.username
+      # Neither the account nor its key file is consulted without a proof.
+      assert_equal 0, seen.lookups
+      assert_includes seen.error, "Challenge verification failed for testuser"
+    end
+  end
+
+  it "refuses a proven key that is not authorized, and returns no username" do
+    keypair = Age.keygen
+    key = keypair.public_key.value
+
+    unlisted = AuthFlow.attempt(key, Age.keygen.public_key.value, keypair)
+    unknown_user = AuthFlow.attempt(key, nil, keypair)
+
+    [unlisted, unknown_user].each do |seen|
+      refute_nil seen.challenge_size
+      assert_equal({false, "Authentication failed"}, seen.result)
+      assert_nil seen.username
+    end
+    assert_includes unlisted.error, "Unauthorized key for testuser"
+    assert_includes unknown_user.error, "No authorized_keys path for testuser"
+
+    listed = AuthFlow.attempt(key, key, keypair)
+    assert_equal({true, ""}, listed.result)
+    assert_equal "testuser", listed.username
+  end
+
+  it "refuses a key it cannot wrap to without looking at authorization" do
+    bad_keys = {
+      "not bech32"      => "age1notakey",
+      "wrong prefix"    => "ssh-ed25519 AAAA",
+      "short"           => Age::Bech32.encode("age", Bytes.new(31, 7_u8)),
+      "long"            => Age::Bech32.encode("age", Bytes.new(33, 7_u8)),
+      "low-order point" => Age::Bech32.encode("age", Bytes.new(32)),
+    }
+
+    bad_keys.each do |name, key|
+      [key, Age.keygen.public_key.value, nil].each do |listed|
+        seen = AuthFlow.attempt(key, listed)
+
+        assert_nil seen.challenge_size, name
+        assert_equal({false, "Invalid public key format"}, seen.result, name)
+        assert_nil seen.username, name
+        assert_equal 0, seen.lookups, name
+        assert_includes seen.error, "Invalid public key from testuser", name
+      end
+    end
   end
 end

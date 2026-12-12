@@ -77,6 +77,11 @@ module AgeSh
     # session would run as. A nil result denies authentication.
     # `peer` is the client's address, quoted in the log lines.
     # Raises Error on auth failure.
+    #
+    # Every usable key is challenged, and authorization is only looked up once
+    # the proof has verified. A peer without the secret key therefore sees the
+    # same thing whether the key is listed, unlisted or the user does not exist,
+    # so it cannot test which public keys an account accepts.
     def self.server(
       transport : Transport::Session,
       io : IO,
@@ -96,34 +101,21 @@ module AgeSh
 
       Logger.info("Auth attempt from #{Sanitize.text(peer)}: user=#{Sanitize.text(username)} key=#{Sanitize.text(pubkey_prefix(pubkey_str))}")
 
-      # Parse the public key to get raw bytes
-      begin
-        pubkey = Age::PublicKey.new(pubkey_str)
-        _, pub_bytes = Age::Bech32.decode(pubkey.value)
-      rescue Age::Error
-        send_auth_result(transport, io, false, "Invalid public key format")
-        raise Error.new("Invalid public key format from #{Sanitize.text(username)}")
-      end
-
-      # Check authorized_keys using the per-user path and uid from the resolver
-      target = key_resolver.call(username)
-      if target.nil?
-        send_auth_result(transport, io, false, "Authentication failed")
-        raise Error.new("No authorized_keys path for #{Sanitize.text(username)}")
-      end
-      path, target_uid = target
-      unless AuthorizedKeys.authorized?(path, pubkey_str, target_uid)
-        send_auth_result(transport, io, false, "Authentication failed")
-        raise Error.new("Unauthorized key for #{Sanitize.text(username)}")
-      end
-
       # Generate the challenge, wrap it together with the transcript, and keep
       # the wrap's shared secret: the proof has to be keyed by it.
       challenge = Random::Secure.random_bytes(Constants::CHALLENGE_SIZE)
       plaintext = Bytes.new(Constants::CHALLENGE_SIZE + Crypto::Transcript::DIGEST_SIZE)
       challenge.copy_to(plaintext[0, Constants::CHALLENGE_SIZE])
       transcript.copy_to(plaintext[Constants::CHALLENGE_SIZE, Crypto::Transcript::DIGEST_SIZE])
-      ephemeral_pub, wrapped, wrap_secret = Crypto::AuthWrap.wrap_with_shared(plaintext, pub_bytes)
+
+      # A key that cannot be wrapped to is refused here, on its own merits:
+      # nothing about the user or authorized_keys has been looked at yet.
+      ephemeral_pub, wrapped, wrap_secret = begin
+        wrap_to(pubkey_str, plaintext)
+      rescue ex : Error | Age::Error
+        send_auth_result(transport, io, false, "Invalid public key format")
+        raise Error.new("Invalid public key from #{Sanitize.text(username)}: #{Sanitize.text(ex.message || "")}")
+      end
 
       # Send challenge. The challenge itself only ever travels inside the wrap.
       challenge_msg = Messages.write_auth_challenge(ephemeral_pub, wrapped)
@@ -141,10 +133,30 @@ module AgeSh
         raise Error.new("Challenge verification failed for #{Sanitize.text(username)}")
       end
 
+      # Check authorized_keys using the per-user path and uid from the resolver
+      target = key_resolver.call(username)
+      if target.nil?
+        send_auth_result(transport, io, false, "Authentication failed")
+        raise Error.new("No authorized_keys path for #{Sanitize.text(username)}")
+      end
+      path, target_uid = target
+      unless AuthorizedKeys.authorized?(path, pubkey_str, target_uid)
+        send_auth_result(transport, io, false, "Authentication failed")
+        raise Error.new("Unauthorized key for #{Sanitize.text(username)}")
+      end
+
       confirmation = Crypto::Transcript.confirmation(transport.send, transcript)
       send_auth_result(transport, io, true, confirmation: confirmation)
       Logger.info("Auth success from #{Sanitize.text(peer)}: user=#{Sanitize.text(username)}")
       username
+    end
+
+    # Wraps `plaintext` to the recipient `pubkey_str` names. Raises Error or
+    # Age::Error for a string that is not an age public key, decodes to the
+    # wrong length, or is a low-order point.
+    private def self.wrap_to(pubkey_str : String, plaintext : Bytes) : {Bytes, Bytes, Bytes}
+      _, pub_bytes = Age::Bech32.decode(Age::PublicKey.new(pubkey_str).value)
+      Crypto::AuthWrap.wrap_with_shared(plaintext, pub_bytes)
     end
 
     # A key is public, but it still ends up in a log line, so only a short
