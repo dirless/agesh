@@ -27,6 +27,9 @@ targets:
 development_dependencies:
   ameba:
     github: crystal-ameba/ameba
+    # v1.7.0, pinned by commit because an upstream tag can be moved. It runs
+    # in CI and in the pre-commit hook, so it is code executed on dev machines.
+    commit: 9a19f5f98abdf792a5a0ef6ca5c5d89459740e2f
   minitest:
     github: weirdbricks/minitest.cr
     tag: v1.8.2-weirdbricks.1
