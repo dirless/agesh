@@ -61,7 +61,9 @@ first contact is not trusted.
 
 A key in `~/.age/authorized_keys` is not enough when the account's shell is
 `nologin` or `false`, or its shadow expiry date has passed: shell and command
-sessions are both refused.
+sessions are both refused. While `/etc/nologin` exists, every account other
+than root (uid 0) is refused, as `sshd` does. The file's contents are not sent
+to the client.
 
 Commands are executed directly, not through the account's shell, so a command
 session (which `age-cp` uses) is only allowed when the shell is known to be

@@ -2,6 +2,11 @@ require "socket"
 require "system/user"
 require "../support/minitest_helper"
 
+# A path that does not exist, so the host's /etc/nologin plays no part.
+private def nologin_path : String
+  "/nonexistent/agesh-nologin"
+end
+
 # A host key in memory, so the session spec never reads or writes ~/.age.
 private def e2e_host_key : AgeSh::Server::HostKey::Key
   keypair = Age.keygen
@@ -63,7 +68,7 @@ private def with_e2e_session(command : Array(String)?, shell : String? = nil, &b
       AgeSh::UserInfo.new(name, info.uid, info.gid, info.home, shell)
     end
     connection = AgeSh::Server::Connection.new(
-      server_socket, AgeSh::Server::Config.new, host_key, resolver, user_lookup: lookup)
+      server_socket, AgeSh::Server::Config.new(nologin_path: nologin_path), host_key, resolver, user_lookup: lookup)
 
     finished = Channel(Nil).new(1)
     spawn do

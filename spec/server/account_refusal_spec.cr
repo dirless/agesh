@@ -2,6 +2,23 @@ require "socket"
 require "system/user"
 require "../support/minitest_helper"
 
+# A path that does not exist, so the host's /etc/nologin plays no part.
+private NO_NOLOGIN = "/nonexistent/agesh-nologin"
+
+private def with_nologin(&)
+  path = File.tempname("agesh-nologin")
+  File.write(path, "down for maintenance\n")
+  begin
+    yield path
+  ensure
+    File.delete(path) rescue nil
+  end
+end
+
+private def policy_user(uid : Int32) : AgeSh::UserInfo
+  AgeSh::UserInfo.new("agesh-no-such-user", LibC::UidT.new(uid), LibC::GidT.new(uid), "/", "/bin/sh")
+end
+
 private def refusal_host_key : AgeSh::Server::HostKey::Key
   keypair = Age.keygen
   _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
@@ -12,7 +29,8 @@ end
 # Authenticates against a `Connection` whose account has `shell` as its login
 # shell, sends `setup`, and returns the server's session ready answer. The ids
 # are the spec's own, so a session the server wrongly accepts really starts.
-private def session_answer(shell : String?, setup : Bytes) : {Bool, String}
+private def session_answer(shell : String?, setup : Bytes, uid : LibC::UidT = LibC.getuid,
+                           nologin_path : String = NO_NOLOGIN) : {Bool, String}
   host_key = refusal_host_key
   username = System::User.find_by(id: LibC.getuid.to_s).username
   keypair = Age.keygen
@@ -27,10 +45,10 @@ private def session_answer(shell : String?, setup : Bytes) : {Bool, String}
   begin
     resolver = Proc(String, {String, LibC::UidT}?).new { |_name| {key_path, LibC.getuid} }
     lookup = Proc(String, AgeSh::UserInfo?).new do |name|
-      AgeSh::UserInfo.new(name, LibC.getuid, LibC.getgid, "/", shell)
+      AgeSh::UserInfo.new(name, uid, LibC.getgid, "/", shell)
     end
     connection = AgeSh::Server::Connection.new(
-      server_socket, AgeSh::Server::Config.new, host_key, resolver, user_lookup: lookup)
+      server_socket, AgeSh::Server::Config.new(nologin_path: nologin_path), host_key, resolver, user_lookup: lookup)
     finished = Channel(Nil).new(1)
     spawn do
       connection.run
@@ -141,7 +159,30 @@ describe "command sessions for a restricted shell" do
   end
 end
 
+describe "sessions while the nologin file exists" do
+  it "refuses a command and a shell for a non-root account" do
+    with_nologin do |path|
+      {exec_setup, shell_setup}.each do |setup|
+        ready, message = session_answer("/bin/sh", setup, uid: LibC::UidT.new(1000), nologin_path: path)
+        refute ready, "a session started despite the nologin file"
+        assert_equal AgeSh::Server::AccountPolicy::NOLOGIN_REFUSAL, message
+      end
+    end
+  end
+end
+
 describe AgeSh::Server::AccountPolicy do
+  describe ".refusal with a nologin file" do
+    it "refuses non-root accounts only, and only while the file exists" do
+      with_nologin do |path|
+        assert_equal AgeSh::Server::AccountPolicy::NOLOGIN_REFUSAL,
+          AgeSh::Server::AccountPolicy.refusal(policy_user(1000), nologin_path: path)
+        assert_nil AgeSh::Server::AccountPolicy.refusal(policy_user(0), nologin_path: path)
+      end
+      assert_nil AgeSh::Server::AccountPolicy.refusal(policy_user(1000), nologin_path: NO_NOLOGIN)
+    end
+  end
+
   describe ".unrestricted_shell?" do
     it "accepts the standard shell this system has" do
       assert AgeSh::Server::AccountPolicy.unrestricted_shell?("/bin/sh")

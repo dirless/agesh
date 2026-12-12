@@ -3,6 +3,7 @@ require "../support/minitest_helper"
 describe AgeSh::Server::Config do
   it "defaults to the documented limits" do
     config = AgeSh::Server::Config.new
+    assert_equal "/etc/nologin", config.nologin_path
 
     assert_equal "0.0.0.0", config.bind_address
     assert_equal AgeSh::Constants::DEFAULT_PORT, config.port

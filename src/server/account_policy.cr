@@ -23,6 +23,10 @@ module AgeSh
     # exec'd without the account's shell, so a shell that refuses logins has to
     # be honoured here. Runs in the server, before anything is forked.
     module AccountPolicy
+      # As in sshd, while this file exists only root may have a session.
+      NOLOGIN_PATH = "/etc/nologin"
+
+      NOLOGIN_REFUSAL = "Login refused: logins are currently disabled"
       SHELL_REFUSAL   = "Login refused: the account's shell does not permit sessions"
       EXPIRY_REFUSAL  = "Login refused: the account has expired"
       UNKNOWN_REFUSAL = "Login refused: the account's expiry could not be checked"
@@ -51,7 +55,10 @@ module AgeSh
       # The reason to give the client, or nil when the session may start.
       # `command` asks for a command session, which needs a shell known to be
       # unrestricted; in a shell session the shell itself does the restricting.
-      def self.refusal(user_info : UserInfo, command : Bool = false) : String?
+      def self.refusal(user_info : UserInfo, command : Bool = false,
+                       nologin_path : String = NOLOGIN_PATH) : String?
+        return NOLOGIN_REFUSAL if user_info.uid != 0 && File.exists?(nologin_path)
+
         # An empty shell field is nil here and means /bin/sh, as in passwd(5).
         shell = user_info.shell
         return SHELL_REFUSAL if shell && REFUSING_SHELLS.includes?(File.basename(shell))

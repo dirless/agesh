@@ -61,7 +61,7 @@ module AgeSh
         Age::HMAC.digest(wrap_secret, material(Constants::HOST_PROOF_INFO, material))
       end
 
-      # HMAC-SHA256(direction_key, label || transcript): the key confirmation a
+      # HMAC-SHA256(direction_mac_key, label || transcript): the key confirmation a
       # peer sends once both sides have derived the transport keys, so the other
       # end knows the session keys match before trusting any session data. The
       # peer checks it under its own opposite-direction key.
