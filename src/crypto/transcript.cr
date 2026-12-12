@@ -1,5 +1,4 @@
 require "age-crystal"
-require "digest/sha256"
 
 module AgeSh
   module Crypto
@@ -34,7 +33,7 @@ module AgeSh
         io.write(server_pub)
         io.write(host_pub)
         io.write(nonce)
-        Digest::SHA256.digest(io.to_slice).to_slice.dup
+        Age::SHA256.digest(io.to_slice)
       end
 
       # HMAC-SHA256(wrap_secret, label || challenge || transcript).
