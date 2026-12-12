@@ -20,6 +20,10 @@ module AgeSh
       # renamed over the old one, so a reader never sees a half-written file.
       TEMP_PREFIX = ".known_hosts"
 
+      # Writers hold an flock on this file next to the pin file. The pin file
+      # itself cannot carry the lock, because each write replaces it.
+      LOCK_SUFFIX = ".lock"
+
       # The first field of a pin, `host:port` or `[ipv6]:port`.
       LABEL = /\A(\[[^\]]+\]|[^\[\]:]+):\d+\z/
 
@@ -68,11 +72,33 @@ module AgeSh
         SafePath.check_directory(dir, "known_hosts directory")
 
         entry = "#{label_for(host, port)} #{public_key}"
-        content = File.info?(@path, follow_symlinks: false) ? read_verified : ""
-        content += "\n" unless content.empty? || content.ends_with?('\n')
-        write_atomically(dir, "#{content}#{entry}\n")
+        with_lock do
+          content = File.info?(@path, follow_symlinks: false) ? read_verified : ""
+          content += "\n" unless content.empty? || content.ends_with?('\n')
+          write_atomically(dir, "#{content}#{entry}\n")
+        end
       rescue ex : File::Error
         raise Error.new("cannot write known_hosts #{@path}: #{ex.message}")
+      end
+
+      # Serialises the read and the rename in `record`, so that two clients
+      # pinning at once cannot each drop the other's pin. `lookup` needs no lock:
+      # the rename already shows it a whole file. The lock file is left in place,
+      # because removing it would let two writers lock different files.
+      private def with_lock(& : ->) : Nil
+        lock_path = "#{@path}#{LOCK_SUFFIX}"
+        io = SafeOpen.lock_file(lock_path, FILE_MODE)
+        if io.is_a?(Errno)
+          reason = io == Errno::ELOOP ? "is a symbolic link" : io.to_s
+          raise Error.new("cannot open known_hosts lock #{lock_path}: #{reason}")
+        end
+
+        begin
+          check_file(io.info, lock_path, "known_hosts lock")
+          io.flock_exclusive { yield }
+        ensure
+          io.close
+        end
       end
 
       # The label and key of a pin line, or nil for a blank or comment line. A
@@ -109,19 +135,19 @@ module AgeSh
         end
 
         begin
-          check_file(io.info)
+          check_file(io.info, @path, "known_hosts")
           yield io
         ensure
           io.close
         end
       end
 
-      private def check_file(info : File::Info) : Nil
-        SafePath.check_file(info, @path, "known_hosts")
+      private def check_file(info : File::Info, path : String, what : String) : Nil
+        SafePath.check_file(info, path, what)
         mode = info.permissions.value.to_i32
         if (mode & UNSAFE_MODE_BITS) != 0
           raise Error.new(
-            "known_hosts #{@path} is group or world writable (mode 0#{mode.to_s(8)}); chmod 600 it before connecting")
+            "#{what} #{path} is group or world writable (mode 0#{mode.to_s(8)}); chmod 600 it before connecting")
         end
       end
 

@@ -9,6 +9,16 @@ module AgeSh
     # how a regular file is read; the caller still has to require one.
     FLAGS = LibC::O_RDONLY | LibC::O_NOFOLLOW | LibC::O_NONBLOCK | LibC::O_NOCTTY | LibC::O_CLOEXEC
 
+    # The same refusals for a file that is only there to be locked, which is
+    # created when it is missing.
+    LOCK_FLAGS = LibC::O_RDWR | LibC::O_CREAT | LibC::O_NOFOLLOW | LibC::O_NONBLOCK | LibC::O_NOCTTY | LibC::O_CLOEXEC
+
+    # The open descriptor, which the caller closes, or the reason there is none.
+    def self.lock_file(path : String, mode : Int32) : IO::FileDescriptor | Errno
+      fd = LibC.open(path, LOCK_FLAGS, LibC::ModeT.new(mode))
+      fd < 0 ? Errno.value : IO::FileDescriptor.new(fd)
+    end
+
     # The open descriptor, which the caller closes, or the reason there is none.
     def self.read_only(path : String) : IO::FileDescriptor | Errno
       fd = LibC.open(path, FLAGS)

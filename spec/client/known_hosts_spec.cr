@@ -231,7 +231,8 @@ describe AgeSh::Client::KnownHosts do
       known.record("example.com", 2202, "age1second")
 
       # The rewrite leaves no temporary file behind and keeps the mode private.
-      assert_equal ["known_hosts"], Dir.children(File.dirname(path))
+      assert_equal ["known_hosts", "known_hosts.lock"], Dir.children(File.dirname(path)).sort
+      assert_equal 0o600, File.info("#{path}.lock").permissions.value & 0o777
       assert_equal 0o600, File.info(path).permissions.value & 0o777
     end
   end
@@ -259,6 +260,68 @@ describe AgeSh::Client::KnownHosts do
       known = AgeSh::Client::KnownHosts.new(path)
       error = assert_raises(AgeSh::Error) { known.lookup("example.com", 2202) }
       assert_includes error.message.to_s, "not a regular file"
+    end
+  end
+
+  # Without a lock, two clients pinning at once both rewrite the file they read,
+  # and one pin is lost.
+  it "waits for the lock before it rewrites the pin file" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      done = Channel(Exception?).new(1)
+
+      File.open("#{path}.lock", "w", perm: 0o600) do |lock|
+        lock.flock_exclusive do
+          spawn do
+            known.record("b.example", 2202, "age1b")
+            done.send(nil)
+          rescue ex
+            done.send(ex)
+          end
+          select
+          when done.receive
+            flunk "record did not wait for the lock"
+          when timeout(200.milliseconds)
+          end
+          # What the holder of the lock writes must survive the waiting record.
+          File.write(path, "a.example:2202 age1a\n", perm: 0o600)
+        end
+      end
+
+      assert_nil done.receive
+      assert_equal "age1a", known.lookup("a.example", 2202)
+      assert_equal "age1b", known.lookup("b.example", 2202)
+    end
+  end
+
+  it "refuses a lock file that is a symlink, without creating its target" do
+    with_known_hosts do |path|
+      target = File.join(File.dirname(path), "elsewhere")
+      File.symlink(target, "#{path}.lock")
+
+      known = AgeSh::Client::KnownHosts.new(path)
+      error = assert_raises(AgeSh::Error) { known.record("example.com", 2202, "age1new") }
+      assert_includes error.message.to_s, "symbolic link"
+      refute File.exists?(target)
+      refute File.exists?(path)
+    end
+  end
+
+  it "refuses a group or world writable lock file and a FIFO in its place" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      lock = "#{path}.lock"
+
+      File.write(lock, "")
+      File.chmod(lock, 0o666)
+      error = assert_raises(AgeSh::Error) { known.record("example.com", 2202, "age1new") }
+      assert_includes error.message.to_s, "group or world writable"
+
+      File.delete(lock)
+      assert_equal 0, LibC.mkfifo(lock, 0o600)
+      error = assert_raises(AgeSh::Error) { known.record("example.com", 2202, "age1new") }
+      assert_includes error.message.to_s, "not a regular file"
+      refute File.exists?(path)
     end
   end
 end
