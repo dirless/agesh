@@ -7,6 +7,10 @@ module AgeSh
     # active attacker from impersonating a server the client has already talked
     # to, which an unauthenticated key exchange cannot do on its own.
     class KnownHosts
+      # A pin file that cannot be trusted, read or written, or that already pins
+      # another key for the host being recorded.
+      class Error < AgeSh::Error; end
+
       # A group or world writable file could be edited by another local user to
       # get their own key trusted, so it is refused instead of silently used.
       UNSAFE_MODE_BITS = 0o022
@@ -54,28 +58,32 @@ module AgeSh
       def lookup(host : String, port : Int32) : String?
         return unless File.info?(@path, follow_symlinks: false)
         SafePath.check_directory(File.dirname(@path), "known_hosts directory")
-        label = label_for(host, port)
-        pinned = nil
-        read_verified.each_line.with_index(1) do |line, number|
-          host_label, key = parse_line(line, number) || next
-          pinned ||= key if normalize_label(host_label) == label
-        end
-        pinned
+        find_pin(read_verified, label_for(host, port))
       rescue ex : File::Error
         raise Error.new("cannot read known_hosts #{@path}: #{ex.message}")
       end
 
       # Records a new pin at the end of the file, creating it 0600 when needed.
+      #
+      # Another client may have pinned this host since `lookup` found nothing, so
+      # the file is checked again under the lock. The same key leaves it as it
+      # is; a different one is an `Error`, and the first pin stays.
       def record(host : String, port : Int32, public_key : String) : Nil
         dir = File.dirname(@path)
         Dir.mkdir_p(dir, mode: DIR_MODE) unless Dir.exists?(dir)
         SafePath.check_directory(dir, "known_hosts directory")
 
-        entry = "#{label_for(host, port)} #{public_key}"
+        label = label_for(host, port)
         with_lock do
           content = File.info?(@path, follow_symlinks: false) ? read_verified : ""
+          if pinned = find_pin(content, label)
+            next if pinned == public_key
+            raise Error.new(
+              "host key for #{label} does not match the one just pinned in known_hosts #{@path}; " \
+              "another connection was given a different key, so this one is refused")
+          end
           content += "\n" unless content.empty? || content.ends_with?('\n')
-          write_atomically(dir, "#{content}#{entry}\n")
+          write_atomically(dir, "#{content}#{label} #{public_key}\n")
         end
       rescue ex : File::Error
         raise Error.new("cannot write known_hosts #{@path}: #{ex.message}")
@@ -99,6 +107,17 @@ module AgeSh
         ensure
           io.close
         end
+      end
+
+      # The key of the first pin for `label`, or nil. Every line is parsed, so a
+      # malformed one after the match is still refused.
+      private def find_pin(content : String, label : String) : String?
+        pinned = nil
+        content.each_line.with_index(1) do |line, number|
+          host_label, key = parse_line(line, number) || next
+          pinned ||= key if normalize_label(host_label) == label
+        end
+        pinned
       end
 
       # The label and key of a pin line, or nil for a blank or comment line. A
