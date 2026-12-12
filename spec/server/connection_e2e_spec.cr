@@ -45,7 +45,7 @@ private record E2ESession,
 # Runs the real client phases (handshake, authentication, exec setup) against a
 # `Connection` serving the other end of a loopback TCP pair, and yields once the
 # session is ready. `command` is the argv the server executes.
-private def with_e2e_session(command : Array(String), &block : E2ESession ->) : Nil
+private def with_e2e_session(command : Array(String)?, shell : String? = nil, &block : E2ESession ->) : Nil
   host_key = e2e_host_key
   username = e2e_username
   keypair = Age.keygen
@@ -57,8 +57,13 @@ private def with_e2e_session(command : Array(String), &block : E2ESession ->) : 
     socket = TCPSocket.new("127.0.0.1", listener.local_address.port)
     server_socket = listener.accept
     resolver = Proc(String, {String, LibC::UidT}?).new { |_uname| {key_path, LibC.getuid} }
+    lookup = Proc(String, AgeSh::UserInfo?).new do |name|
+      info = AgeSh::UserInfo.lookup(name)
+      next info unless info && shell
+      AgeSh::UserInfo.new(name, info.uid, info.gid, info.home, shell)
+    end
     connection = AgeSh::Server::Connection.new(
-      server_socket, AgeSh::Server::Config.new, host_key, resolver)
+      server_socket, AgeSh::Server::Config.new, host_key, resolver, user_lookup: lookup)
 
     finished = Channel(Nil).new(1)
     spawn do
@@ -79,7 +84,11 @@ private def with_e2e_session(command : Array(String), &block : E2ESession ->) : 
         keypair.public_key.value, secret_bytes, public_bytes
       )
 
-      setup = AgeSh::Messages.write_exec_setup(command)
+      setup = if command
+                AgeSh::Messages.write_exec_setup(command)
+              else
+                AgeSh::Messages.write_session_setup("xterm", 24_u32, 80_u32, {} of String => String)
+              end
       AgeSh::Framer.write_frame(socket, result.transport.send_frame(AgeSh::Constants::TAG_DATA, setup))
 
       reader = AgeSh::RecordReader.new(result.transport, socket)
@@ -94,6 +103,84 @@ private def with_e2e_session(command : Array(String), &block : E2ESession ->) : 
       socket.close rescue nil
       server_socket.close rescue nil
       listener.close rescue nil
+    end
+  end
+end
+
+# Keeps sending input until the socket fails, then drops the connection while
+# the send is stalled: the end of stream is queued behind data the server will
+# not read, the case a plain read can never notice.
+private def assert_stalled_disconnect_is_noticed(session : E2ESession) : Nil
+  session.socket.sync = true
+  spawn do
+    chunk = Bytes.new(32 * 1024, 'x'.ord.to_u8)
+    loop do
+      AgeSh::Framer.write_frame(
+        session.socket, session.transport.send_frame(AgeSh::Constants::TAG_DATA, chunk))
+    end
+  rescue IO::Error
+    # The spec closed the socket under the send.
+  end
+
+  sleep 500.milliseconds
+  session.socket.close
+
+  select
+  when session.finished.receive
+  when timeout(8.seconds)
+    raise "the connection stayed allocated after the client disconnected"
+  end
+end
+
+describe "a client that disconnects while the child is not reading" do
+  it "is noticed in an exec session" do
+    with_e2e_session(["sleep", "30"]) do |session|
+      assert_stalled_disconnect_is_noticed(session)
+    end
+  end
+
+  it "is noticed in a shell session" do
+    script = File.tempfile("agesh-e2e-shell") do |file|
+      file.print "#!/bin/sh\nstty raw -echo\nexec sleep 30\n"
+    end
+    File.chmod(script.path, 0o700)
+    begin
+      with_e2e_session(nil, shell: script.path) do |session|
+        sleep 200.milliseconds
+        assert_stalled_disconnect_is_noticed(session)
+      end
+    ensure
+      script.delete
+    end
+  end
+
+  it "does not cut off a live client whose child reads late" do
+    size = 8 * 1024 * 1024
+    with_e2e_session(["sh", "-c", "sleep 4; wc -c"]) do |session|
+      spawn do
+        chunk = Bytes.new(32 * 1024)
+        (size // chunk.size).times do
+          AgeSh::Framer.write_frame(
+            session.socket, session.transport.send_frame(AgeSh::Constants::TAG_DATA, chunk))
+        end
+        AgeSh::Framer.write_frame(
+          session.socket,
+          session.transport.send_frame(AgeSh::Constants::TAG_SESSION_END, Bytes.empty))
+      end
+
+      dst = Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE)
+      output = IO::Memory.new
+      exit_code = nil
+      while record = session.reader.next(dst)
+        tag, payload = record
+        output.write(payload) if tag == AgeSh::Constants::TAG_DATA
+        next unless tag == AgeSh::Constants::TAG_EXIT_CODE
+        exit_code = payload[0]?.try(&.to_i32)
+        break
+      end
+
+      assert_equal size.to_s, output.to_s.strip
+      assert_equal 0, exit_code
     end
   end
 end

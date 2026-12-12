@@ -256,18 +256,15 @@ module AgeSh
           done.send(nil) rescue nil
         end
 
-        # Fiber 2: Socket -> PTY (client input)
-        spawn do
-          reader = RecordReader.new(transport, socket)
-          dst = Bytes.new(Constants::MAX_RECORD_SIZE)
-          loop do
-            break unless read_socket_record(reader, dst, pty_io, master_fd)
-          end
-        rescue ex
-          Logger.debug("Socket->PTY fiber error: #{ex.message}")
-        ensure
-          done.send(nil) rescue nil
+        # A client that leaves while the shell is not reading is not seen by the
+        # fiber below. Closing both ends stops both fibers.
+        watcher = hangup_watcher(channel, socket) do
+          pty_io.close rescue nil
+          socket.close rescue nil
         end
+
+        # Fiber 2: Socket -> PTY (client input)
+        pump_pty_input(RecordReader.new(transport, socket), pty_io, master_fd, watcher, done)
 
         # When either direction stops, tear the session down instead of returning
         # with a fiber still using the PTY. Closing both ends is what unblocks the
@@ -283,8 +280,28 @@ module AgeSh
         end
         Logger.debug("Proxy loop ended")
       ensure
+        watcher.try(&.stop)
         pty_io.try(&.close) rescue nil
         ExecTeardown.terminate_child(child_pid, TEARDOWN_GRACE)
+      end
+
+      private def pump_pty_input(
+        reader : RecordReader,
+        pty_io : IO::FileDescriptor,
+        master_fd : Int32,
+        watcher : HangupWatcher,
+        done : Channel(Nil),
+      ) : Nil
+        spawn do
+          dst = Bytes.new(Constants::MAX_RECORD_SIZE)
+          loop do
+            break unless read_socket_record(reader, dst, pty_io, master_fd, watcher)
+          end
+        rescue ex
+          Logger.debug("Socket->PTY fiber error: #{ex.message}")
+        ensure
+          done.send(nil) rescue nil
+        end
       end
 
       # Proxy for exec sessions (pipes, no PTY, no window resize).
@@ -327,8 +344,11 @@ module AgeSh
         # An end that is not the client's explicit session end is a disconnect,
         # and is reported so the teardown does not wait on a session nobody is
         # left to read: see `ExecTeardown.abandon_after_disconnect`.
-        disconnected = Channel(Nil).new(1)
-        pump_input(transport, socket, stdin_io, disconnected)
+        # The watcher covers the disconnect the pump cannot see: one that
+        # happens while the child is not reading, or after the session end.
+        disconnected = Channel(Nil).new(2)
+        watcher = hangup_watcher(channel, socket) { disconnected.send(nil) }
+        pump_input(transport, socket, stdin_io, disconnected, watcher)
 
         # Reap the child on its own fiber so its exit can end the teardown even
         # while a pump is still parked on a pipe that a grandchild inherited.
@@ -345,6 +365,7 @@ module AgeSh
         )
         Logger.debug("Exec proxy loop ended")
       ensure
+        watcher.try(&.stop)
         # Closing a pump's IO is what stops one that had to be abandoned: the
         # read wakes with IO::Error, so no pump can keep using an fd number the
         # next connection may have been given.
@@ -378,6 +399,7 @@ module AgeSh
         socket : TCPSocket,
         stdin_io : IO::FileDescriptor,
         disconnected : Channel(Nil),
+        watcher : HangupWatcher,
       ) : Nil
         spawn do
           reader = RecordReader.new(transport, socket)
@@ -388,7 +410,7 @@ module AgeSh
             payload
           end
           Pipeline.run_filled(fill) do |chunk|
-            stdin_io.write(chunk)
+            watcher.writing { stdin_io.write(chunk) }
           end
         rescue ex
           Logger.debug("Exec stdin pump error: #{ex.message}")
@@ -403,6 +425,13 @@ module AgeSh
             disconnected.send(nil) rescue nil
           end
         end
+      end
+
+      private def hangup_watcher(channel : DataChannel, socket : TCPSocket, &on_hangup : -> Nil) : HangupWatcher
+        heartbeat = -> { channel.send_frame(Constants::TAG_DATA, Bytes.empty) }
+        watcher = HangupWatcher.new(socket, heartbeat, on_hangup)
+        watcher.start
+        watcher
       end
 
       private def report_exit_code(status : Int32?, send_locked : Proc(UInt8, Bytes, Nil)?) : Nil
@@ -422,6 +451,7 @@ module AgeSh
         dst : Bytes,
         pty_io : IO::FileDescriptor,
         master_fd : Int32,
+        watcher : HangupWatcher,
       ) : Bool
         record = reader.next(dst)
         return false unless record
@@ -429,7 +459,7 @@ module AgeSh
 
         # A resize for a PTY that is already gone has nothing to apply.
         resize = ->(bytes : Bytes) { handle_resize(bytes, master_fd) unless pty_io.closed? }
-        DataTags.dispatch(tag, payload, pty_io, resize)
+        watcher.writing { DataTags.dispatch(tag, payload, pty_io, resize) }
       end
 
       # Reads decrypted exec data records into `dst` (a whole plaintext record)

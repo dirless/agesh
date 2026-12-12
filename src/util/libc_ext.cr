@@ -14,6 +14,24 @@ lib LibC
     fun ptsname_r(fd : Int32, buf : Char*, len : SizeT) : Int32
   {% end %}
 
+  # Socket hangup checks. POLLRDHUP is Linux-only; elsewhere it is zero and
+  # only a full hangup or an error is seen.
+  struct Pollfd
+    fd : Int32
+    events : Int16
+    revents : Int16
+  end
+
+  fun poll(fds : Pollfd*, nfds : ULong, timeout : Int32) : Int32
+
+  POLLERR = 0x0008_i16
+  POLLHUP = 0x0010_i16
+  {% if flag?(:linux) %}
+    POLLRDHUP = 0x2000_i16
+  {% else %}
+    POLLRDHUP = 0_i16
+  {% end %}
+
   # Process control
   fun setsid : PidT
   fun setgid(gid : GidT) : Int32
