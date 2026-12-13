@@ -1,0 +1,47 @@
+# agesh-server configuration. Start the server with
+#
+#   agesh-server -c /etc/agesh/agesh-server.toml
+#
+# Check a file without starting the server (exit status 0 or 1):
+#
+#   agesh-server -c /etc/agesh/agesh-server.toml --check-config
+#
+# Every key below is shown commented out at its default; uncomment a line to
+# change it. An option given on the command line overrides the file's value for
+# the same setting. A list option (--allow-users and the like) replaces the
+# file's list, it does not add to it. --ipv6 and --no-root-login can only turn
+# a setting on: a file that sets ipv6 = true or root_login = false cannot be
+# undone from the command line.
+#
+# The server refuses to start on an unknown key (a typo such as deny_user would
+# otherwise leave a login allowed), a value of the wrong type, or an invalid
+# value. It also refuses a file that is a symbolic link, is not owned by root or
+# the user the server runs as, is writable by group or others, is in such a
+# directory, or is larger than 64 KiB. Use mode 0644 and owner root.
+
+# Address to listen on. The default is 0.0.0.0, or :: when ipv6 is true. An IPv6
+# address needs ipv6 = true.
+#bind = "0.0.0.0"
+
+# Allow IPv6. Without it the server is IPv4 only.
+#ipv6 = false
+
+# Listen port, 1 to 65535.
+#port = 2202
+
+# Long-term host key. A leading ~/ is the home directory of the user the server
+# runs as. Clients pin this key, so it must stay stable. Its directory must be
+# owned by the server's user or root and not be writable by group or others.
+#host_key = "~/.age/host_key"
+
+# Exact user and group names, as in sshd's AllowUsers, AllowGroups, DenyUsers
+# and DenyGroups. When an allow list is not empty the account must match one of
+# them; deny lists win over allow lists. A group matches an account's primary or
+# any supplementary group. Empty lists restrict nothing.
+#allow_users = []
+#allow_groups = []
+#deny_users = []
+#deny_groups = []
+
+# false refuses uid 0, the same as --no-root-login.
+#root_login = true

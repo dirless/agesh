@@ -15,12 +15,21 @@ module AgeSh
         return
       end
 
-      config = begin
-        Server::ArgParser.parse(args)
+      command = begin
+        Server::ArgParser.parse_command(args)
       rescue ex : UsageError
         STDERR.puts "Error: #{ex.message}"
         print_help(STDERR)
         LibC.exit(1)
+      rescue ex : Server::ConfigError
+        STDERR.puts "Error: #{ex.message}"
+        LibC.exit(1)
+      end
+      config = command.config
+
+      if command.check_only
+        puts "agesh-server: configuration is valid"
+        return
       end
 
       Logger.info("agesh-server v#{Constants::VERSION} starting on #{config.bind_address}:#{config.port}")
@@ -61,6 +70,9 @@ module AgeSh
               --ipv6           Enable IPv6; without it the server is IPv4 only
           -p, --port PORT      Listen port (default: #{Constants::DEFAULT_PORT})
           -k, --host-key FILE  Long-term host key (default: ~/.age/host_key)
+          -c, --config FILE    Read settings from a TOML file (see Configuration)
+          -t, --check-config   Check the configuration and the options, print any
+                               error, and exit 0 (valid) or 1 without starting
               --allow-users LIST
                                Only these users may log in (comma-separated;
                                the option may repeat)
@@ -76,6 +88,18 @@ module AgeSh
           -h, --help           Show this help
 
         Configuration:
+          With -c, the keys bind, ipv6, port, host_key, allow_users,
+          allow_groups, deny_users, deny_groups and root_login (false is the
+          same as --no-root-login) are read from a TOML file; see
+          agesh-server.toml.example. A command-line option overrides the file's
+          value for the same setting, and a list option replaces the file's
+          list rather than adding to it. --ipv6 and --no-root-login can only
+          turn a setting on. An unknown key, a value of the wrong type or an
+          invalid value is an error, and so is a file that is a link, is not
+          owned by root or the server's user, is writable by group or others,
+          is in a directory that is, or is over 64 KiB. Without -c no file is
+          read.
+
           Users place post-quantum AGE public keys in ~/.age/authorized_keys
           One age1pq1... key per line, # comments supported. Classical
           age1... keys are not accepted.

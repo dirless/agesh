@@ -1,0 +1,426 @@
+require "file_utils"
+require "../support/minitest_helper"
+
+private def with_dir(&block : String ->) : Nil
+  dir = File.tempname("agesh-config-spec")
+  Dir.mkdir_p(dir, mode: 0o755)
+  begin
+    block.call(dir)
+  ensure
+    FileUtils.rm_rf(dir)
+  end
+end
+
+# Writes `contents` as a config file (0644) in a fresh directory and yields its path.
+private def with_config(contents : String, &block : String ->) : Nil
+  with_dir do |dir|
+    path = File.join(dir, "agesh-server.toml")
+    File.write(path, contents)
+    File.chmod(path, 0o644)
+    block.call(path)
+  end
+end
+
+private def parse_command(*args : String) : AgeSh::Server::ArgParser::Command
+  AgeSh::Server::ArgParser.parse_command(args.to_a)
+end
+
+private def refused(contents : String, &block : String ->) : Nil
+  with_config(contents) do |path|
+    message = begin
+      AgeSh::Server::ArgParser.parse(["-c", path])
+      raise "the config file was accepted: #{contents.inspect}"
+    rescue ex : AgeSh::Server::ConfigError
+      ex.message.to_s
+    end
+    raise "#{message.inspect} does not name #{path}" unless message.includes?(path)
+    block.call(message)
+  end
+end
+
+private SAMPLE_PATH = File.join(__DIR__, "..", "..", "agesh-server.toml.example")
+
+describe AgeSh::Server::ConfigFile do
+  describe "keys" do
+    it "sets the bind address" do
+      with_config(%(bind = "127.0.0.1"\n)) do |path|
+        assert_equal "127.0.0.1", AgeSh::Server::ArgParser.parse(["-c", path]).bind_address
+      end
+    end
+
+    it "sets ipv6 and then binds ::" do
+      with_config("ipv6 = true\n") do |path|
+        config = AgeSh::Server::ArgParser.parse(["-c", path])
+        assert config.ipv6?
+        assert_equal "::", config.bind_address
+      end
+    end
+
+    it "sets the port" do
+      with_config("port = 2299\n") do |path|
+        assert_equal 2299, AgeSh::Server::ArgParser.parse(["-c", path]).port
+      end
+    end
+
+    it "sets the host key, expanding a leading ~/" do
+      with_config(%(host_key = "/etc/agesh/host_key"\n)) do |path|
+        assert_equal "/etc/agesh/host_key", AgeSh::Server::ArgParser.parse(["-c", path]).host_key_path
+      end
+      with_config(%(host_key = "~/.age/other"\n)) do |path|
+        assert_equal File.expand_path("~/.age/other", home: true), AgeSh::Server::ArgParser.parse(["-c", path]).host_key_path
+      end
+    end
+
+    it "sets the four lists" do
+      with_config(<<-TOML) do |path|
+        allow_users = ["alice", "bob"]
+        allow_groups = ["staff"]
+        deny_users = ["mallory"]
+        deny_groups = ["guests", "kids"]
+        TOML
+        access = AgeSh::Server::ArgParser.parse(["-c", path]).access
+        assert_equal ["alice", "bob"], access.allow_users
+        assert_equal ["staff"], access.allow_groups
+        assert_equal ["mallory"], access.deny_users
+        assert_equal ["guests", "kids"], access.deny_groups
+      end
+    end
+
+    it "refuses root with root_login = false" do
+      with_config("root_login = false\n") do |path|
+        refute AgeSh::Server::ArgParser.parse(["-c", path]).access.permit_root?
+      end
+      with_config("root_login = true\n") do |path|
+        assert AgeSh::Server::ArgParser.parse(["-c", path]).access.permit_root?
+      end
+    end
+
+    it "accepts every key together, comments and tabs" do
+      with_config(<<-TOML) do |path|
+        # a comment
+        bind = "::1"   # trailing
+        ipv6 = true
+        port = 2300
+        host_key = "/tmp/k"
+        allow_users = [
+          "a",
+          "b",
+        ]
+        allow_groups = []
+        deny_users = []
+        deny_groups = []
+        root_login = false
+        TOML
+        config = AgeSh::Server::ArgParser.parse(["-c", path])
+        assert_equal "::1", config.bind_address
+        assert_equal 2300, config.port
+        assert_equal ["a", "b"], config.access.allow_users
+        refute config.access.permit_root?
+      end
+    end
+
+    it "treats an empty file as the defaults" do
+      with_config("") do |path|
+        file = AgeSh::Server::ArgParser.parse(["-c", path])
+        none = AgeSh::Server::ArgParser.parse([] of String)
+        assert_equal none.bind_address, file.bind_address
+        assert_equal none.port, file.port
+        assert_equal none.host_key_path, file.host_key_path
+      end
+    end
+  end
+
+  describe "precedence" do
+    it "lets flags override the file's scalars" do
+      with_config(%(bind = "10.0.0.1"\nport = 2300\nhost_key = "/tmp/file_key"\n)) do |path|
+        config = AgeSh::Server::ArgParser.parse(["-c", path, "-b", "127.0.0.1", "-p", "2400", "-k", "/tmp/flag_key"])
+        assert_equal "127.0.0.1", config.bind_address
+        assert_equal 2400, config.port
+        assert_equal "/tmp/flag_key", config.host_key_path
+      end
+    end
+
+    it "lets a bare-- bind address override the file's" do
+      with_config(%(bind = "10.0.0.1"\n)) do |path|
+        assert_equal "-weird", AgeSh::Server::ArgParser.parse(["-c", path, "--", "-weird"]).bind_address
+      end
+    end
+
+    it "keeps the file's values for settings no flag names" do
+      with_config(%(port = 2300\nallow_users = ["alice"]\n)) do |path|
+        config = AgeSh::Server::ArgParser.parse(["-c", path, "-b", "127.0.0.1"])
+        assert_equal 2300, config.port
+        assert_equal ["alice"], config.access.allow_users
+      end
+    end
+
+    it "replaces a file list with the list flag, and repeats of the flag add up" do
+      with_config(%(allow_users = ["alice"]\ndeny_users = ["mallory"]\n)) do |path|
+        access = AgeSh::Server::ArgParser.parse(["-c", path, "--allow-users", "bob", "--allow-users", "carol"]).access
+        assert_equal ["bob", "carol"], access.allow_users
+        assert_equal ["mallory"], access.deny_users
+      end
+    end
+
+    it "does not let a flag turn off what the file turns on" do
+      with_config("ipv6 = true\nroot_login = false\n") do |path|
+        config = AgeSh::Server::ArgParser.parse(["-c", path, "--ipv6"])
+        assert config.ipv6?
+        refute config.access.permit_root?
+      end
+    end
+
+    it "turns on with a flag what the file leaves off" do
+      with_config("ipv6 = false\nroot_login = true\n") do |path|
+        config = AgeSh::Server::ArgParser.parse(["-c", path, "--ipv6", "--no-root-login"])
+        assert config.ipv6?
+        assert_equal "::", config.bind_address
+        refute config.access.permit_root?
+      end
+    end
+
+    it "applies the IPv6 bind rule to the merged settings" do
+      with_config(%(bind = "::1"\n)) do |path|
+        assert_raises(AgeSh::UsageError) { AgeSh::Server::ArgParser.parse(["-c", path]) }
+        assert_equal "::1", AgeSh::Server::ArgParser.parse(["-c", path, "--ipv6"]).bind_address
+      end
+      with_config("ipv6 = true\n") do |path|
+        assert_equal "::1", AgeSh::Server::ArgParser.parse(["-c", path, "-b", "::1"]).bind_address
+      end
+    end
+
+    it "reads no file without -c" do
+      assert_equal 2202, AgeSh::Server::ArgParser.parse([] of String).port
+    end
+
+    it "refuses -c twice or without a value" do
+      assert_raises(AgeSh::UsageError) { parse_command("-c") }
+      assert_raises(AgeSh::UsageError) { parse_command("-c", "/a", "--config", "/b") }
+    end
+  end
+
+  describe "errors" do
+    it "refuses an unknown key, naming the key and line" do
+      refused("port = 2300\ndeny_user = [\"x\"]\n") do |message|
+        assert_includes message, ":2:"
+        assert_includes message, "deny_user"
+        assert_includes message, "unknown key"
+      end
+    end
+
+    it "refuses an unknown table" do
+      refused("[extra]\nx = 1\n") { |message| assert_includes message, "extra" }
+    end
+
+    it "refuses a wrong type for each key" do
+      {
+        %(port = "2202"),
+        "port = 2.5",
+        %(bind = 5),
+        %(host_key = true),
+        %(ipv6 = "yes"),
+        %(root_login = 1),
+        %(allow_users = "alice"),
+        %(deny_groups = [1, 2]),
+        %(deny_users = {a = 1}),
+        %(allow_groups = [["a"]]),
+      }.each do |line|
+        refused(line + "\n") do |message|
+          assert_includes message, ":1:"
+          assert_match(/must be/, message)
+        end
+      end
+    end
+
+    it "refuses invalid values" do
+      {"port = 0", "port = 65536", "port = -1", %(bind = ""), %(host_key = ""),
+       %(allow_users = [""]), %(allow_users = ["a,b"]), %(deny_users = ["a b"]),
+       %(deny_groups = ["a\\nb"])}.each do |line|
+        refused(line + "\n") { |message| assert_includes message, ":1:" }
+      end
+    end
+
+    it "refuses malformed TOML, naming the line" do
+      refused("port = 1\nport = = 2\n") { |message| assert_includes message, ":2:" }
+      refused("port = 1\nport = 2\n") { |message| assert_includes message, "duplicated" }
+      refused("allow_users = [\"a\"\n") { |_| }
+      refused("bind = \"unterminated\n") { |_| }
+      refused("port = 99999999999999999999999\n") { |_| }
+    end
+
+    it "refuses invalid UTF-8 and deep nesting" do
+      refused(String.new(Bytes[0x70, 0x3d, 0xff, 0xfe])) { |_| }
+      refused("x = " + "[" * 5000) { |message| assert_includes message, "nested" }
+      refused("x = " + "{a=" * 5000) { |message| assert_includes message, "nested" }
+    end
+
+    it "names a file that does not exist" do
+      error = assert_raises(AgeSh::Server::ConfigError) { AgeSh::Server::ArgParser.parse(["-c", "/nonexistent/agesh.toml"]) }
+      assert_includes error.message.to_s, "/nonexistent/agesh.toml"
+    end
+  end
+
+  describe "file safety" do
+    it "refuses a symbolic link" do
+      with_config("port = 2300\n") do |path|
+        link = path + ".link"
+        File.symlink(path, link)
+        error = assert_raises(AgeSh::Server::ConfigError) { AgeSh::Server::ConfigFile.load(link) }
+        assert_includes error.message.to_s, "symbolic link"
+      end
+    end
+
+    it "refuses a file that is not regular" do
+      with_dir do |dir|
+        error = assert_raises(AgeSh::Server::ConfigError) { AgeSh::Server::ConfigFile.load(dir) }
+        assert_includes error.message.to_s, dir
+      end
+    end
+
+    it "refuses a group or world writable file" do
+      {0o664, 0o646, 0o666}.each do |mode|
+        with_config("port = 2300\n") do |path|
+          File.chmod(path, mode)
+          error = assert_raises(AgeSh::Server::ConfigError) { AgeSh::Server::ConfigFile.load(path) }
+          assert_includes error.message.to_s, "writable"
+        end
+      end
+    end
+
+    it "refuses a group or world writable directory" do
+      with_config("port = 2300\n") do |path|
+        File.chmod(File.dirname(path), 0o775)
+        error = assert_raises(AgeSh::Server::ConfigError) { AgeSh::Server::ConfigFile.load(path) }
+        assert_includes error.message.to_s, "writable"
+      end
+    end
+
+    it "refuses a file owned by someone else" do
+      skip "root owns the file and is trusted" if LibC.geteuid == 0
+      with_config("port = 2300\n") do |path|
+        other = LibC.geteuid.to_i32 + 1
+        error = assert_raises(AgeSh::Server::ConfigError) { AgeSh::Server::ConfigFile.load(path, other) }
+        assert_includes error.message.to_s, "owned by uid"
+      end
+    end
+
+    it "refuses an oversized file" do
+      with_config("# " + "x" * AgeSh::Server::ConfigFile::MAX_FILE_BYTES + "\n") do |path|
+        error = assert_raises(AgeSh::Server::ConfigError) { AgeSh::Server::ConfigFile.load(path) }
+        assert_includes error.message.to_s, "larger than"
+      end
+    end
+
+    it "accepts a file at the cap" do
+      padding = "#" * (AgeSh::Server::ConfigFile::MAX_FILE_BYTES - 11)
+      with_config("port = 2300\n" + padding[0, AgeSh::Server::ConfigFile::MAX_FILE_BYTES - 12]) do |path|
+        assert_equal 2300, AgeSh::Server::ConfigFile.load(path).port
+      end
+    end
+  end
+
+  describe "check mode" do
+    it "is requested by -t and --check-config" do
+      assert parse_command("-t").check_only
+      assert parse_command("--check-config").check_only
+      refute AgeSh::Server::ArgParser.parse_command([] of String).check_only
+    end
+
+    it "validates the file and the flags" do
+      with_config("port = 2300\n") do |path|
+        command = parse_command("-c", path, "-t")
+        assert command.check_only
+        assert_equal 2300, command.config.port
+      end
+      with_config("bogus = 1\n") do |path|
+        assert_raises(AgeSh::Server::ConfigError) { parse_command("-c", path, "-t") }
+      end
+      assert_raises(AgeSh::UsageError) { parse_command("-t", "-p", "0") }
+    end
+
+    it "exits 0 for a valid config and 1 for each error, without binding" do
+      skip "no crystal compiler" unless Process.find_executable("crystal")
+      with_dir do |dir|
+        server = File.join(dir, "agesh-server")
+        root = File.expand_path(File.join(__DIR__, "..", ".."))
+        build = Process.run("crystal", ["build", File.join(root, "src/cli/server.cr"), "-o", server],
+          output: Process::Redirect::Close, error: Process::Redirect::Pipe)
+        skip "cannot build the server here" unless build.success?
+
+        good = File.join(dir, "good.toml")
+        File.write(good, "port = 2300\nallow_users = [\"alice\"]\n")
+        File.chmod(good, 0o644)
+        bad = File.join(dir, "bad.toml")
+        File.write(bad, "deny_user = [\"alice\"]\n")
+        File.chmod(bad, 0o644)
+
+        {
+          {["-c", good, "--check-config"], 0},
+          {["-c", good, "-t", "-p", "2400"], 0},
+          {["-c", bad, "-t"], 1},
+          {["-c", File.join(dir, "missing.toml"), "-t"], 1},
+          {["-c", good, "-t", "-p", "0"], 1},
+          {["-t", "--bogus"], 1},
+        }.each do |args, code|
+          status = Process.run(server, args, output: Process::Redirect::Close, error: Process::Redirect::Close)
+          assert_equal code, status.exit_code, "agesh-server #{args.join(' ')}"
+        end
+      end
+    end
+  end
+
+  describe "the sample file" do
+    it "is a config file that changes nothing" do
+      sample = File.read(SAMPLE_PATH)
+      with_config(sample) do |path|
+        settings = AgeSh::Server::ConfigFile.load(path)
+        assert_nil settings.port
+        assert_nil settings.bind
+      end
+    end
+
+    it "is the defaults when every key is uncommented" do
+      lines = File.read(SAMPLE_PATH).lines
+      keys = lines.select(&.matches?(/^#[a-z0-9_]+ = /))
+      assert_equal AgeSh::Server::ConfigFile::KEYS.sort, keys.map { |line| line[1..].split(' ', 2)[0] }.sort!
+
+      with_config(keys.map { |line| line[1..] }.join("\n") + "\n") do |path|
+        file = AgeSh::Server::ArgParser.parse(["-c", path])
+        none = AgeSh::Server::ArgParser.parse([] of String)
+        assert_equal none.bind_address, file.bind_address
+        assert_equal none.port, file.port
+        assert_equal none.host_key_path, file.host_key_path
+        assert_equal none.ipv6?, file.ipv6?
+        assert_equal none.access.allow_users, file.access.allow_users
+        assert_equal none.access.allow_groups, file.access.allow_groups
+        assert_equal none.access.deny_users, file.access.deny_users
+        assert_equal none.access.deny_groups, file.access.deny_groups
+        assert_equal none.access.permit_root?, file.access.permit_root?
+      end
+    end
+  end
+
+  describe "fuzzing" do
+    it "raises only AgeSh::Error for random and truncated input" do
+      rng = Random.new(0x61676573685f6366_u64)
+      sample = File.read(SAMPLE_PATH).gsub(/^#(?=[a-z0-9_]+ = )/m, "")
+      inputs = [] of String
+      (0..sample.bytesize).step(7) { |cut| inputs << String.new(sample.to_slice[0, cut]) }
+      300.times do
+        bytes = sample.to_slice.dup
+        rng.rand(1..8).times { bytes[rng.rand(bytes.size)] = rng.rand(256).to_u8! }
+        inputs << String.new(bytes)
+      end
+      300.times { inputs << String.new(Bytes.new(rng.rand(0..400)) { rng.rand(256).to_u8! }) }
+      alphabet = "[]{}=\"'.,#\n\\ 0123456789_-+:TZ truefalseinfnan".chars
+      300.times { inputs << String.build { |io| rng.rand(0..200).times { io << alphabet.sample(rng) } } }
+
+      inputs.each do |input|
+        AgeSh::Server::ConfigFile.parse(input, "fuzz.toml")
+      rescue AgeSh::Error
+      rescue ex
+        flunk "#{ex.class}: #{ex.message} for #{input.inspect}"
+      end
+    end
+  end
+end
