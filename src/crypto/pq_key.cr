@@ -6,13 +6,15 @@ module AgeSh
     # same `age1pq1...` / `AGE-SECRET-KEY-PQ-1...` encodings that age uses.
     # Classical X25519 age keys are refused with an explicit message.
     module PQKey
-      PUBLIC_HRP         = "age1pq"
-      SECRET_HRP         = "age-secret-key-pq-"
-      SECRET_PREFIX      = "AGE-SECRET-KEY-PQ-"
-      PUBLIC_KEY_SIZE    = 1216
-      SECRET_KEY_SIZE    =   32
-      CIPHERTEXT_SIZE    = 1120
-      SHARED_SECRET_SIZE =   32
+      PUBLIC_HRP    = "age1pq"
+      SECRET_HRP    = "age-secret-key-pq-"
+      SECRET_PREFIX = "AGE-SECRET-KEY-PQ-"
+      # The prefix of a classical X25519 secret key, recognised only to refuse it.
+      CLASSICAL_SECRET_PREFIX = "AGE-SECRET-KEY-1"
+      PUBLIC_KEY_SIZE         = 1216
+      SECRET_KEY_SIZE         =   32
+      CIPHERTEXT_SIZE         = 1120
+      SHARED_SECRET_SIZE      =   32
       # HRP (6) + "1" + 1946 data characters + 6 checksum characters.
       MAX_PUBLIC_KEY_CHARS = 1959
       # HRP (18) + "1" + 52 data characters + 6 checksum characters.
@@ -76,6 +78,22 @@ module AgeSh
           raise AgeSh::Error.new("Invalid secret key: expected an #{SECRET_PREFIX}1... key")
         end
         bytes
+      end
+
+      # The first post-quantum secret key line of a key file. Blank and comment
+      # lines (as `age-keygen` writes them) are skipped, and a classical line
+      # does not hide a later post-quantum one. A file with only classical keys
+      # is refused by name, with `advice` on what to do about it. `what` names
+      # the file's role ("host key", "identity") for the messages.
+      def self.secret_key_line(contents : String, what : String, path : String, advice : String) : String
+        candidates = contents.lines.map(&.strip).reject { |line| line.empty? || line.starts_with?('#') }
+        if line = candidates.find(&.upcase.starts_with?(SECRET_PREFIX))
+          return line
+        end
+        if candidates.any?(&.upcase.starts_with?(CLASSICAL_SECRET_PREFIX))
+          raise AgeSh::Error.new("#{what} #{path} is a classical X25519 key, which is no longer supported. #{advice}")
+        end
+        raise AgeSh::Error.new("no AGE post-quantum secret key in #{what} file #{path}")
       end
 
       def self.public_key_string(bytes : Bytes) : String

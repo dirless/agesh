@@ -118,11 +118,31 @@ describe AgeSh::Messages do
 
   describe ".write_auth_request / .read_auth_request" do
     it "round-trips a username and public key" do
-      pubkey = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+      pubkey = spec_identity.public_key
       message = AgeSh::Messages.write_auth_request("alice", pubkey)
       username, parsed_pubkey = AgeSh::Messages.read_auth_request(message)
       assert_equal "alice", username
       assert_equal pubkey, parsed_pubkey
+    end
+
+    it "accepts the longest public key and refuses a longer one before decoding" do
+      limit = AgeSh::Crypto::PQKey::MAX_PUBLIC_KEY_CHARS
+      longest = "a" * limit
+      assert_equal longest, AgeSh::Messages.read_auth_request(AgeSh::Messages.write_auth_request("alice", longest))[1]
+      error = assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_auth_request(AgeSh::Messages.write_auth_request("alice", "a" * (limit + 1)))
+      end
+      assert_includes error.message.to_s, "longer than"
+    end
+
+    it "refuses a request over the whole-message cap" do
+      message = AgeSh::Messages.write_auth_request("a" * 256, "a" * 1959)
+      assert_equal AgeSh::Messages::MAX_AUTH_REQUEST_SIZE, message.size
+      AgeSh::Messages.read_auth_request(message)
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_auth_request(message + Bytes.new(1)) }
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_auth_request(AgeSh::Messages.write_auth_request("a" * 257, "a" * 1959))
+      end
     end
 
     it "rejects a username with a control character" do
@@ -156,14 +176,27 @@ describe AgeSh::Messages do
   end
 
   describe ".write_auth_challenge / .read_auth_challenge" do
-    it "carries only the wrap, never the challenge" do
-      ephemeral_pub = Random::Secure.random_bytes(32)
-      wrapped = Random::Secure.random_bytes(49)
-      message = AgeSh::Messages.write_auth_challenge(ephemeral_pub, wrapped)
-      parsed_ephemeral, parsed_wrapped = AgeSh::Messages.read_auth_challenge(message)
-      assert_equal ephemeral_pub, parsed_ephemeral
-      assert_equal wrapped, parsed_wrapped
-      assert_equal 1 + 32 + 49, message.size
+    it "carries the encapsulation and the sealed payload at their exact sizes" do
+      enc = Random::Secure.random_bytes(1120)
+      sealed = Random::Secure.random_bytes(80)
+      message = AgeSh::Messages.write_auth_challenge(enc, sealed)
+      assert_equal 1 + 1120 + 80, message.size
+      parsed_enc, parsed_sealed = AgeSh::Messages.read_auth_challenge(message)
+      assert_equal enc, parsed_enc
+      assert_equal sealed, parsed_sealed
+    end
+
+    it "refuses any other size" do
+      enc = Random::Secure.random_bytes(1120)
+      sealed = Random::Secure.random_bytes(80)
+      assert_raises(AgeSh::Error) { AgeSh::Messages.write_auth_challenge(enc[0, 1119], sealed) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.write_auth_challenge(enc, sealed[0, 79]) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.write_auth_challenge(enc, sealed + Bytes.new(1)) }
+      message = AgeSh::Messages.write_auth_challenge(enc, sealed)
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_auth_challenge(message[0, message.size - 1]) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_auth_challenge(message + Bytes.new(1)) }
+      message[0] = AgeSh::Constants::MSG_AUTH_RESPONSE
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_auth_challenge(message) }
     end
   end
 

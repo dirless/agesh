@@ -50,11 +50,9 @@ private record E2ESession,
 private def with_e2e_session(command : Array(String)?, shell : String? = nil, &block : E2ESession ->) : Nil
   host_key = e2e_host_key
   username = e2e_username
-  keypair = Age.keygen
-  _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-  _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
+  identity = spec_identity
 
-  with_e2e_authorized_keys(keypair.public_key.value) do |key_path|
+  with_e2e_authorized_keys(identity.public_key) do |key_path|
     listener = TCPServer.new("127.0.0.1", 0)
     socket = TCPSocket.new("127.0.0.1", listener.local_address.port)
     server_socket = listener.accept
@@ -80,8 +78,7 @@ private def with_e2e_session(command : Array(String)?, shell : String? = nil, &b
       result = AgeSh::Handshake.client(socket, host_key.public_bytes)
       transcript = result.transcript
       AgeSh::Authentication.client(
-        result.transport, socket, transcript, username,
-        keypair.public_key.value, secret_bytes, public_bytes
+        result.transport, socket, transcript, username, identity
       )
 
       setup = if command

@@ -1,9 +1,9 @@
 require "../support/minitest_helper"
 
-# A valid age recipient for the given seed byte, encoded with the library the
-# server parses keys with.
+# A well-formed age1pq recipient for the given seed byte. The server only
+# checks the encoding and the size, so the bytes need not be a real key.
 private def age_recipient(seed : UInt8) : String
-  Age::Bech32.encode("age", Bytes.new(AgeSh::AuthorizedKeys::PUBLIC_KEY_BYTES, seed))
+  Age::Bech32.encode(AgeSh::Crypto::PQKey::PUBLIC_HRP, Bytes.new(AgeSh::Crypto::PQKey::PUBLIC_KEY_SIZE, seed))
 end
 
 # The uid the spec's own files are owned by, standing in for the account the
@@ -83,9 +83,63 @@ describe AgeSh::AuthorizedKeys do
   end
 
   it "returns false instead of raising on a malformed key line" do
-    contents = "not-a-key\nage1zzzz\nage1\n#\n"
+    contents = "not-a-key\nage1zzzz\nage1\nage1pq1zzzz\n#\n"
     with_authorized_keys(contents) do |path|
       refute AgeSh::AuthorizedKeys.authorized?(path, age_recipient(0_u8), spec_uid)
+    end
+  end
+
+  it "authorizes the key in upper case with an inline comment" do
+    key = age_recipient(0_u8)
+    with_authorized_keys("#{key.upcase} # laptop\n") do |path|
+      assert AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+    end
+  end
+
+  it "never matches a classical key, not even the one the client sent" do
+    classical = spec_classical_public_key
+    with_authorized_keys("#{classical}\n#{classical.upcase}\n") do |path|
+      refute AgeSh::AuthorizedKeys.authorized?(path, classical, spec_uid)
+      refute AgeSh::AuthorizedKeys.authorized?(path, age_recipient(0_u8), spec_uid)
+    end
+  end
+
+  it "validates a line before comparing, so a bad line never matches the string it spells" do
+    bad = [
+      Age::Bech32.encode("agex", Bytes.new(1216, 3_u8)),
+      Age::Bech32.encode(AgeSh::Crypto::PQKey::PUBLIC_HRP, Bytes.new(1215, 3_u8)),
+      Age::Bech32.encode(AgeSh::Crypto::PQKey::PUBLIC_HRP, Bytes.new(1300, 3_u8)),
+      age_recipient(3_u8)[0...-1] + "q",
+    ]
+    bad.each do |key|
+      with_authorized_keys("#{key}\n") do |path|
+        refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid), key[0, 20]
+      end
+    end
+  end
+
+  it "refuses a client key that is not a valid age1pq key even when the file is valid" do
+    with_authorized_keys("#{age_recipient(0_u8)}\n") do |path|
+      refute AgeSh::AuthorizedKeys.authorized?(path, spec_classical_public_key, spec_uid)
+      refute AgeSh::AuthorizedKeys.authorized?(path, "age1pq1" + "q" * 2000, spec_uid)
+    end
+  end
+
+  it "authorizes nobody with a line over 4096 bytes or a file over 256 KiB" do
+    key = age_recipient(0_u8)
+    with_authorized_keys("#{key} ##{"x" * 4096}\n") do |path|
+      refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+    end
+    with_authorized_keys("#{key}\n" + "# padding\n" * (30_000)) do |path|
+      assert File.size(path) > 256 * 1024
+      refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+    end
+  end
+
+  it "accepts a key with a long comment inside the line cap" do
+    key = age_recipient(0_u8)
+    with_authorized_keys("#{key} ##{"x" * 1000}\n") do |path|
+      assert AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
     end
   end
 
@@ -197,9 +251,9 @@ describe AgeSh::AuthorizedKeys do
     it "accepts a file exactly at the size cap and refuses one byte more" do
       key = age_recipient(0_u8)
       head = "#{key}\n"
-      filler = "#\n" * ((65_536 - head.bytesize) // 2)
+      filler = "#\n" * (((256 * 1024) - head.bytesize) // 2)
       contents = head + filler
-      contents += "\n" * (65_536 - contents.bytesize)
+      contents += "\n" * ((256 * 1024) - contents.bytesize)
       with_authorized_keys(contents) do |path|
         assert AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
         File.write(path, "#{contents}\n")
@@ -218,7 +272,7 @@ describe AgeSh::AuthorizedKeys do
 
     it "accepts a line exactly at the length cap and refuses the file for a longer one" do
       key = age_recipient(0_u8)
-      comment = "#" + "x" * 1023
+      comment = "#" + "x" * 4095
       with_authorized_keys("#{comment}\r\n#{key}\n") do |path|
         assert AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
         File.write(path, "#{key}\n#{comment}x\n")

@@ -31,12 +31,10 @@ private def session_answer(shell : String?, setup : Bytes, uid : LibC::UidT = Li
                            access : AgeSh::Server::AccessPolicy = AgeSh::Server::AccessPolicy.new) : {Bool, String}
   host_key = refusal_host_key
   username = System::User.find_by(id: LibC.getuid.to_s).username
-  keypair = Age.keygen
-  _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-  _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
+  identity = spec_identity
 
   key_path = File.tempname("agesh-refusal-keys")
-  File.write(key_path, "#{keypair.public_key.value}\n", perm: 0o600)
+  File.write(key_path, "#{identity.public_key}\n", perm: 0o600)
   listener = TCPServer.new("127.0.0.1", 0)
   socket = TCPSocket.new("127.0.0.1", listener.local_address.port)
   server_socket = listener.accept
@@ -56,8 +54,7 @@ private def session_answer(shell : String?, setup : Bytes, uid : LibC::UidT = Li
     result = AgeSh::Handshake.client(socket, host_key.public_bytes)
     transcript = result.transcript
     AgeSh::Authentication.client(
-      result.transport, socket, transcript, username,
-      keypair.public_key.value, secret_bytes, public_bytes
+      result.transport, socket, transcript, username, identity
     )
     AgeSh::Framer.write_frame(socket, result.transport.send_frame(AgeSh::Constants::TAG_DATA, setup))
     record = AgeSh::RecordReader.new(result.transport, socket)

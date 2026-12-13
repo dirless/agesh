@@ -10,11 +10,6 @@ module AgeSh
     # X-Wing (ML-KEM-768 + X25519) key in the `AGE-SECRET-KEY-PQ-1...` format
     # that age uses, one line with perhaps comment lines around it.
     module HostKey
-      SECRET_KEY_PREFIX = Crypto::PQKey::SECRET_PREFIX
-      # The prefix of a classical X25519 key, which is recognised only to refuse
-      # it with a clear message.
-      CLASSICAL_PREFIX = "AGE-SECRET-KEY-1"
-
       # A key file is one 77 character line and perhaps a comment or two.
       MAX_FILE_BYTES = 4096
 
@@ -96,7 +91,9 @@ module AgeSh
       # unless the server is root: another account could only read it through
       # group or ACL access, which means the secret is not the server's alone.
       def self.load(path : String, uid : Int32 = LibC.geteuid.to_i32) : Key
-        secret = secret_key_line(read_verified(path, uid), path)
+        secret = Crypto::PQKey.secret_key_line(
+          read_verified(path, uid), "host key", path,
+          "Remove the file so that a post-quantum host key is generated, then pin the new key on the clients")
         seed = begin
           Crypto::PQKey.parse_secret(secret)
         rescue ex : Error
@@ -160,22 +157,6 @@ module AgeSh
           raise Error.new("host key file #{path} is larger than #{MAX_FILE_BYTES} bytes")
         end
         buffer.to_s
-      end
-
-      # The first post-quantum key line. Comment lines (as `age-keygen` writes
-      # them) are ignored, and a classical line does not hide a later
-      # post-quantum one; a file with only classical keys is refused by name.
-      private def self.secret_key_line(contents : String, path : String) : String
-        candidates = contents.lines.map(&.strip).reject { |line| line.empty? || line.starts_with?('#') }
-        if line = candidates.find(&.upcase.starts_with?(SECRET_KEY_PREFIX))
-          return line
-        end
-        if candidates.any?(&.upcase.starts_with?(CLASSICAL_PREFIX))
-          raise Error.new(
-            "host key #{path} is a classical X25519 key; classical host keys are no longer supported. " \
-            "Remove the file so that a post-quantum host key is generated, then pin the new key on the clients")
-        end
-        raise Error.new("no AGE post-quantum secret key in host key file #{path}")
       end
     end
   end

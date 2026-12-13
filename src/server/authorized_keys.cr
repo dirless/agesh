@@ -1,22 +1,18 @@
 require "age-crystal"
 
 module AgeSh
-  # Check ~/.age/authorized_keys: one age1... public key per line.
+  # Check ~/.age/authorized_keys: one age1pq1... public key per line.
   # Comments (#), blank lines, and inline comments (# after key) are supported.
   module AuthorizedKeys
-    AGE_HRP = "age"
-    # An age recipient encoding carries an X25519 public key.
-    PUBLIC_KEY_BYTES = 32
-
     # Mode bits that let somebody other than the owner write.
     GROUP_OR_WORLD_WRITE = 0o022
 
     # The server reads this user-controlled file before the peer has proved
     # anything, so both sizes are bounded and a file over either authorizes
-    # nobody. 64 KiB holds several hundred keys with comments; a key is 62
-    # characters, so 1 KiB a line leaves ample room for one.
-    MAX_FILE_BYTES = 64 * 1024
-    MAX_LINE_BYTES = 1024
+    # nobody. An age1pq key is up to 1959 characters, so 4 KiB a line leaves
+    # room for one with a long comment, and 256 KiB holds about 130 keys.
+    MAX_FILE_BYTES = 256 * 1024
+    MAX_LINE_BYTES = 4096
 
     # A peer with a throwaway key can make the server open and refuse a path as
     # often as it likes, so each path's refusal is logged once a minute.
@@ -27,9 +23,11 @@ module AgeSh
     # A missing or unreadable file authorizes nobody, and neither does one that
     # is refused: see `insecure_path_reason`.
     #
-    # A line matches when it spells the key exactly (the fast path, and what
-    # the client sends) or when it decodes to the same public-key bytes: age
-    # keys are bech32, which is case-insensitive, so the same key may be
+    # Every line's key is validated as an age1pq public key before it is
+    # compared, so a classical, malformed or mistyped line never matches. A
+    # valid line matches when it spells the key exactly (the fast path, and
+    # what the client sends) or when it decodes to the same public-key bytes:
+    # age keys are bech32, which is case-insensitive, so the same key may be
     # written in either case.
     def self.authorized?(path : String, pubkey_str : String, target_uid : LibC::UidT) : Bool
       contents, reason = read_trusted(path, target_uid)
@@ -39,13 +37,17 @@ module AgeSh
       return false unless contents
 
       expected = decode_public_key(pubkey_str)
+      return false unless expected
 
       contents.each_line do |line|
         key = key_on(line)
         next unless key
 
+        listed = decode_public_key(key)
+        next unless listed
+
         return true if key == pubkey_str
-        return true if expected && decode_public_key(key) == expected
+        return true if Age::ConstantTime.eq(listed, expected)
       end
       false
     end
@@ -168,12 +170,11 @@ module AgeSh
     end
 
     # The public-key bytes `text` decodes to, or nil when it is not a
-    # well-formed age public key.
+    # well-formed age1pq public key (a classical key, a wrong HRP, a wrong size,
+    # a bad checksum or an oversized string).
     private def self.decode_public_key(text : String) : Bytes?
-      hrp, bytes = Age::Bech32.decode(text.strip)
-      return unless hrp == AGE_HRP && bytes.size == PUBLIC_KEY_BYTES
-      bytes
-    rescue Age::Error
+      Crypto::PQKey.parse_public(text)
+    rescue Error
       nil
     end
   end

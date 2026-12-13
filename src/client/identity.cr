@@ -42,17 +42,12 @@ module AgeSh
       end
     end
 
-    # A decoded AGE identity file: the public key string and the raw X25519
-    # halves the protocol needs. Both binaries load identities through `load`,
-    # so the file format is parsed in one place and every failure is an `Error`
-    # a CLI can print, not a bare exception with a backtrace.
+    # A decoded post-quantum AGE identity file: the public key and the expanded
+    # X-Wing private key the protocol needs. Both binaries load identities
+    # through `load`, so the file format is parsed in one place and every
+    # failure is an `Error` a CLI can print, not a bare exception with a
+    # backtrace.
     struct Identity
-      # An identity line carries the secret key alone: the public key is derived.
-      SECRET_KEY_PREFIX = "AGE-SECRET-KEY-"
-      # The bech32 human-readable part of a secret key (separator removed).
-      SECRET_KEY_HRP  = "age-secret-key-"
-      SECRET_KEY_SIZE = 32
-
       # Mode bits that hand the secret to another user: any group or world bit.
       EXPOSED_FILE_BITS = 0o077
 
@@ -68,23 +63,36 @@ module AgeSh
       PRIVATE_MODE = 0o600
       PUBLIC_MODE  = 0o644
 
-      # The public key as an "age1..." string, ready for the wire.
-      getter public_key : String
-      # The 32 raw X25519 secret bytes.
-      getter secret_bytes : Bytes
-      # The 32 raw X25519 public bytes.
-      getter public_bytes : Bytes
+      # An identity file is one 77 character key line and a few comment lines.
+      MAX_FILE_BYTES = 4096
 
-      def initialize(@public_key : String, @secret_bytes : Bytes, @public_bytes : Bytes)
+      # The public key as an "age1pq1..." string, ready for the wire.
+      getter public_key : String
+      # The 1216 raw X-Wing public key bytes.
+      getter public_bytes : Bytes
+      # SHA256 fingerprint of the public key, for display only.
+      getter fingerprint : String
+      # The expanded private key, built once at load. The seed is not kept.
+      getter private_key : Age::HPKE::XWingSuite::PrivateKey
+
+      def initialize(@public_key : String, @public_bytes : Bytes, @private_key : Age::HPKE::XWingSuite::PrivateKey)
+        @fingerprint = Crypto::PQKey.fingerprint(@public_bytes)
+      end
+
+      # The text of an identity file, in `age-keygen`'s layout: a creation time
+      # and the public key as comments, then the secret key line.
+      def self.file_contents(secret : String, public_key : String, created : Time = Time.utc) : String
+        "# created: #{created.to_utc.to_rfc3339}\n# public key: #{public_key}\n#{secret}\n"
       end
 
       # Reads the identity file at `path` and decodes its secret key.
       #
       # AGE keys are bech32, whose canonical form is upper case but which is
       # valid in either case; the line may also be indented or carry trailing
-      # whitespace. Anything else about the file is an error: a missing file, a
-      # file with no secret key line, a key that is not valid bech32 under the
-      # age-secret-key- HRP, or one that does not decode to 32 bytes.
+      # whitespace, and comment and blank lines are skipped. Anything else
+      # about the file is an error: a missing file, a file with no post-quantum
+      # secret key line (a classical key gets a message of its own), or a key
+      # that does not decode.
       def self.load(path : String) : Identity
         raise Error.new("identity file not found: #{path}") unless File.exists?(path)
 
@@ -96,20 +104,22 @@ module AgeSh
           tighten(path)
         end
 
-        secret = secret_key_line(path)
-        begin
-          Age::SecretKey.new(secret)
-          hrp, secret_bytes = Age::Bech32.decode(secret)
-          unless hrp == SECRET_KEY_HRP
-            raise Error.new("unexpected key type #{hrp.inspect}")
-          end
-          unless secret_bytes.size == SECRET_KEY_SIZE
-            raise Error.new("key decodes to #{secret_bytes.size} bytes, expected #{SECRET_KEY_SIZE}")
-          end
-          public_bytes = Age::X25519.public_from_private(secret_bytes)
-          Identity.new(Age::Bech32.encode("age", public_bytes), secret_bytes, public_bytes)
-        rescue ex : Age::Error
+        line = Crypto::PQKey.secret_key_line(
+          read_contents(path), "identity", path,
+          "Classical identities are no longer supported: run `agesh keygen -f` to create a post-quantum identity, then register the new public key in the server's ~/.age/authorized_keys")
+        seed = begin
+          Crypto::PQKey.parse_secret(line)
+        rescue ex : Error
           raise Error.new("invalid secret key in #{path}: #{ex.message}")
+        end
+        begin
+          private_key = Crypto::PQKey.expand(seed)
+          public_bytes = private_key.public_key
+          Identity.new(Crypto::PQKey.public_key_string(public_bytes), public_bytes, private_key)
+        rescue ex : Error
+          raise Error.new("invalid secret key in #{path}: #{ex.message}")
+        ensure
+          Age::Secure.zeroize(seed)
         end
       end
 
@@ -158,18 +168,15 @@ module AgeSh
         LibC.exit(1)
       end
 
-      # The file's secret key line, normalised to upper case so a key a user
-      # typed in lower case still loads.
-      private def self.secret_key_line(path : String) : String
-        lines = read_lines(path)
-        line = lines.find { |candidate| candidate.strip.upcase.starts_with?(SECRET_KEY_PREFIX) }
-        raise Error.new("no AGE secret key in #{path}") unless line
-        line.strip.upcase
-      end
-
-      private def self.read_lines(path : String) : Array(String)
-        File.read_lines(path)
-      rescue ex : File::Error
+      private def self.read_contents(path : String) : String
+        File.open(path) do |io|
+          buffer = IO::Memory.new
+          if IO.copy(io, buffer, MAX_FILE_BYTES + 1) > MAX_FILE_BYTES
+            raise Error.new("identity file #{path} is larger than #{MAX_FILE_BYTES} bytes")
+          end
+          buffer.to_s
+        end
+      rescue ex : File::Error | IO::Error
         raise Error.new("cannot read identity file #{path}: #{ex.message}")
       end
 
@@ -186,8 +193,9 @@ module AgeSh
       # Writes the secret half 0600. An existing regular file is replaced
       # atomically, but a link or another kind of file is refused outright, so
       # anything planted at the path cannot redirect the write.
-      def self.write_secret(path : String, secret : String) : Nil
-        write_file(path, "#{secret}\n", PRIVATE_MODE, "identity file", force: true)
+      def self.write_secret(path : String, contents : String) : Nil
+        contents += "\n" unless contents.ends_with?('\n')
+        write_file(path, contents, PRIVATE_MODE, "identity file", force: true)
       end
 
       # Writes the public half. It is not secret, so an existing regular file is

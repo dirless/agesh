@@ -181,7 +181,7 @@ describe AgeSh::Handshake do
         enc, sealed, proof_key, ss_h = AgeSh::Crypto::KemWrap.seal(h1, start.host_pk, AgeSh::Crypto::KemWrap::HOST)
         AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_challenge(enc, sealed))
         proof = AgeSh::Messages.read_host_confirm(AgeSh::Framer.read_message(io))
-        assert_equal AgeSh::Crypto::Transcript.host_proof_v9(proof_key, h1), proof
+        assert_equal AgeSh::Crypto::Transcript.host_proof(proof_key, h1), proof
 
         h2 = AgeSh::Crypto::Transcript.session_hash(h1, enc, sealed, proof)
         result = outcomes.receive
@@ -369,7 +369,7 @@ describe AgeSh::Handshake do
           enc, sealed, host_key.private_key, host_key.public_bytes, AgeSh::Crypto::KemWrap::HOST)
         assert_equal h1, plaintext
         # The right key, over the wrong message.
-        forged = AgeSh::Crypto::Transcript.host_proof_v9(proof_key, Random::Secure.random_bytes(32))
+        forged = AgeSh::Crypto::Transcript.host_proof(proof_key, Random::Secure.random_bytes(32))
         AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_confirm(forged))
         assert_includes client_error(outcomes).message.to_s, "Host key confirmation"
       end
@@ -382,7 +382,7 @@ describe AgeSh::Handshake do
         h1 = AgeSh::Crypto::Transcript.relay_binding(nonce, ek, ct, host_key.public_bytes)
         _, proof_key, _ = AgeSh::Crypto::KemWrap.open(
           enc, sealed, host_key.private_key, host_key.public_bytes, AgeSh::Crypto::KemWrap::HOST)
-        proof = AgeSh::Crypto::Transcript.host_proof_v9(proof_key, h1)
+        proof = AgeSh::Crypto::Transcript.host_proof(proof_key, h1)
         AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_confirm(proof))
         result = outcomes.receive
         flunk "the client failed: #{result.as(Exception).message}" if result.is_a?(Exception)

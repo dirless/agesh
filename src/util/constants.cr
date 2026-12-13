@@ -41,34 +41,20 @@ module AgeSh
     # another handshake.
     NONCE_SIZE = 32
 
-    # An X25519 public key, as the classical authentication still sends it.
-    KEY_SIZE = 32
-
-    # HKDF info strings
-    SEND_INFO = "age-terminal.org/v1/send"
-    RECV_INFO = "age-terminal.org/v1/recv"
-
-    # Domain separation prefixes for everything hashed or MACed by the
-    # handshake and the authentication phase.
-    AUTH_PROOF_INFO   = "age-terminal.org/v6/auth-proof"
-    AUTH_CONFIRM_INFO = "age-terminal.org/v6/auth-confirm"
-    CONFIRM_KEY_INFO  = "age-terminal.org/v6/confirm-key"
-
-    # HKDF info label of the classical auth challenge wrap. It differs from the
-    # age file label, so the wrap does not open as an age file stanza.
-    AUTH_WRAP_INFO = "age-terminal.org/v8/auth-wrap"
-
-    # Every v9 label lives in one namespace, distinct from each other and from
+    # Every label lives in one namespace, distinct from each other and from
     # age's "age-encryption.org/..." labels.
-    V9_H1_INFO             = "age-terminal.org/v9/relay-binding"
-    V9_H2_INFO             = "age-terminal.org/v9/transcript"
-    V9_TRANSPORT_INFO      = "age-terminal.org/v9/transport"
-    V9_HOST_WRAP_KEY_INFO  = "age-terminal.org/v9/host-wrap-key"
-    V9_HOST_PROOF_KEY_INFO = "age-terminal.org/v9/host-proof-key"
-    V9_AUTH_WRAP_KEY_INFO  = "age-terminal.org/v9/auth-wrap-key"
-    V9_AUTH_PROOF_KEY_INFO = "age-terminal.org/v9/auth-proof-key"
-    V9_AUTH_PROOF_INFO     = "age-terminal.org/v9/auth-proof"
-    V9_KEY_CONFIRM_INFO    = "age-terminal.org/v9/key-confirm"
+    H1_INFO             = "age-terminal.org/v9/relay-binding"
+    H2_INFO             = "age-terminal.org/v9/transcript"
+    TRANSPORT_INFO      = "age-terminal.org/v9/transport"
+    HOST_WRAP_KEY_INFO  = "age-terminal.org/v9/host-wrap-key"
+    HOST_PROOF_KEY_INFO = "age-terminal.org/v9/host-proof-key"
+    AUTH_WRAP_KEY_INFO  = "age-terminal.org/v9/auth-wrap-key"
+    AUTH_PROOF_KEY_INFO = "age-terminal.org/v9/auth-proof-key"
+    AUTH_PROOF_INFO     = "age-terminal.org/v9/auth-proof"
+    KEY_CONFIRM_INFO    = "age-terminal.org/v9/key-confirm"
+    SEND_INFO           = "age-terminal.org/v9/send"
+    RECV_INFO           = "age-terminal.org/v9/recv"
+    CONFIRM_KEY_INFO    = "age-terminal.org/v9/confirm-key"
 
     # Paths. "~/" is what File.expand_path(..., home: true) expands; a path
     # without it would resolve against the current directory instead of $HOME.

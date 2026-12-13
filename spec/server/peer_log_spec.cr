@@ -18,16 +18,14 @@ end
 
 # Authenticates `username` over a socket pair and returns what the server logged.
 private def auth_log(username : String, authorized : Bool, peer : String) : String
-  keypair = Age.keygen
-  _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-  _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
+  identity = spec_identity
   left, right = UNIXSocket.pair
   key = Random::Secure.random_bytes(32)
   client = AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Client)
   server = AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Server)
   transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
   file = File.tempfile("agesh-peer-log") do |tempfile|
-    tempfile.puts(authorized ? keypair.public_key.value : Age.keygen.public_key.value)
+    tempfile.puts(authorized ? identity.public_key : spec_identity.public_key)
   end
   path = file.path
   resolver = Proc(String, {String, LibC::UidT}?).new { |_| {path, LibC.getuid} }
@@ -44,7 +42,7 @@ private def auth_log(username : String, authorized : Bool, peer : String) : Stri
 
       begin
         AgeSh::Authentication.client(
-          client, left, transcript, username, keypair.public_key.value, secret_bytes, public_bytes
+          client, left, transcript, username, identity
         )
       rescue AgeSh::Error
       end

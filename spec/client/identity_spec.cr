@@ -34,38 +34,60 @@ end
 describe AgeSh::Client::Identity do
   it "loads a generated key and derives its public key" do
     with_temp_dir do |dir|
-      keypair = Age.keygen
+      secret, public = AgeSh::Crypto::PQKey.generate
       path = File.join(dir, "identity")
-      write_identity(path, "#{keypair.secret_key.value}\n")
+      write_identity(path, "#{secret}\n")
 
       identity = AgeSh::Client::Identity.load(path)
 
-      assert_equal keypair.public_key.value, identity.public_key
-      assert_equal 32, identity.secret_bytes.size
-      assert_equal 32, identity.public_bytes.size
-      assert_equal Age::X25519.public_from_private(identity.secret_bytes), identity.public_bytes
+      assert_equal public, identity.public_key
+      assert_equal 1216, identity.public_bytes.size
+      assert_equal AgeSh::Crypto::PQKey.parse_public(public), identity.public_bytes
+      assert_equal AgeSh::Crypto::PQKey.fingerprint(identity.public_bytes), identity.fingerprint
+      assert_equal identity.public_bytes, identity.private_key.public_key
     end
   end
 
   it "accepts a lower-case key, since bech32 is case-insensitive" do
     with_temp_dir do |dir|
-      keypair = Age.keygen
+      secret, public = AgeSh::Crypto::PQKey.generate
       path = File.join(dir, "identity")
-      write_identity(path, "#{keypair.secret_key.value.downcase}\n")
+      write_identity(path, "#{secret.downcase}\n")
 
-      identity = AgeSh::Client::Identity.load(path)
-
-      assert_equal keypair.public_key.value, identity.public_key
+      assert_equal public, AgeSh::Client::Identity.load(path).public_key
     end
   end
 
   it "ignores comments, blank lines and surrounding whitespace" do
     with_temp_dir do |dir|
-      keypair = Age.keygen
+      secret, public = AgeSh::Crypto::PQKey.generate
       path = File.join(dir, "identity")
-      write_identity(path, "# created by agesh keygen\n\n  #{keypair.secret_key.value}  \n")
+      write_identity(path, "# created by agesh keygen\n\n  #{secret}  \n")
 
-      assert_equal keypair.public_key.value, AgeSh::Client::Identity.load(path).public_key
+      assert_equal public, AgeSh::Client::Identity.load(path).public_key
+    end
+  end
+
+  it "loads a file in age-keygen's layout" do
+    with_temp_dir do |dir|
+      secret, public = AgeSh::Crypto::PQKey.generate
+      path = File.join(dir, "identity")
+      contents = AgeSh::Client::Identity.file_contents(secret, public, Time.utc(2026, 1, 2, 3, 4, 5))
+      assert_equal "# created: 2026-01-02T03:04:05Z\n# public key: #{public}\n#{secret}\n", contents
+      write_identity(path, contents)
+
+      assert_equal public, AgeSh::Client::Identity.load(path).public_key
+    end
+  end
+
+  it "writes a file that load reads back" do
+    with_temp_dir do |dir|
+      secret, public = AgeSh::Crypto::PQKey.generate
+      path = File.join(dir, "identity")
+      AgeSh::Client::Identity.write_secret(path, AgeSh::Client::Identity.file_contents(secret, public))
+
+      assert_equal 0o600, File.info(path).permissions.value & 0o777
+      assert_equal public, AgeSh::Client::Identity.load(path).public_key
     end
   end
 
@@ -81,17 +103,51 @@ describe AgeSh::Client::Identity do
   it "raises when the file has no secret key line" do
     with_temp_dir do |dir|
       path = File.join(dir, "identity")
-      write_identity(path, "# only a comment\nage1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\n")
+      write_identity(path, "# only a comment\n#{AgeSh::Crypto::PQKey.generate[1]}\n")
 
       ex = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.load(path) }
-      assert_includes ex.message.to_s, "no AGE secret key"
+      assert_includes ex.message.to_s, "no AGE post-quantum secret key"
+    end
+  end
+
+  it "refuses a classical-only identity file with advice to run keygen" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "identity")
+      write_identity(path, "# created\n#{Age.keygen.secret_key.value}\n")
+
+      ex = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.load(path) }
+      message = ex.message.to_s
+      assert_includes message, "classical"
+      assert_includes message, "no longer supported"
+      assert_includes message, "agesh keygen -f"
+      assert_includes message, "authorized_keys"
+    end
+  end
+
+  it "does not let a classical line hide a post-quantum line" do
+    with_temp_dir do |dir|
+      secret, public = AgeSh::Crypto::PQKey.generate
+      path = File.join(dir, "identity")
+      write_identity(path, "#{Age.keygen.secret_key.value}\n#{secret}\n")
+
+      assert_equal public, AgeSh::Client::Identity.load(path).public_key
+    end
+  end
+
+  it "ignores a commented-out classical key" do
+    with_temp_dir do |dir|
+      secret, public = AgeSh::Crypto::PQKey.generate
+      path = File.join(dir, "identity")
+      write_identity(path, "# #{Age.keygen.secret_key.value}\n#{secret}\n")
+
+      assert_equal public, AgeSh::Client::Identity.load(path).public_key
     end
   end
 
   it "raises on a key whose bech32 checksum does not hold" do
     with_temp_dir do |dir|
       path = File.join(dir, "identity")
-      write_identity(path, "#{corrupt_checksum(Age.keygen.secret_key.value)}\n")
+      write_identity(path, "#{corrupt_checksum(AgeSh::Crypto::PQKey.generate[0])}\n")
 
       ex = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.load(path) }
       assert_includes ex.message.to_s, "invalid secret key"
@@ -101,24 +157,43 @@ describe AgeSh::Client::Identity do
   it "raises on a key encoded under the wrong HRP" do
     with_temp_dir do |dir|
       path = File.join(dir, "identity")
-      # A bech32 string whose text still starts with AGE-SECRET-KEY-1 but whose
-      # decoded HRP is "age-secret-key-1", so only the HRP check can reject it.
-      wrong = Age::Bech32.encode("age-secret-key-1", Random::Secure.random_bytes(32)).upcase
+      # Text that starts with AGE-SECRET-KEY-PQ- but decodes under another HRP.
+      wrong = Age::Bech32.encode("age-secret-key-pq-x", Random::Secure.random_bytes(32)).upcase
       write_identity(path, "#{wrong}\n")
 
       ex = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.load(path) }
-      assert_includes ex.message.to_s, "unexpected key type"
+      assert_includes ex.message.to_s, "invalid secret key"
     end
   end
 
   it "raises when the key decodes to the wrong length" do
     with_temp_dir do |dir|
       path = File.join(dir, "identity")
-      short = Age::Bech32.encode("age-secret-key-", Random::Secure.random_bytes(16)).upcase
+      short = Age::Bech32.encode("age-secret-key-pq-", Random::Secure.random_bytes(16)).upcase
       write_identity(path, "#{short}\n")
 
       ex = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.load(path) }
-      assert_includes ex.message.to_s, "expected 32"
+      assert_includes ex.message.to_s, "invalid secret key"
+    end
+  end
+
+  it "refuses an oversized secret key line" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "identity")
+      write_identity(path, "AGE-SECRET-KEY-PQ-1#{"Q" * 3000}\n")
+
+      ex = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.load(path) }
+      assert_includes ex.message.to_s, "invalid secret key"
+    end
+  end
+
+  it "refuses an oversized identity file" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "identity")
+      write_identity(path, "# #{"x" * 5000}\n#{AgeSh::Crypto::PQKey.generate[0]}\n")
+
+      ex = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.load(path) }
+      assert_includes ex.message.to_s, "larger than"
     end
   end
 
@@ -128,7 +203,7 @@ describe AgeSh::Client::Identity do
     it "stays silent for a 0600 file in a 0700 directory" do
       with_temp_dir do |dir|
         path = File.join(dir, "identity")
-        write_identity(path, "#{Age.keygen.secret_key.value}\n")
+        write_identity(path, "#{AgeSh::Crypto::PQKey.generate[0]}\n")
 
         assert_nil AgeSh::Client::Identity.permissions_warning(path)
       end
@@ -137,7 +212,7 @@ describe AgeSh::Client::Identity do
     it "warns about every group and world permission bit on the file" do
       with_temp_dir do |dir|
         path = File.join(dir, "identity")
-        write_identity(path, "#{Age.keygen.secret_key.value}\n")
+        write_identity(path, "#{AgeSh::Crypto::PQKey.generate[0]}\n")
 
         [0o640, 0o604, 0o660, 0o644, 0o777].each do |mode|
           File.chmod(path, mode)
@@ -153,7 +228,7 @@ describe AgeSh::Client::Identity do
     it "warns when the parent directory is group or world writable" do
       with_temp_dir do |dir|
         path = File.join(dir, "identity")
-        write_identity(path, "#{Age.keygen.secret_key.value}\n")
+        write_identity(path, "#{AgeSh::Crypto::PQKey.generate[0]}\n")
         File.chmod(dir, 0o770)
 
         warning = AgeSh::Client::Identity.permissions_warning(path)
@@ -168,7 +243,7 @@ describe AgeSh::Client::Identity do
     it "warns about both when the file and its directory are exposed" do
       with_temp_dir do |dir|
         path = File.join(dir, "identity")
-        write_identity(path, "#{Age.keygen.secret_key.value}\n")
+        write_identity(path, "#{AgeSh::Crypto::PQKey.generate[0]}\n")
         File.chmod(path, 0o644)
         File.chmod(dir, 0o775)
 
@@ -182,13 +257,13 @@ describe AgeSh::Client::Identity do
 
   it "still loads an exposed identity file instead of locking the user out" do
     with_temp_dir do |dir|
-      keypair = Age.keygen
+      secret, public = AgeSh::Crypto::PQKey.generate
       path = File.join(dir, "identity")
-      write_identity(path, "#{keypair.secret_key.value}\n")
+      write_identity(path, "#{secret}\n")
       File.chmod(path, 0o644)
 
       output, error = capture_io do
-        assert_equal keypair.public_key.value, AgeSh::Client::Identity.load(path).public_key
+        assert_equal public, AgeSh::Client::Identity.load(path).public_key
       end
 
       # Progress dots from earlier tests can land in the captured stdout, so
@@ -202,7 +277,7 @@ describe AgeSh::Client::Identity do
   it "prints nothing at all for a private identity file" do
     with_temp_dir do |dir|
       path = File.join(dir, "identity")
-      write_identity(path, "#{Age.keygen.secret_key.value}\n")
+      write_identity(path, "#{AgeSh::Crypto::PQKey.generate[0]}\n")
 
       _, error = capture_io { AgeSh::Client::Identity.load(path) }
 
@@ -212,13 +287,13 @@ describe AgeSh::Client::Identity do
 
   it "tightens an exposed identity file after warning about it" do
     with_temp_dir do |dir|
-      keypair = Age.keygen
+      secret, public = AgeSh::Crypto::PQKey.generate
       path = File.join(dir, "identity")
-      write_identity(path, "#{keypair.secret_key.value}\n")
+      write_identity(path, "#{secret}\n")
       File.chmod(path, 0o644)
 
       _, error = capture_io do
-        assert_equal keypair.public_key.value, AgeSh::Client::Identity.load(path).public_key
+        assert_equal public, AgeSh::Client::Identity.load(path).public_key
       end
 
       # The warning is advice; loading must also make it true.

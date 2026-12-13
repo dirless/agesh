@@ -8,7 +8,7 @@ describe AgeSh::Crypto::SessionKey do
     key = AgeSh::Crypto::SessionKey.derive_hybrid(a, b, h2)
     assert_equal 32, key.size
     assert_equal key, AgeSh::Crypto::SessionKey.derive_hybrid(a, b, h2)
-    assert_equal Age::HKDF.sha256(a + b, h2, AgeSh::Constants::V9_TRANSPORT_INFO.to_slice, 32), key
+    assert_equal Age::HKDF.sha256(a + b, h2, AgeSh::Constants::TRANSPORT_INFO.to_slice, 32), key
   end
 
   it "depends on both secrets and on h2, and equals neither raw secret" do

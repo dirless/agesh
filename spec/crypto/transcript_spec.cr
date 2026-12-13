@@ -1,99 +1,97 @@
 require "../support/minitest_helper"
 
-# A client/server transport pair derived from one key: the client's send
-# direction and the server's receive direction end up with the same key, which
-# is what makes the key confirmation checkable by the peer.
-private def transcript_transports
-  key = Random::Secure.random_bytes(32)
-  {
-    AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Client),
-    AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Server),
-  }
+private alias T = AgeSh::Crypto::Transcript
+private alias C = AgeSh::Constants
+
+private def flip(bytes : Bytes, index : Int32) : Bytes
+  copy = bytes.dup
+  copy[index] ^= 1_u8
+  copy
 end
 
-# 32 random bytes: a pubkey, a nonce-sized value or a digest, wherever one is needed.
-private def random_32_bytes
-  Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+private def h1_inputs
+  {Random::Secure.random_bytes(32), Random::Secure.random_bytes(1216), Random::Secure.random_bytes(1120), Random::Secure.random_bytes(1216)}
 end
 
 describe AgeSh::Crypto::Transcript do
-  describe ".proof" do
-    it "is deterministic and 32 bytes" do
-      wrap_secret = Random::Secure.random_bytes(32)
-      challenge = Random::Secure.random_bytes(AgeSh::Constants::CHALLENGE_SIZE)
-      transcript = random_32_bytes
-
-      first = AgeSh::Crypto::Transcript.proof(wrap_secret, challenge, transcript)
-      second = AgeSh::Crypto::Transcript.proof(wrap_secret, challenge, transcript)
-
-      assert_equal second, first
-      assert_equal 32, first.size
-    end
-
-    it "changes when the wrap secret, the challenge or the transcript changes" do
-      wrap_secret = Random::Secure.random_bytes(32)
-      challenge = Random::Secure.random_bytes(AgeSh::Constants::CHALLENGE_SIZE)
-      transcript = random_32_bytes
-      base = AgeSh::Crypto::Transcript.proof(wrap_secret, challenge, transcript)
-
-      refute_equal base,
-        AgeSh::Crypto::Transcript.proof(Random::Secure.random_bytes(32), challenge, transcript)
-      refute_equal base,
-        AgeSh::Crypto::Transcript.proof(wrap_secret, Random::Secure.random_bytes(
-          AgeSh::Constants::CHALLENGE_SIZE), transcript)
-      refute_equal base,
-        AgeSh::Crypto::Transcript.proof(wrap_secret, challenge, random_32_bytes)
-    end
-
-    it "raises for inputs of the wrong size" do
-      wrap_secret = Random::Secure.random_bytes(32)
-      challenge = Random::Secure.random_bytes(AgeSh::Constants::CHALLENGE_SIZE)
-      transcript = random_32_bytes
-
-      assert_raises(AgeSh::Error) do
-        AgeSh::Crypto::Transcript.proof(Bytes.new(31), challenge, transcript)
-      end
-      assert_raises(AgeSh::Error) do
-        AgeSh::Crypto::Transcript.proof(wrap_secret, Bytes.new(AgeSh::Constants::CHALLENGE_SIZE - 1), transcript)
-      end
-      assert_raises(AgeSh::Error) do
-        AgeSh::Crypto::Transcript.proof(wrap_secret, challenge, Bytes.new(31))
-      end
-    end
+  it "computes H1 deterministically and changes it with every input byte" do
+    nonce, ek, ct, host = h1_inputs
+    h1 = T.relay_binding(nonce, ek, ct, host)
+    assert_equal 32, h1.size
+    assert_equal h1, T.relay_binding(nonce, ek, ct, host)
+    [0, 31].each { |i| refute_equal h1, T.relay_binding(flip(nonce, i), ek, ct, host) }
+    [0, 1215].each { |i| refute_equal h1, T.relay_binding(nonce, flip(ek, i), ct, host) }
+    [0, 1119].each { |i| refute_equal h1, T.relay_binding(nonce, ek, flip(ct, i), host) }
+    [0, 1215].each { |i| refute_equal h1, T.relay_binding(nonce, ek, ct, flip(host, i)) }
+    refute_equal h1, T.relay_binding(nonce, ek, ct, host, 8_u8)
+    assert_equal h1, T.relay_binding(nonce, ek, ct, host, 9_u8)
   end
 
-  describe ".confirmation" do
-    it "is checkable by the peer's opposite-direction key" do
-      client, server = transcript_transports
-      transcript = random_32_bytes
+  it "rejects wrong sizes for H1" do
+    nonce, ek, ct, host = h1_inputs
+    assert_raises(AgeSh::Error) { T.relay_binding(nonce[0, 31], ek, ct, host) }
+    assert_raises(AgeSh::Error) { T.relay_binding(nonce, ek[0, 1215], ct, host) }
+    assert_raises(AgeSh::Error) { T.relay_binding(nonce, ek, ct[0, 1119], host) }
+    assert_raises(AgeSh::Error) { T.relay_binding(nonce, ek, ct, host + Bytes.new(1)) }
+  end
 
-      # The client confirms with the key it sends under; the server checks it
-      # with the key it receives under, and both derive it from the same
-      # transport key.
-      from_client = AgeSh::Crypto::Transcript.confirmation(client.send, transcript)
-      from_server = AgeSh::Crypto::Transcript.confirmation(server.recv, transcript)
+  it "computes H2 deterministically and changes it with every field" do
+    h1 = Random::Secure.random_bytes(32)
+    enc = Random::Secure.random_bytes(1120)
+    sealed = Random::Secure.random_bytes(48)
+    proof = Random::Secure.random_bytes(32)
+    h2 = T.session_hash(h1, enc, sealed, proof)
+    assert_equal h2, T.session_hash(h1, enc, sealed, proof)
+    [0, 31].each { |i| refute_equal h2, T.session_hash(flip(h1, i), enc, sealed, proof) }
+    [0, 1119].each { |i| refute_equal h2, T.session_hash(h1, flip(enc, i), sealed, proof) }
+    [0, 47].each { |i| refute_equal h2, T.session_hash(h1, enc, flip(sealed, i), proof) }
+    [0, 31].each { |i| refute_equal h2, T.session_hash(h1, enc, sealed, flip(proof, i)) }
+    assert_raises(AgeSh::Error) { T.session_hash(h1[0, 31], enc, sealed, proof) }
+    assert_raises(AgeSh::Error) { T.session_hash(h1, enc[0, 1119], sealed, proof) }
+    assert_raises(AgeSh::Error) { T.session_hash(h1, enc, sealed[0, 47], proof) }
+    assert_raises(AgeSh::Error) { T.session_hash(h1, enc, sealed, proof[0, 31]) }
+  end
 
-      assert_equal from_client, from_server
-      assert_equal 32, from_client.size
-    end
+  it "computes the auth and host proofs" do
+    key = Random::Secure.random_bytes(32)
+    challenge = Random::Secure.random_bytes(32)
+    h2 = Random::Secure.random_bytes(32)
+    proof = T.auth_proof(key, challenge, h2)
+    assert_equal proof, T.auth_proof(key, challenge, h2)
+    refute_equal proof, T.auth_proof(flip(key, 0), challenge, h2)
+    refute_equal proof, T.auth_proof(key, flip(challenge, 0), h2)
+    refute_equal proof, T.auth_proof(key, challenge, flip(h2, 0))
+    expected = Age::HMAC.digest(key, C::AUTH_PROOF_INFO.to_slice + challenge + h2)
+    assert_equal expected, proof
+    assert_raises(AgeSh::Error) { T.auth_proof(key[0, 31], challenge, h2) }
+    assert_raises(AgeSh::Error) { T.auth_proof(key, challenge[0, 31], h2) }
+    assert_raises(AgeSh::Error) { T.auth_proof(key, challenge, h2[0, 31]) }
 
-    it "is bound to the direction key and to the transcript" do
-      client, _server = transcript_transports
-      transcript = random_32_bytes
-      base = AgeSh::Crypto::Transcript.confirmation(client.send, transcript)
+    h1 = Random::Secure.random_bytes(32)
+    host = T.host_proof(key, h1)
+    assert_equal Age::HMAC.digest(key, h1), host
+    refute_equal host, T.host_proof(key, flip(h1, 0))
+    assert_raises(AgeSh::Error) { T.host_proof(key, h1[0, 31]) }
+    assert_raises(AgeSh::Error) { T.host_proof(key[0, 31], h1) }
+  end
 
-      # A peer that holds the other direction's key must not be able to
-      # produce an acceptable confirmation.
-      refute_equal base, AgeSh::Crypto::Transcript.confirmation(client.recv, transcript)
-      refute_equal base, AgeSh::Crypto::Transcript.confirmation(client.send, random_32_bytes)
-    end
+  it "computes a key confirmation that the peer checks under its opposite direction" do
+    transport = Random::Secure.random_bytes(32)
+    client = AgeSh::Transport::Session.new(transport, AgeSh::Transport::Role::Client)
+    server = AgeSh::Transport::Session.new(transport, AgeSh::Transport::Role::Server)
+    h2 = Random::Secure.random_bytes(32)
+    sent = T.confirmation(client.send, h2)
+    assert_equal sent, T.confirmation(server.recv, h2)
+    refute_equal sent, T.confirmation(client.recv, h2)
+    refute_equal sent, T.confirmation(client.send, flip(h2, 0))
+    assert_raises(AgeSh::Error) { T.confirmation(client.send, h2[0, 31]) }
+  end
 
-    it "raises for a transcript of the wrong size" do
-      client, _server = transcript_transports
-
-      assert_raises(AgeSh::Error) do
-        AgeSh::Crypto::Transcript.confirmation(client.send, Bytes.new(31))
-      end
-    end
+  it "keeps every label distinct and in the v9 namespace" do
+    labels = [C::H1_INFO, C::H2_INFO, C::TRANSPORT_INFO, C::HOST_WRAP_KEY_INFO, C::HOST_PROOF_KEY_INFO,
+              C::AUTH_WRAP_KEY_INFO, C::AUTH_PROOF_KEY_INFO, C::AUTH_PROOF_INFO, C::KEY_CONFIRM_INFO,
+              C::SEND_INFO, C::RECV_INFO, C::CONFIRM_KEY_INFO]
+    assert_equal labels.size, labels.uniq.size
+    labels.each { |label| assert label.starts_with?("age-terminal.org/v9/") }
   end
 end
