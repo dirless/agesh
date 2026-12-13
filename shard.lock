@@ -12,3 +12,7 @@ shards:
     git: https://github.com/weirdbricks/minitest.cr.git
     version: 1.8.2+git.commit.07ca8dab675476c7ee5a274d684faa8e7954f434
 
+  toml:
+    git: https://github.com/crystal-community/toml.cr.git
+    version: 0.8.1+git.commit.030a3866af395bfb9fe2cce234d9b3d0d8f3ad3c
+

@@ -15,6 +15,11 @@ dependencies:
     github: dirless/age-crystal
     # v0.7.1, pinned by commit because an upstream tag can be moved.
     commit: 080b8137bde818bf944eaf7ab296ec4316cb5dc3
+  toml:
+    github: crystal-community/toml.cr
+    # v0.8.1, pinned by commit because an upstream tag can be moved. Pure
+    # Crystal with no requires beyond the standard library (no OpenSSL).
+    commit: 030a3866af395bfb9fe2cce234d9b3d0d8f3ad3c
 
 targets:
   agesh:
