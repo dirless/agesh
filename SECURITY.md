@@ -36,35 +36,78 @@ security hardening, and their releases and tags have been removed.
 
 ## Scope
 
-agesh is a remote shell that encrypts its transport with age primitives
-(X25519, HKDF-SHA256, ChaCha20-Poly1305) implemented by the `age-crystal`
-shard, plus SHA-256 and HMAC-SHA256 for the handshake transcript and key
-confirmation; it has not had an independent security audit. The threat model is
-an attacker who can observe and modify the network, not one who already
-controls the client or server host, the user's shell, or the
+agesh is a remote shell that encrypts its transport with age's post-quantum
+primitives (X-Wing: ML-KEM-768 + X25519, HKDF-SHA256, ChaCha20-Poly1305)
+implemented by the `age-crystal` shard, plus SHA-256 and HMAC-SHA256 for the
+handshake hashes, proofs and key confirmation. Protocol version 9 is the only
+one spoken; there is no classical mode, no negotiation and no fallback. The
+threat model is an attacker who can observe and modify the network, not one who
+already controls the client or server host, the user's shell, or the
 `~/.age/authorized_keys` file.
 
-Both ends are authenticated. The client proves possession of the AGE secret key
-with an HMAC keyed by the shared secret of an AGE wrap it must unwrap; the
-challenge itself is never sent in the clear. The server proves possession of its
-long-term host key (`~/.age/host_key`) by unwrapping a challenge the client wraps
-to it and answering with an HMAC keyed by the shared secret of that wrap, and the
-client pins that key in `~/.age/known_hosts`. A relay that
-splices two connections fails, because the transcript covers the protocol
-version, both ephemeral keys, the host key and a client nonce, and each leg has
-its own transcript.
+How a connection is protected in protocol 9:
 
-The challenge wraps reuse age's X25519 construction with agesh's own HKDF
-labels, one for the client challenge and one for the host challenge, so an
-identity also used for age files cannot be fed an age file stanza as a
-challenge (protocol version 8).
+- **Key exchange.** The client sends an ephemeral X-Wing encapsulation key and
+  a nonce, and the server returns the ciphertext. The ephemeral seed is wiped
+  right after decapsulation.
+- **Host authentication.** The server announces its long-term X-Wing host key
+  (`~/.age/host_key`). The client seals a challenge to it whose plaintext is
+  the relay binding H1 = SHA-256(label, version, nonce, ephemeral key,
+  ciphertext, host key). The server answers with a proof only after the opened
+  plaintext equals H1 in constant time, so only the holder of the host key can
+  answer, and a relay that splices two connections fails because each leg has
+  its own H1. The client pins the full host key in `~/.age/known_hosts`.
+- **H2.** H2 = SHA-256(label, H1, host challenge ciphertext, host proof), taken
+  after the host confirmation. The auth challenge, the auth proof and the key
+  confirmation all bind H2. All hashed fields have a fixed length.
+- **Key schedule.** For each wrap, `prk = HKDF-Extract(SHA-256(enc ||
+  recipient key), shared secret)`, then a wrap key and a separate proof key by
+  HKDF-Expand under distinct labels. The proofs are HMACs under the proof key,
+  never under the raw KEM secret, and nothing derived from a secret is sent
+  unless the AEAD opened. A wrap uses a zero nonce, once per key.
+- **Transport key.** HKDF over `ss_ephemeral || ss_host` with H2 as the salt.
+  Even a flaw in the explicit host proof leaves the two ends with different
+  keys. A raw KEM secret is never used as a key.
+- **Client authentication.** The server seals a random challenge and H2 to the
+  client's `age1pq1` key; the challenge is never sent in the clear. The client
+  answers with an HMAC under the proof key, so it needs the secret key. The
+  server then returns a key confirmation over H2.
+- **Labels.** Every label is in the `age-terminal.org/v9/` namespace, distinct
+  from age's, so an age file stanza cannot be presented as a challenge, and the
+  host and auth wraps do not open as each other.
+- **Exact sizes and caps.** Every handshake and auth message has an exact
+  length, and each is read with a cap at that size (2 to 2337 bytes) instead of
+  the 64 KiB data-channel cap, so an unauthenticated peer cannot make the
+  server read or allocate more. An auth request's key is capped at 1959
+  characters before decoding. Keys are accepted only as `age1pq` (1216 bytes)
+  or `AGE-SECRET-KEY-PQ-` (32 bytes); classical keys are refused at every
+  parsing site.
+- **Uniform errors.** Every X-Wing call that sees a peer value (a ciphertext,
+  an encapsulation key, a peer or host key) turns any failure into one error
+  without a backtrace, and a failing connection counts towards the penalty box.
+
+Caveats on the post-quantum code. `age-crystal` has had no independent audit and
+does not guarantee constant-time behaviour. Version 0.7.1 fixed the known
+secret-dependent branches in ML-KEM and has a ctgrind-style CI check
+(GHSA-h93f-hjfg-343f), which is not a proof. Keeping X25519 in the hybrid
+protects against an ML-KEM flaw only against a classical attacker; against a
+quantum attacker everything rests on ML-KEM and its implementation. agesh itself
+has not had an independent audit either.
+
+Pre-authentication cost, measured on a release build on the development
+machine: the server side of a handshake takes about 1.1 ms (encapsulation,
+opening the host challenge with the cached host key, hashing) and an
+authentication about 0.6 ms. The penalty box charges every connection that ends
+unauthenticated, so these costs are bounded per source.
 
 Known limitation: pinning is trust-on-first-use. The very first connection to a
 server, made over a network an attacker fully controls, can be answered by that
 attacker, who then becomes the pinned key. Compare the host key out of band
-(`agesh-server` prints it at startup and the client prints it when it pins it) if
-first contact is not trusted, or connect with `--strict-host-keys`
-(`AGESH_STRICT_HOST_KEYS=1`), which refuses a server that has no pin yet.
+(`agesh-server` prints its fingerprint and key at startup and the client prints
+the fingerprint when it pins) if first contact is not trusted, or connect with
+`--strict-host-keys` (`AGESH_STRICT_HOST_KEYS=1`), which refuses a server that
+has no pin yet. The fingerprint is a short digest for display only; the pin is
+the full key and is the only thing compared.
 
 ## Which accounts get a session
 
