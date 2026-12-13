@@ -63,6 +63,22 @@ module AgeSh
     AUTH_WRAP_INFO = "age-terminal.org/v8/auth-wrap"
     HOST_WRAP_INFO = "age-terminal.org/v8/host-wrap"
 
+    # Protocol version 9 (post-quantum only). The next step folds this into
+    # PROTOCOL_VERSION.
+    PROTOCOL_VERSION_V9 = 9_u8
+
+    # Every v9 label lives in one namespace, distinct from each other and from
+    # age's "age-encryption.org/..." labels.
+    V9_H1_INFO             = "age-terminal.org/v9/relay-binding"
+    V9_H2_INFO             = "age-terminal.org/v9/transcript"
+    V9_TRANSPORT_INFO      = "age-terminal.org/v9/transport"
+    V9_HOST_WRAP_KEY_INFO  = "age-terminal.org/v9/host-wrap-key"
+    V9_HOST_PROOF_KEY_INFO = "age-terminal.org/v9/host-proof-key"
+    V9_AUTH_WRAP_KEY_INFO  = "age-terminal.org/v9/auth-wrap-key"
+    V9_AUTH_PROOF_KEY_INFO = "age-terminal.org/v9/auth-proof-key"
+    V9_AUTH_PROOF_INFO     = "age-terminal.org/v9/auth-proof"
+    V9_KEY_CONFIRM_INFO    = "age-terminal.org/v9/key-confirm"
+
     # Paths. "~/" is what File.expand_path(..., home: true) expands; a path
     # without it would resolve against the current directory instead of $HOME.
     AUTHORIZED_KEYS_DIR   = ".age"
