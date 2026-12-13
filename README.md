@@ -39,7 +39,7 @@ chmod 700 ~/.age && chmod 600 ~/.age/authorized_keys
 ```sh
 agesh-server [-b 0.0.0.0] [-p 2202] [-k ~/.age/host_key] [--ipv6] [-- bind-address]
              [--allow-users LIST] [--allow-groups LIST] [--deny-users LIST] [--deny-groups LIST]
-             [--no-root-login]
+             [--no-root-login] [-c FILE] [-t]
 ```
 
 The server is IPv4 only unless started with `--ipv6`, and refuses an IPv6 bind address without it. With `--ipv6` and no `-b` it listens on `::`, which on Linux also accepts IPv4 clients unless `net.ipv6.bindv6only` is set.
@@ -47,6 +47,8 @@ The server is IPv4 only unless started with `--ipv6`, and refuses an IPv6 bind a
 On first start the server generates a long-term post-quantum host key (`~/.age/host_key`, an `AGE-SECRET-KEY-PQ-1...` line, created 0600) and prints its fingerprint and public key. Clients pin the full public key, so the key must stay stable across restarts; replacing it makes every client refuse the server until its pin is updated. The key must be a regular file, not a symbolic link, owned by the user the server runs as, and its directory must be owned by that user or root and not be writable by group or others; otherwise the server refuses to start. `-v`/`-h` print the version and the help text.
 
 Who may log in can be narrowed the way `sshd`'s `AllowUsers`, `AllowGroups`, `DenyUsers`, `DenyGroups` and `PermitRootLogin` do it: `--allow-users`, `--allow-groups`, `--deny-users` and `--deny-groups` take comma-separated exact names and may repeat, and `--no-root-login` refuses uid 0. Deny lists win; when an allow list is set the account must match one of them. A group matches the account's primary or any supplementary group. The client is told only that the server's policy refused it; the reason goes to the server log. Without these options any account with a valid key may log in, root included.
+
+The server can read its settings from a TOML file: `agesh-server -c /etc/agesh/agesh-server.toml`. Without `-c` no file is read. The keys are `bind`, `ipv6`, `port`, `host_key`, `allow_users`, `allow_groups`, `deny_users`, `deny_groups` and `root_login` (`false` is the same as `--no-root-login`), one for each option; [`agesh-server.toml.example`](agesh-server.toml.example) lists them all at their defaults. A command-line option overrides the file's value for the same setting. A list option (`--allow-users` and the like) replaces the file's list instead of adding to it, so the command line says exactly who is allowed or denied; `--ipv6` and `--no-root-login` can only turn a setting on, so a file that sets `ipv6 = true` or `root_login = false` cannot be undone from the command line. The same rules as for the options apply (port range, an IPv6 bind address needs `ipv6 = true`, no empty names), and in addition an unknown key, a value of the wrong type, malformed TOML or a nesting more than 16 levels deep is an error that names the file, the key and, where known, the line, and the server does not start, so a typo such as `deny_user` cannot silently allow a login. Because the file decides who may log in, it is read like the host key: a regular file, not a symbolic link, owned by root or the server's user, not writable by group or others, in a directory that is not either, and at most 64 KiB. `-t` / `--check-config` validates the file and the options, prints any error, and exits 0 or 1 without starting the server or touching the host key, for use in a systemd `ExecStartPre`.
 
 ### Shell client
 
