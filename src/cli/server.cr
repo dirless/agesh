@@ -76,8 +76,9 @@ module AgeSh
           -h, --help           Show this help
 
         Configuration:
-          Users place AGE public keys in ~/.age/authorized_keys
-          One age1... key per line, # comments supported
+          Users place post-quantum AGE public keys in ~/.age/authorized_keys
+          One age1pq1... key per line, # comments supported. Classical
+          age1... keys are not accepted.
 
           The host key is a post-quantum (X-Wing) key, generated on first
           start. Clients pin its public half in ~/.age/known_hosts and refuse

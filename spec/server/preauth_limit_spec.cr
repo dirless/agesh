@@ -18,15 +18,12 @@ end
 
 # Runs the client half of the handshake and authentication as the account the
 # spec runs as.
-private def log_in(socket : TCPSocket, host_key : AgeSh::Server::HostKey::Key, keypair) : Nil
-  _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-  _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
+private def log_in(socket : TCPSocket, host_key : AgeSh::Server::HostKey::Key, identity : AgeSh::Client::Identity) : Nil
   socket.read_timeout = 5.seconds
   result = AgeSh::Handshake.client(socket, host_key.public_bytes)
   transcript = result.transcript
   AgeSh::Authentication.client(
-    result.transport, socket, transcript, System::User.find_by(id: LibC.getuid.to_s).username,
-    keypair.public_key.value, secret_bytes, public_bytes
+    result.transport, socket, transcript, System::User.find_by(id: LibC.getuid.to_s).username, identity
   )
 end
 
@@ -70,18 +67,18 @@ private def limits(total = 8, per_source = 8, unauthenticated = 1) : AgeSh::Serv
   )
 end
 
-# A server that accepts `keypair`, through an authorized_keys file of its own.
+# A server that accepts `identity`, through an authorized_keys file of its own.
 private def with_login_server(config : AgeSh::Server::Config, &)
   host_key = preauth_host_key
-  keypair = Age.keygen
-  file = File.tempfile("agesh-preauth-keys") { |io| io.puts keypair.public_key.value }
+  identity = spec_identity
+  file = File.tempfile("agesh-preauth-keys") { |io| io.puts identity.public_key }
   File.chmod(file.path, 0o600)
   key_paths = Proc(String, {String, LibC::UidT}?).new { |_name| {file.path, LibC.getuid} }
   begin
     with_server(config, host_key, key_paths) do |connect|
       login = -> do
         client = connect.call
-        log_in(client, host_key, keypair)
+        log_in(client, host_key, identity)
         client
       end
       yield connect, login

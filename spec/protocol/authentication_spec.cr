@@ -69,7 +69,7 @@ module AuthFlow
   # Sends an auth request for `pubkey` and answers any challenge: with a real
   # proof when `secret` is given, otherwise with random bytes. `listed` is the
   # authorized_keys content; nil stands for a user that does not exist.
-  def attempt(pubkey : String, listed : String?, secret : Age::Keypair? = nil) : Attempt
+  def attempt(pubkey : String, listed : String?, secret : AgeSh::Client::Identity? = nil) : Attempt
     left, right = UNIXSocket.pair
     client_io = DuplexIO.new(left, left)
     key = Random::Secure.random_bytes(32)
@@ -97,12 +97,11 @@ module AuthFlow
         challenge_size = data.size
         proof = Random::Secure.random_bytes(32)
         if secret
-          _, sec_bytes = Age::Bech32.decode(secret.secret_key.value.downcase)
-          _, pub_bytes = Age::Bech32.decode(secret.public_key.value)
-          ephemeral_pub, wrapped = AgeSh::Messages.read_auth_challenge(data)
-          plaintext, wrap_secret = AgeSh::Crypto::AuthWrap.unwrap_with_shared(ephemeral_pub, wrapped, sec_bytes, pub_bytes, AgeSh::Constants::AUTH_WRAP_INFO)
-          proof = AgeSh::Crypto::Transcript.proof(
-            wrap_secret, plaintext[0, AgeSh::Constants::CHALLENGE_SIZE], transcript)
+          enc, sealed = AgeSh::Messages.read_auth_challenge(data)
+          plaintext, proof_key, _ = AgeSh::Crypto::KemWrap.open(
+            enc, sealed, secret.private_key, secret.public_bytes, AgeSh::Crypto::KemWrap::AUTH)
+          proof = AgeSh::Crypto::Transcript.auth_proof(
+            proof_key, plaintext[0, AgeSh::Constants::CHALLENGE_SIZE], transcript)
         end
         response = AgeSh::Messages.write_auth_response(proof)
         AgeSh::Framer.write_frame(client_io, client.send_frame(AgeSh::Constants::TAG_DATA, response))
@@ -127,54 +126,103 @@ module AuthFlow
   end
 end
 
+# Seals `plaintext` to `identity` the way the server does and returns the
+# AUTH_CHALLENGE message plus the proof key that checks the answer.
+private def seal_challenge(identity : AgeSh::Client::Identity, plaintext : Bytes) : {Bytes, Bytes}
+  enc, sealed, proof_key, _ = AgeSh::Crypto::KemWrap.seal(
+    plaintext, identity.public_bytes, AgeSh::Crypto::KemWrap::AUTH)
+  {AgeSh::Messages.write_auth_challenge(enc, sealed), proof_key}
+end
+
+private def challenge_plaintext(challenge : Bytes, transcript : Bytes) : Bytes
+  plaintext = Bytes.new(AgeSh::Constants::CHALLENGE_SIZE + AgeSh::Crypto::Transcript::DIGEST_SIZE)
+  challenge.copy_to(plaintext[0, AgeSh::Constants::CHALLENGE_SIZE])
+  transcript.copy_to(plaintext[AgeSh::Constants::CHALLENGE_SIZE, AgeSh::Crypto::Transcript::DIGEST_SIZE])
+  plaintext
+end
+
+# Runs the real client against a scripted server. `build` gets the client's
+# identity, H2 and the server's side of the transport and returns the
+# AUTH_CHALLENGE message to send. Returns the client's error and whether any
+# AUTH_RESPONSE arrived afterwards.
+private def run_client_against(identity : AgeSh::Client::Identity, &build : AgeSh::Client::Identity, Bytes -> Bytes) : {Exception?, Bool}
+  left, right = UNIXSocket.pair
+  client_io = DuplexIO.new(left, left)
+  server_io = DuplexIO.new(right, right)
+  key = Random::Secure.random_bytes(32)
+  client_transport = AuthFlow.client_transport(key)
+  server_transport = AuthFlow.server_transport(key)
+  transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+  response_seen = Channel(Bool).new(1)
+
+  spawn do
+    AgeSh::Framer.read_message(server_io) # the request
+    challenge_msg = build.call(identity, transcript)
+    AgeSh::Framer.write_frame(server_io, server_transport.send_frame(AgeSh::Constants::TAG_DATA, challenge_msg))
+    # The client must give up without sending a proof, so the next read ends
+    # with the socket instead of a message.
+    begin
+      response_seen.send(!AgeSh::Framer.read_message(server_io).empty?)
+    rescue
+      response_seen.send(false)
+    end
+  end
+
+  error = begin
+    AgeSh::Authentication.client(client_transport, client_io, transcript, "testuser", identity)
+    nil
+  rescue ex : AgeSh::Error
+    ex
+  end
+  # The client gave up, so the scripted server's read only ends with the socket.
+  left.close rescue nil
+  result = response_seen.receive
+  right.close rescue nil
+  {error, result}
+end
+
 describe AgeSh::Authentication do
   it "never puts the challenge on the wire in the clear" do
-    keypair = Age.keygen
-    _, pub_bytes = Age::Bech32.decode(keypair.public_key.value)
+    identity = spec_identity
     challenge = Random::Secure.random_bytes(AgeSh::Constants::CHALLENGE_SIZE)
-    ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(challenge, pub_bytes, AgeSh::Constants::AUTH_WRAP_INFO)
-
-    message = AgeSh::Messages.write_auth_challenge(ephem_pub, wrapped)
+    transcript = Random::Secure.random_bytes(32)
+    message, _ = seal_challenge(identity, challenge_plaintext(challenge, transcript))
 
     # Regression for the auth bypass: a challenge readable off the wire made the
     # proof a hash of public data, which anyone could answer.
     assert_nil AuthFlow.index_of(message, challenge)
-    assert_equal 1 + AgeSh::Constants::KEY_SIZE + wrapped.size, message.size
+    assert_equal AgeSh::Messages::AUTH_CHALLENGE_SIZE, message.size
   end
 
   it "keys the proof so it cannot be produced from public data" do
     challenge = Random::Secure.random_bytes(AgeSh::Constants::CHALLENGE_SIZE)
     transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
-    wrap_secret = Random::Secure.random_bytes(32)
+    proof_key = Random::Secure.random_bytes(32)
 
-    proof = AgeSh::Crypto::Transcript.proof(wrap_secret, challenge, transcript)
+    proof = AgeSh::Crypto::Transcript.auth_proof(proof_key, challenge, transcript)
 
     refute_equal proof, challenge
     refute_equal proof, AuthFlow.proof_without_secret(challenge, transcript)
-    # Another wrap secret means another AGE secret key, and another proof.
-    refute_equal proof, AgeSh::Crypto::Transcript.proof(Random::Secure.random_bytes(32), challenge, transcript)
+    # Another proof key means another identity key, and another proof.
+    refute_equal proof, AgeSh::Crypto::Transcript.auth_proof(Random::Secure.random_bytes(32), challenge, transcript)
   end
 
   it "authenticates a client that holds the AGE secret key" do
-    keypair = Age.keygen
-    _, sec_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-    _, pub_bytes = Age::Bech32.decode(keypair.public_key.value)
+    identity = spec_identity
     client_io, server_io = AuthFlow.pair
     key = Random::Secure.random_bytes(32)
     client_transport = AuthFlow.client_transport(key)
     server_transport = AuthFlow.server_transport(key)
     transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
 
-    AuthFlow.authorized_keys_file(keypair.public_key.value) do |path|
+    AuthFlow.authorized_keys_file(identity.public_key) do |path|
       server_side = Channel(AuthFlow::Side(String)).new(1)
       resolver = AuthFlow.fixed_resolver(path)
       AuthFlow.in_fiber(server_side) do
         AgeSh::Authentication.server(server_transport, server_io, transcript, resolver)
       end
 
-      AgeSh::Authentication.client(
-        client_transport, client_io, transcript, "testuser", keypair.public_key.value, sec_bytes, pub_bytes
-      )
+      AgeSh::Authentication.client(client_transport, client_io, transcript, "testuser", identity)
 
       side = server_side.receive
       assert_equal "testuser", side.value
@@ -182,10 +230,11 @@ describe AgeSh::Authentication do
   end
 
   it "rejects a client that does not hold the AGE secret key" do
-    keypair = Age.keygen
-    wrong_keypair = Age.keygen
-    _, wrong_sec_bytes = Age::Bech32.decode(wrong_keypair.secret_key.value.downcase)
-    _, wrong_pub_bytes = Age::Bech32.decode(wrong_keypair.public_key.value)
+    identity = spec_identity
+    wrong = spec_identity
+    # The client claims the authorized public key but opens with another
+    # private key.
+    claimed = AgeSh::Client::Identity.new(identity.public_key, identity.public_bytes, wrong.private_key)
     left, right = UNIXSocket.pair
     client_io = DuplexIO.new(left, left)
     server_io = DuplexIO.new(right, right)
@@ -195,7 +244,7 @@ describe AgeSh::Authentication do
     transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
 
     begin
-      AuthFlow.authorized_keys_file(keypair.public_key.value) do |path|
+      AuthFlow.authorized_keys_file(identity.public_key) do |path|
         server_side = Channel(AuthFlow::Side(String)).new(1)
         resolver = AuthFlow.fixed_resolver(path)
         spawn do
@@ -208,13 +257,9 @@ describe AgeSh::Authentication do
           right.close rescue nil
         end
 
-        # The client claims the authorized public key but unwraps with another
-        # secret key, which fails before a proof is ever sent.
+        # The challenge does not open under the wrong key, so no proof is sent.
         assert_raises(AgeSh::Error) do
-          AgeSh::Authentication.client(
-            client_transport, client_io, transcript, "testuser",
-            keypair.public_key.value, wrong_sec_bytes, wrong_pub_bytes
-          )
+          AgeSh::Authentication.client(client_transport, client_io, transcript, "testuser", claimed)
         end
 
         # No proof will ever arrive, so release the server's pending read
@@ -229,10 +274,16 @@ describe AgeSh::Authentication do
     end
   end
 
+  it "refuses a forged proof from the server's side" do
+    identity = spec_identity
+    seen = AuthFlow.attempt(identity.public_key, identity.public_key)
+    assert_equal({false, "Authentication failed"}, seen.result)
+    assert_includes seen.error, "Challenge verification failed"
+    assert_nil seen.username
+  end
+
   it "rejects a server that answers but cannot confirm the session keys" do
-    keypair = Age.keygen
-    _, sec_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-    _, pub_bytes = Age::Bech32.decode(keypair.public_key.value)
+    identity = spec_identity
     client_io, server_io = AuthFlow.pair
     key = Random::Secure.random_bytes(32)
     client_transport = AuthFlow.client_transport(key)
@@ -242,16 +293,11 @@ describe AgeSh::Authentication do
 
     spawn do
       # A server that runs the challenge correctly and then sends a success
-      # result with the wrong key confirmation. The fake server knows the
-      # challenge, so it can even be the one that wrapped it.
+      # result with the wrong key confirmation.
       request = AgeSh::Framer.read_message(server_io)
       server_transport.recv_record(request)
 
-      plaintext = Bytes.new(AgeSh::Constants::CHALLENGE_SIZE + AgeSh::Crypto::Transcript::DIGEST_SIZE)
-      challenge.copy_to(plaintext[0, AgeSh::Constants::CHALLENGE_SIZE])
-      transcript.copy_to(plaintext[AgeSh::Constants::CHALLENGE_SIZE, AgeSh::Crypto::Transcript::DIGEST_SIZE])
-      ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(plaintext, pub_bytes, AgeSh::Constants::AUTH_WRAP_INFO)
-      challenge_msg = AgeSh::Messages.write_auth_challenge(ephem_pub, wrapped)
+      challenge_msg, _ = seal_challenge(identity, challenge_plaintext(challenge, transcript))
       AgeSh::Framer.write_frame(server_io, server_transport.send_frame(AgeSh::Constants::TAG_DATA, challenge_msg))
 
       response = AgeSh::Framer.read_message(server_io)
@@ -262,17 +308,62 @@ describe AgeSh::Authentication do
     end
 
     error = assert_raises(AgeSh::Error) do
-      AgeSh::Authentication.client(
-        client_transport, client_io, transcript, "testuser",
-        keypair.public_key.value, sec_bytes, pub_bytes
-      )
+      AgeSh::Authentication.client(client_transport, client_io, transcript, "testuser", identity)
     end
     assert_includes error.message.to_s, "could not confirm"
   end
 
+  describe "a client facing a bad AUTH_CHALLENGE" do
+    it "refuses one of the wrong size and sends no proof" do
+      error, sent = run_client_against(spec_identity) do |_, _|
+        AgeSh::Messages.write_auth_challenge(Bytes.new(1120), Bytes.new(80))[0, 1000]
+      end
+      refute_nil error
+      refute sent
+    end
+
+    it "refuses one whose enc has an all-zero X25519 half and sends no proof" do
+      error, sent = run_client_against(spec_identity) do |identity, transcript|
+        enc, sealed, _, _ = AgeSh::Crypto::KemWrap.seal(
+          challenge_plaintext(Random::Secure.random_bytes(32), transcript),
+          identity.public_bytes, AgeSh::Crypto::KemWrap::AUTH)
+        # The X25519 share is the last 32 bytes of an X-Wing ciphertext.
+        enc[enc.size - 32, 32].fill(0_u8)
+        AgeSh::Messages.write_auth_challenge(enc, sealed)
+      end
+      refute_nil error
+      refute sent
+    end
+
+    it "refuses one sealed over a different H2 and sends no proof" do
+      error, sent = run_client_against(spec_identity) do |identity, _|
+        other_h2 = Random::Secure.random_bytes(32)
+        message, _ = seal_challenge(identity, challenge_plaintext(Random::Secure.random_bytes(32), other_h2))
+        message
+      end
+      assert_includes error.try(&.message).to_s, "transcript mismatch"
+      refute sent
+    end
+
+    it "refuses a sealed payload of the wrong length and sends no proof" do
+      error, sent = run_client_against(spec_identity) do |identity, _|
+        plaintext = Bytes.new(63, 1_u8)
+        enc, sealed, _, _ = AgeSh::Crypto::KemWrap.seal(plaintext, identity.public_bytes, AgeSh::Crypto::KemWrap::AUTH)
+        # 63 + 16 = 79 bytes does not fit the message, so it is refused there.
+        begin
+          AgeSh::Messages.write_auth_challenge(enc, sealed)
+        rescue AgeSh::Error
+          Bytes.new(10)
+        end
+      end
+      refute_nil error
+      refute sent
+    end
+  end
+
   it "shows a peer without the secret key the same thing whether or not the key is authorized" do
-    key = Age.keygen.public_key.value
-    other = Age.keygen.public_key.value
+    key = spec_identity.public_key
+    other = spec_identity.public_key
     listed = AuthFlow.attempt(key, key)
     unlisted = AuthFlow.attempt(key, other)
     unknown_user = AuthFlow.attempt(key, nil)
@@ -289,11 +380,11 @@ describe AgeSh::Authentication do
   end
 
   it "refuses a proven key that is not authorized, and returns no username" do
-    keypair = Age.keygen
-    key = keypair.public_key.value
+    identity = spec_identity
+    key = identity.public_key
 
-    unlisted = AuthFlow.attempt(key, Age.keygen.public_key.value, keypair)
-    unknown_user = AuthFlow.attempt(key, nil, keypair)
+    unlisted = AuthFlow.attempt(key, spec_identity.public_key, identity)
+    unknown_user = AuthFlow.attempt(key, nil, identity)
 
     [unlisted, unknown_user].each do |seen|
       refute_nil seen.challenge_size
@@ -303,23 +394,28 @@ describe AgeSh::Authentication do
     assert_includes unlisted.error, "Unauthorized key for testuser"
     assert_includes unknown_user.error, "No authorized_keys path for testuser"
 
-    listed = AuthFlow.attempt(key, key, keypair)
+    listed = AuthFlow.attempt(key, key, identity)
     assert_equal({true, ""}, listed.result)
     assert_equal "testuser", listed.username
   end
 
-  it "refuses a key it cannot wrap to without looking at authorization" do
+  it "refuses a key it cannot seal to without looking at authorization" do
+    pq = AgeSh::Crypto::PQKey::PUBLIC_HRP
+    low_order = spec_identity.public_bytes.dup
+    low_order[low_order.size - 32, 32].fill(0_u8)
     bad_keys = {
-      "not bech32"      => "age1notakey",
-      "wrong prefix"    => "ssh-ed25519 AAAA",
-      "short"           => Age::Bech32.encode("age", Bytes.new(31, 7_u8)),
-      "long"            => Age::Bech32.encode("age", Bytes.new(33, 7_u8)),
-      "plugin hrp"      => Age::Bech32.encode("age1foo", Bytes.new(32, 7_u8)),
-      "low-order point" => Age::Bech32.encode("age", Bytes.new(32)),
+      "not bech32"   => "age1notakey",
+      "wrong prefix" => "ssh-ed25519 AAAA",
+      "classical"    => spec_classical_public_key,
+      "wrong hrp"    => Age::Bech32.encode("agex", Bytes.new(1216, 7_u8)),
+      "short"        => Age::Bech32.encode(pq, Bytes.new(1215, 7_u8)),
+      # Well-formed encodings that X-Wing refuses only when sealing.
+      "unreduced ML-KEM key" => Age::Bech32.encode(pq, Bytes.new(1216, 0xFF_u8)),
+      "low-order X25519 key" => Age::Bech32.encode(pq, low_order),
     }
 
     bad_keys.each do |name, key|
-      [key, Age.keygen.public_key.value, nil].each do |listed|
+      [key, spec_identity.public_key, nil].each do |listed|
         seen = AuthFlow.attempt(key, listed)
 
         assert_nil seen.challenge_size, name
@@ -329,5 +425,12 @@ describe AgeSh::Authentication do
         assert_includes seen.error, "Invalid public key from testuser", name
       end
     end
+  end
+
+  it "refuses an oversized key as a malformed request" do
+    seen = AuthFlow.attempt("age1pq1" + "q" * 2000, nil)
+    assert_nil seen.challenge_size
+    assert_equal({false, "Malformed authentication request"}, seen.result)
+    assert_equal 0, seen.lookups
   end
 end

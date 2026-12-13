@@ -182,14 +182,12 @@ describe "protocol flow" do
   end
 
   it "authenticates a real client and server end to end" do
-    keypair = Age.keygen
-    _, sec_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-    _, pub_bytes = Age::Bech32.decode(keypair.public_key.value)
+    identity = spec_identity
     client_io, server_io = ProtocolFlow.duplex_pair
     client_transport, server_transport = ProtocolFlow.transports
     transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
 
-    ProtocolFlow.authorized_keys_file(keypair.public_key.value) do |path|
+    ProtocolFlow.authorized_keys_file(identity.public_key) do |path|
       server_side = Channel(ProtocolFlow::Side(String)).new(1)
       resolver = ProtocolFlow.fixed_resolver(path)
       ProtocolFlow.in_fiber(server_side) do
@@ -197,7 +195,7 @@ describe "protocol flow" do
       end
 
       AgeSh::Authentication.client(
-        client_transport, client_io, transcript, "testuser", keypair.public_key.value, sec_bytes, pub_bytes
+        client_transport, client_io, transcript, "testuser", identity
       )
 
       assert_equal "testuser", ProtocolFlow.unwrap(server_side.receive)
@@ -205,15 +203,13 @@ describe "protocol flow" do
   end
 
   it "rejects a key that is not in authorized_keys" do
-    keypair = Age.keygen
-    stranger = Age.keygen
-    _, sec_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-    _, pub_bytes = Age::Bech32.decode(keypair.public_key.value)
+    identity = spec_identity
+    stranger = spec_identity
     client_io, server_io = ProtocolFlow.duplex_pair
     client_transport, server_transport = ProtocolFlow.transports
     transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
 
-    ProtocolFlow.authorized_keys_file(stranger.public_key.value) do |path|
+    ProtocolFlow.authorized_keys_file(stranger.public_key) do |path|
       server_side = Channel(ProtocolFlow::Side(String)).new(1)
       resolver = ProtocolFlow.fixed_resolver(path)
       ProtocolFlow.in_fiber(server_side) do
@@ -222,7 +218,7 @@ describe "protocol flow" do
 
       assert_raises_message(AgeSh::Error, "Auth failed") do
         AgeSh::Authentication.client(
-          client_transport, client_io, transcript, "testuser", keypair.public_key.value, sec_bytes, pub_bytes
+          client_transport, client_io, transcript, "testuser", identity
         )
       end
 
@@ -236,9 +232,7 @@ describe "protocol flow" do
   end
 
   it "denies authentication when the key resolver returns no path" do
-    keypair = Age.keygen
-    _, sec_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-    _, pub_bytes = Age::Bech32.decode(keypair.public_key.value)
+    identity = spec_identity
     client_io, server_io = ProtocolFlow.duplex_pair
     client_transport, server_transport = ProtocolFlow.transports
     transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
@@ -251,7 +245,7 @@ describe "protocol flow" do
 
     assert_raises_message(AgeSh::Error, "Auth failed") do
       AgeSh::Authentication.client(
-        client_transport, client_io, transcript, "testuser", keypair.public_key.value, sec_bytes, pub_bytes
+        client_transport, client_io, transcript, "testuser", identity
       )
     end
 
@@ -264,9 +258,7 @@ describe "protocol flow" do
   end
 
   it "rejects a client whose transcript differs from the server's" do
-    keypair = Age.keygen
-    _, sec_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-    _, pub_bytes = Age::Bech32.decode(keypair.public_key.value)
+    identity = spec_identity
     left, right = UNIXSocket.pair
     client_transport, server_transport = ProtocolFlow.transports
 
@@ -279,7 +271,7 @@ describe "protocol flow" do
 
     begin
       server_side = Channel(ProtocolFlow::Side(String)).new(1)
-      ProtocolFlow.authorized_keys_file(keypair.public_key.value) do |path|
+      ProtocolFlow.authorized_keys_file(identity.public_key) do |path|
         resolver = ProtocolFlow.fixed_resolver(path)
         ProtocolFlow.in_fiber(server_side) do
           AgeSh::Authentication.server(server_transport, DuplexIO.new(right, right), server_transcript, resolver)
@@ -288,7 +280,7 @@ describe "protocol flow" do
         assert_raises_message(AgeSh::Error, "transcript mismatch") do
           AgeSh::Authentication.client(
             client_transport, DuplexIO.new(left, left), client_transcript,
-            "testuser", keypair.public_key.value, sec_bytes, pub_bytes
+            "testuser", identity
           )
         end
       end
@@ -306,18 +298,15 @@ describe "protocol flow" do
   end
 
   it "raises AgeSh::Error, not IndexError or Age::Error, for malformed challenges" do
-    keypair = Age.keygen
-    _, sec_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-    _, pub_bytes = Age::Bech32.decode(keypair.public_key.value)
+    identity = spec_identity
     transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
     challenge = Random::Secure.random_bytes(AgeSh::Constants::CHALLENGE_SIZE)
-    ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(challenge, pub_bytes, AgeSh::Constants::AUTH_WRAP_INFO)
+    plaintext = challenge + transcript
+    enc, sealed, _, _ = AgeSh::Crypto::KemWrap.seal(plaintext, identity.public_bytes, AgeSh::Crypto::KemWrap::AUTH)
 
-    tampered = AgeSh::Messages.write_auth_challenge(ephem_pub, wrapped)
+    tampered = AgeSh::Messages.write_auth_challenge(enc, sealed)
     tampered[tampered.size - 1] ^= 0xFF_u8
-    short_wrap = AgeSh::Messages.write_auth_challenge(
-      ephem_pub, AgeSh::Crypto::AuthWrap.wrap(Bytes.new(16), pub_bytes, AgeSh::Constants::AUTH_WRAP_INFO)[1]
-    )
+    short_wrap = AgeSh::Messages.write_auth_challenge(enc, sealed)[0, AgeSh::Messages::AUTH_CHALLENGE_SIZE - 1]
 
     payloads = {
       "an empty payload"                        => Bytes.new(0),
@@ -342,7 +331,7 @@ describe "protocol flow" do
         begin
           AgeSh::Authentication.client(
             client_transport, DuplexIO.new(left, left), transcript,
-            "testuser", keypair.public_key.value, sec_bytes, pub_bytes
+            "testuser", identity
           )
           flunk "#{label} was accepted"
         rescue AgeSh::Error

@@ -14,8 +14,8 @@ module AgeSh
       # Info labels of the two key derivations of one wrap.
       record Labels, wrap_key_info : String, proof_key_info : String
 
-      HOST = Labels.new(Constants::V9_HOST_WRAP_KEY_INFO, Constants::V9_HOST_PROOF_KEY_INFO)
-      AUTH = Labels.new(Constants::V9_AUTH_WRAP_KEY_INFO, Constants::V9_AUTH_PROOF_KEY_INFO)
+      HOST = Labels.new(Constants::HOST_WRAP_KEY_INFO, Constants::HOST_PROOF_KEY_INFO)
+      AUTH = Labels.new(Constants::AUTH_WRAP_KEY_INFO, Constants::AUTH_PROOF_KEY_INFO)
 
       TAG_SIZE = 16
       FAILED   = "Challenge could not be opened"

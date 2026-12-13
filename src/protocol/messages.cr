@@ -81,7 +81,7 @@ module AgeSh
     # Host key confirmation: [type=0x13][proof: 32]
     #
     # The proof is a MAC only the holder of the host secret key can compute (see
-    # `Crypto::Transcript.host_proof_v9`).
+    # `Crypto::Transcript.host_proof`).
     def self.write_host_confirm(proof : Bytes) : Bytes
       require_size!(proof, Crypto::Transcript::DIGEST_SIZE, "Host proof")
       join(Constants::MSG_HOST_CONFIRM, proof)
@@ -94,7 +94,11 @@ module AgeSh
       data[1, Crypto::Transcript::DIGEST_SIZE]
     end
 
-    # Auth request: [type=0x20][username: null-terminated][age_pubkey: null-terminated]
+    # The longest age1pq public key is Crypto::PQKey::MAX_PUBLIC_KEY_CHARS
+    # characters; the username and each NUL terminator come on top.
+    MAX_AUTH_REQUEST_SIZE = 1 + (MAX_USERNAME_SIZE + 1) + (Crypto::PQKey::MAX_PUBLIC_KEY_CHARS + 1)
+
+    # Auth request: [type=0x20][username: null-terminated][age1pq_pubkey: null-terminated]
     def self.write_auth_request(username : String, pubkey : String) : Bytes
       io = IO::Memory.new
       io.write_byte(Constants::MSG_AUTH_REQUEST)
@@ -103,13 +107,15 @@ module AgeSh
       io.to_slice
     end
 
+    # The public key field is only length checked here; the caller parses it.
     def self.read_auth_request(data : Bytes) : {String, String}
       raise Error.new("Auth request too short") if data.size < 4
+      raise Error.new("Auth request too long: #{data.size} bytes") if data.size > MAX_AUTH_REQUEST_SIZE
       raise Error.new("Not an auth request") unless data[0] == Constants::MSG_AUTH_REQUEST
       # The first null separator splits username from pubkey
       reader = IO::Memory.new(data[1, data.size - 1])
       username = read_cstring(reader)
-      pubkey = read_cstring(reader)
+      pubkey = read_cstring(reader, Crypto::PQKey::MAX_PUBLIC_KEY_CHARS)
       unless reader.pos == reader.size
         raise Error.new("Auth request has #{reader.size - reader.pos} trailing bytes")
       end
@@ -132,27 +138,30 @@ module AgeSh
       end
     end
 
-    # Auth challenge: [type=0x21][ephemeral_pub: 32][wrapped: remainder]
+    AUTH_CHALLENGE_SEALED_SIZE = Constants::CHALLENGE_SIZE + Crypto::Transcript::DIGEST_SIZE + Crypto::KemWrap::TAG_SIZE
+    AUTH_CHALLENGE_SIZE        = 1 + Crypto::PQKey::CIPHERTEXT_SIZE + AUTH_CHALLENGE_SEALED_SIZE
+
+    # Auth challenge: [type=0x21][enc: 1120][sealed: 80]
     #
-    # The challenge itself is only ever inside the wrap. Sending it in the clear
-    # made the proof a hash over public data, so anyone could answer it.
-    def self.write_auth_challenge(ephemeral_pub : Bytes, wrapped : Bytes) : Bytes
-      require_size!(ephemeral_pub, Constants::KEY_SIZE, "Ephemeral key")
-      raise Error.new("Wrapped payload must be at least 17 bytes (1 + 16 tag)") if wrapped.size < 17
-      msg = Bytes.new(1 + Constants::KEY_SIZE + wrapped.size)
+    # The challenge itself is only ever inside the sealed payload (challenge ||
+    # H2 plus the tag), which only the holder of the client's key can open.
+    def self.write_auth_challenge(enc : Bytes, sealed : Bytes) : Bytes
+      require_size!(enc, Crypto::PQKey::CIPHERTEXT_SIZE, "Encapsulation")
+      require_size!(sealed, AUTH_CHALLENGE_SEALED_SIZE, "Sealed challenge")
+      msg = Bytes.new(AUTH_CHALLENGE_SIZE)
       msg[0] = Constants::MSG_AUTH_CHALLENGE
-      ephemeral_pub.copy_to(msg[1, Constants::KEY_SIZE])
-      wrapped.copy_to(msg[1 + Constants::KEY_SIZE, wrapped.size])
+      enc.copy_to(msg[1, enc.size])
+      sealed.copy_to(msg[1 + enc.size, sealed.size])
       msg
     end
 
     def self.read_auth_challenge(data : Bytes) : {Bytes, Bytes}
-      min_size = 1 + Constants::KEY_SIZE + 17
-      unless data.size >= min_size
-        raise Error.new("Auth challenge wrong size: #{data.size}, expected at least #{min_size}")
+      unless data.size == AUTH_CHALLENGE_SIZE
+        raise Error.new("Auth challenge wrong size: #{data.size}, expected #{AUTH_CHALLENGE_SIZE}")
       end
       raise Error.new("Not an auth challenge") unless data[0] == Constants::MSG_AUTH_CHALLENGE
-      {data[1, Constants::KEY_SIZE], data[1 + Constants::KEY_SIZE, data.size - 1 - Constants::KEY_SIZE]}
+      enc_size = Crypto::PQKey::CIPHERTEXT_SIZE
+      {data[1, enc_size], data[1 + enc_size, AUTH_CHALLENGE_SEALED_SIZE]}
     end
 
     # Auth response: [type=0x22][response: 32 bytes]
@@ -314,10 +323,13 @@ module AgeSh
       io.write_byte(0_u8)
     end
 
-    private def self.read_cstring(reader : IO) : String
-      raw = reader.gets('\0')
+    private def self.read_cstring(reader : IO, max : Int32? = nil) : String
+      raw = max ? reader.gets('\0', max + 1) : reader.gets('\0')
       raise Error.new("Truncated null-terminated field") unless raw
-      raise Error.new("Null-terminated field is missing its terminator") unless raw.ends_with?('\0')
+      unless raw.ends_with?('\0')
+        raise Error.new("Field is longer than #{max} bytes") if max && raw.bytesize > max
+        raise Error.new("Null-terminated field is missing its terminator")
+      end
       raw.chomp('\0')
     end
 

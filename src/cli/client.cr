@@ -65,8 +65,7 @@ module AgeSh
           session, transcript = Client::Connect.establish(socket, config.host, config.port, known_hosts, strict: config.strict_host_keys?)
 
           # Phase 2: Authenticate
-          Authentication.client(session, socket, transcript, config.username,
-            identity.public_key, identity.secret_bytes, identity.public_bytes)
+          Authentication.client(session, socket, transcript, config.username, identity)
 
           # Phase 3: Session setup
           AgeSh::Client::Terminal.update_winsize
@@ -132,36 +131,38 @@ module AgeSh
       # A key written through a link the user did not plant would land on some
       # other file, so the directory and the target are validated first and a
       # refusal is reported as one line, not a backtrace.
-      keypair = begin
+      public_key, fingerprint = begin
         Client::Identity.prepare_directory(identity_dir)
-        pair = Age.keygen
-        Client::Identity.write_secret(identity_file, pair.secret_key.value)
-        Client::Identity.write_public(pubkey_file, pair.public_key.value, force)
-        pair
+        new_secret, new_public = Crypto::PQKey.generate
+        new_fingerprint = Crypto::PQKey.fingerprint(Crypto::PQKey.parse_public(new_public))
+        Client::Identity.write_secret(identity_file, Client::Identity.file_contents(new_secret, new_public))
+        Client::Identity.write_public(pubkey_file, new_public, force)
+        {new_public, new_fingerprint}
       rescue ex : AgeSh::Error
         STDERR.puts "Error: #{ex.message}"
         LibC.exit(1)
       end
 
-      puts "Generated AGE identity:"
+      puts "Generated post-quantum AGE identity:"
       puts "  Secret: #{identity_file}"
       puts "  Public: #{pubkey_file}"
+      puts "  Fingerprint: #{fingerprint}"
       puts ""
       puts "Your public key (add this to the server's ~/.age/authorized_keys):"
-      puts "  #{keypair.public_key.value}"
+      puts "  #{public_key}"
     end
 
     private def self.print_help(io : IO) : Nil
       io.puts <<-HELP
-        agesh - AGE-encrypted terminal client
+        agesh - AGE-encrypted terminal client (post-quantum keys)
 
         Usage:
           agesh [user@host] [options]
-          agesh keygen [-f]
+          agesh keygen [-f]     Create a post-quantum identity (age1pq1... public key)
 
         Options:
           -p, --port PORT       Server port (default: #{Constants::DEFAULT_PORT})
-          -i, --identity FILE   Identity file (default: ~/.age/identity)
+          -i, --identity FILE   Post-quantum identity file (default: ~/.age/identity)
           -H, --known-hosts FILE
                                 Pinned server host keys (default: ~/.age/known_hosts)
               --strict-host-keys

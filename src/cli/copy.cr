@@ -121,8 +121,7 @@ module AgeSh
           session, transcript = Client::Connect.establish(socket, host, port, known_hosts, strict: strict)
 
           # Phase 2: Authenticate
-          Authentication.client(session, socket, transcript, username,
-            ident.public_key, ident.secret_bytes, ident.public_bytes)
+          Authentication.client(session, socket, transcript, username, ident)
 
           # Phase 3: Exec setup
           Session.client_exec_setup(session, socket, command)
@@ -617,7 +616,7 @@ module AgeSh
         Options:
           -l, --login USER   Remote username (default: $USER)
           -p, --port PORT    Server port (default: #{Constants::DEFAULT_PORT})
-          -i, --identity     Identity file (default: ~/.age/identity)
+          -i, --identity     Post-quantum identity file (default: ~/.age/identity)
           --progress         Show a transfer progress bar
           --strict-host-keys Refuse a server whose host key is not pinned yet
                              (also AGESH_STRICT_HOST_KEYS=1)

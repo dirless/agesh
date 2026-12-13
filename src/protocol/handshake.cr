@@ -58,7 +58,7 @@ module AgeSh
           Framer.write_message(io, Messages.write_host_challenge(enc, sealed))
 
           proof = Messages.read_host_confirm(Framer.read_message(io))
-          unless Age::ConstantTime.eq(proof, Crypto::Transcript.host_proof_v9(proof_key, h1))
+          unless Age::ConstantTime.eq(proof, Crypto::Transcript.host_proof(proof_key, h1))
             raise Error.new("Host key confirmation failed: the server does not hold the host secret key")
           end
 
@@ -139,7 +139,7 @@ module AgeSh
           unless Age::ConstantTime.eq(plaintext, h1)
             raise Error.new("Host key challenge is not bound to this handshake")
           end
-          proof = Crypto::Transcript.host_proof_v9(proof_key, h1)
+          proof = Crypto::Transcript.host_proof(proof_key, h1)
           Framer.write_message(io, Messages.write_host_confirm(proof))
 
           h2 = Crypto::Transcript.session_hash(h1, enc, sealed, proof)

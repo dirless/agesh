@@ -4,7 +4,7 @@ module AgeSh
   module Crypto
     module SessionKey
       # transport_key = HKDF-SHA256(ikm = ss_ephemeral || ss_host, salt = h2,
-      # info = V9_TRANSPORT_INFO, 32).
+      # info = TRANSPORT_INFO, 32).
       #
       # The host secret is mixed in as well as proven explicitly, so a flaw in
       # the explicit host proof still leaves the two sides with mismatched
@@ -18,7 +18,7 @@ module AgeSh
         ss_ephemeral.copy_to(ikm)
         ss_host.copy_to(ikm + 32)
         begin
-          Age::HKDF.sha256(ikm, h2, Constants::V9_TRANSPORT_INFO.to_slice, 32)
+          Age::HKDF.sha256(ikm, h2, Constants::TRANSPORT_INFO.to_slice, 32)
         ensure
           Age::Secure.zeroize(ikm)
         end
