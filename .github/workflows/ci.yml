@@ -38,6 +38,14 @@ jobs:
             fi
           done
 
+      # agesh is post-quantum only: every key exchange and every key is X-Wing.
+      # The shard's classical X25519 entry points must not come back into src/.
+      - name: No classical-only key APIs
+        run: |
+          if grep -rnE 'Age::X25519|Age\.keygen\b|Age::SecretKey|Age::PublicKey' src/; then
+            echo "src/ uses a classical X25519 API; agesh is post-quantum only"; exit 1
+          fi
+
   spec:
     runs-on: ubuntu-latest
     strategy:
