@@ -322,6 +322,17 @@ describe AgeSh::Handshake do
       end
     end
 
+    it "refuses a host challenge whose encapsulation has an all-zero X25519 half" do
+      with_server(spec_host_key) do |io, _socket, outcomes|
+        start = start_client(io)
+        h1 = AgeSh::Crypto::Transcript.relay_binding(start.nonce, start.ek, start.ct, start.host_pk)
+        enc, sealed, _, _ = AgeSh::Crypto::KemWrap.seal(h1, start.host_pk, AgeSh::Crypto::KemWrap::HOST)
+        enc[enc.size - 32, 32].fill(0_u8)
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_challenge(enc, sealed))
+        assert_includes server_error(outcomes).message.to_s, "could not be opened"
+      end
+    end
+
     it "refuses a challenge that does not open under the host key" do
       with_server(spec_host_key) do |io, socket, outcomes|
         start_client(io)
@@ -415,6 +426,19 @@ describe AgeSh::Handshake do
         host_pk = spec_host_key.public_bytes.dup
         host_pk[0] = 0xFF_u8
         host_pk[1] = 0xFF_u8
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_key(ct, host_pk))
+        client_error(outcomes)
+      end
+    end
+
+    it "refuses a host key whose X25519 half is all zero" do
+      with_client(nil) do |io, outcomes|
+        AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
+        ek, _ = AgeSh::Messages.read_key_exchange(AgeSh::Framer.read_message(io))
+        _, ct = PQ.encap(ek)
+        host_pk = spec_host_key.public_bytes.dup
+        host_pk[host_pk.size - 32, 32].fill(0_u8)
         AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_key(ct, host_pk))
         client_error(outcomes)
       end

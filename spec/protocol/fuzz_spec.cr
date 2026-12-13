@@ -149,6 +149,186 @@ private def expect_record_reader_clean(stream : Bytes) : Nil
   nil
 end
 
+# A message of `type` near `size`: exactly that size, one or two bytes off, or
+# far from it, with the type byte sometimes replaced by a random one.
+private def fuzz_sized(rng : Random, type : UInt8, size : Int32) : Bytes
+  length = case rng.rand(4)
+           when 0 then size
+           when 1 then size + rng.rand(5) - 2
+           when 2 then rng.rand(size * 2 + 2)
+           else        size
+           end
+  length = 0 if length < 0
+  data = Bytes.new(length) { rng.rand(256).to_u8! }
+  data[0] = rng.rand(5) == 0 ? rng.rand(256).to_u8! : type unless data.empty?
+  data
+end
+
+# The type byte and exact size of every fixed-size v9 message.
+private def fuzz_shapes : Array(Tuple(UInt8, Int32))
+  [
+    {AgeSh::Constants::MSG_KEY_EXCHANGE, AgeSh::Messages::KEY_EXCHANGE_SIZE},
+    {AgeSh::Constants::MSG_HOST_KEY, AgeSh::Messages::HOST_KEY_SIZE},
+    {AgeSh::Constants::MSG_HOST_CHALLENGE, AgeSh::Messages::HOST_CHALLENGE_SIZE},
+    {AgeSh::Constants::MSG_HOST_CONFIRM, AgeSh::Messages::HOST_CONFIRM_SIZE},
+    {AgeSh::Constants::MSG_AUTH_CHALLENGE, AgeSh::Messages::AUTH_CHALLENGE_SIZE},
+    {AgeSh::Constants::MSG_AUTH_RESPONSE, AgeSh::Messages::AUTH_RESPONSE_SIZE},
+    {AgeSh::Constants::MSG_AUTH_RESULT, AgeSh::Messages::AUTH_RESULT_SUCCESS_SIZE},
+  ]
+end
+
+# One framed handshake message: random at a message's size, or a valid X-Wing
+# value of its own, so the drivers below get past the size checks and into the
+# KEM and key schedule code.
+private def fuzz_peer_message(rng : Random, type : UInt8, size : Int32, valid : Bytes? = nil) : Bytes
+  message = fuzz_sized(rng, type, size)
+  if valid && rng.rand(2) == 0
+    message = valid.dup
+    if rng.rand(2) == 0 && message.size > 4
+      # Unreduced ML-KEM coefficient, or a zeroed X25519 share.
+      rng.next_bool ? message[1, 2].fill(0xFF_u8) : message[message.size - 32, 32].fill(0_u8)
+    end
+  end
+  # Frame it by hand: the writer refuses sizes above the frame cap.
+  io = IO::Memory.new
+  io.write(spec_frame_header(message.size.to_u32))
+  io.write(message)
+  io.to_slice.dup
+end
+
+# Runs `block`, which must raise only AgeSh::Error (or succeed).
+private def expect_only_protocol_error(what : String, sample : Bytes, &) : Nil
+  yield
+rescue AgeSh::Error
+  nil
+rescue ex
+  raise RuntimeError.new("#{what} leaked #{ex.class} on #{fuzz_hex(sample)}: #{ex.message}", ex)
+end
+
+# `Handshake.server` fed a hostile client: hostile key exchange, then a hostile
+# host challenge, over a stream that is closed after them.
+private def fuzz_handshake_server(rng : Random, host_key : AgeSh::Server::HostKey::Key, ek : Bytes) : Nil
+  input = IO::Memory.new
+  input.write(spec_wire_frame(AgeSh::Messages.write_version))
+  valid_exchange = AgeSh::Messages.write_key_exchange(ek, Bytes.new(32, 1_u8))
+  input.write(fuzz_peer_message(rng, AgeSh::Constants::MSG_KEY_EXCHANGE, AgeSh::Messages::KEY_EXCHANGE_SIZE, valid_exchange))
+  input.write(fuzz_peer_message(rng, AgeSh::Constants::MSG_HOST_CHALLENGE, AgeSh::Messages::HOST_CHALLENGE_SIZE))
+  input.rewind
+  expect_only_protocol_error("Handshake.server", input.to_slice) do
+    AgeSh::Handshake.server(DuplexIO.new(input, IO::Memory.new), host_key)
+  end
+end
+
+# `Handshake.client` fed a hostile server: hostile host key message, then a
+# hostile confirmation.
+private def fuzz_handshake_client(rng : Random, host_key : AgeSh::Server::HostKey::Key, ek : Bytes) : Nil
+  input = IO::Memory.new
+  input.write(spec_wire_frame(AgeSh::Messages.write_version))
+  _, ct = AgeSh::Crypto::PQKey.encap(ek)
+  valid_host = AgeSh::Messages.write_host_key(ct, host_key.public_bytes)
+  input.write(fuzz_peer_message(rng, AgeSh::Constants::MSG_HOST_KEY, AgeSh::Messages::HOST_KEY_SIZE, valid_host))
+  input.write(fuzz_peer_message(rng, AgeSh::Constants::MSG_HOST_CONFIRM, AgeSh::Messages::HOST_CONFIRM_SIZE))
+  input.rewind
+  pinned = rng.next_bool ? host_key.public_bytes : nil
+  expect_only_protocol_error("Handshake.client", input.to_slice) do
+    AgeSh::Handshake.client(DuplexIO.new(input, IO::Memory.new), pinned)
+  end
+end
+
+# A record carrying `payload`, as the peer's transport would frame it.
+private def fuzz_record(session : AgeSh::Transport::Session, payload : Bytes) : Bytes
+  session.send_frame(AgeSh::Constants::TAG_DATA, payload).dup
+end
+
+# `Authentication.server` fed a hostile client over a real transport: hostile
+# request, hostile response.
+private def fuzz_auth_server(rng : Random, identity : AgeSh::Client::Identity) : Nil
+  key = Random::Secure.random_bytes(32)
+  peer = AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Client)
+  request = case rng.rand(4)
+            when 0 then AgeSh::Messages.write_auth_request("alice", identity.public_key)
+            when 1
+              # A key string at, around and far from the exact length.
+              AgeSh::Messages.write_auth_request("alice", "age1pq1" + "q" * (1952 + rng.rand(9) - 4))
+            when 2 then fuzz_sized(rng, AgeSh::Constants::MSG_AUTH_REQUEST, rng.rand(2400))
+            else        fuzz_mutate(rng, AgeSh::Messages.write_auth_request("alice", identity.public_key))
+            end
+  input = IO::Memory.new
+  input.write(fuzz_record(peer, request))
+  input.write(fuzz_record(peer, fuzz_sized(rng, AgeSh::Constants::MSG_AUTH_RESPONSE, AgeSh::Messages::AUTH_RESPONSE_SIZE)))
+  input.rewind
+  resolver = Proc(String, {String, LibC::UidT}?).new { |_| nil }
+  expect_only_protocol_error("Authentication.server", input.to_slice) do
+    AgeSh::Authentication.server(
+      AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Server),
+      DuplexIO.new(input, IO::Memory.new), Bytes.new(32, 2_u8), resolver)
+  end
+end
+
+# `Authentication.client` fed a hostile server: hostile challenge (sometimes a
+# real wrap, sometimes mangled), hostile result.
+private def fuzz_auth_client(rng : Random, identity : AgeSh::Client::Identity, valid_challenge : Bytes) : Nil
+  key = Random::Secure.random_bytes(32)
+  peer = AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Server)
+  challenge = if rng.rand(3) == 0
+                fuzz_mutate(rng, valid_challenge)
+              else
+                fuzz_sized(rng, AgeSh::Constants::MSG_AUTH_CHALLENGE, AgeSh::Messages::AUTH_CHALLENGE_SIZE)
+              end
+  input = IO::Memory.new
+  input.write(fuzz_record(peer, challenge))
+  input.write(fuzz_record(peer, fuzz_sized(rng, AgeSh::Constants::MSG_AUTH_RESULT, AgeSh::Messages::AUTH_RESULT_SUCCESS_SIZE)))
+  input.rewind
+  expect_only_protocol_error("Authentication.client", input.to_slice) do
+    AgeSh::Authentication.client(
+      AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Client),
+      DuplexIO.new(input, IO::Memory.new), Bytes.new(32, 2_u8), "alice", identity)
+  end
+end
+
+describe "handshake and authentication hostile input" do
+  it "rejects v9 messages at, around and far from their exact sizes with AgeSh::Error only" do
+    rng = Random.new(FUZZ_SEED + 6)
+    shapes = fuzz_shapes
+    FUZZ_ITERATIONS.times do
+      type, size = shapes[rng.rand(shapes.size)]
+      expect_decoders_clean(fuzz_sized(rng, type, size))
+    end
+  end
+
+  it "survives truncated and extended valid v9 messages" do
+    rng = Random.new(FUZZ_SEED + 7)
+    messages = fuzz_valid_messages
+    FUZZ_ITERATIONS.times do
+      message = messages[rng.rand(messages.size)]
+      cut = rng.rand(message.size + 1)
+      expect_decoders_clean(message[0, cut])
+      expect_decoders_clean(message + Bytes.new(1 + rng.rand(3), rng.rand(256).to_u8!))
+    end
+  end
+
+  it "drives Handshake.server and Handshake.client with hostile peer messages" do
+    rng = Random.new(FUZZ_SEED + 8)
+    host_key = spec_host_key
+    ek = AgeSh::Crypto::PQKey.expand(Random::Secure.random_bytes(32)).public_key
+    (FUZZ_ITERATIONS // 5).times do
+      fuzz_handshake_server(rng, host_key, ek)
+      fuzz_handshake_client(rng, host_key, ek)
+    end
+  end
+
+  it "drives Authentication.server and Authentication.client with hostile peer messages" do
+    rng = Random.new(FUZZ_SEED + 9)
+    identity = spec_identity
+    enc, sealed, _, _ = AgeSh::Crypto::KemWrap.seal(Bytes.new(64, 3_u8), identity.public_bytes, AgeSh::Crypto::KemWrap::AUTH)
+    valid_challenge = AgeSh::Messages.write_auth_challenge(enc, sealed)
+    (FUZZ_ITERATIONS // 5).times do
+      fuzz_auth_server(rng, identity)
+      fuzz_auth_client(rng, identity, valid_challenge)
+    end
+  end
+end
+
 describe "wire parser hostile input" do
   it "rejects random bytes in every decoder with AgeSh::Error only" do
     rng = Random.new(FUZZ_SEED)

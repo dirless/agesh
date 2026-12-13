@@ -108,6 +108,8 @@ describe AgeSh::AuthorizedKeys do
     bad = [
       Age::Bech32.encode("agex", Bytes.new(1216, 3_u8)),
       Age::Bech32.encode(AgeSh::Crypto::PQKey::PUBLIC_HRP, Bytes.new(1215, 3_u8)),
+      Age::Bech32.encode(AgeSh::Crypto::PQKey::PUBLIC_HRP, Bytes.new(1217, 3_u8)),
+      "age1pq1" + "q" * 2500,
       Age::Bech32.encode(AgeSh::Crypto::PQKey::PUBLIC_HRP, Bytes.new(1300, 3_u8)),
       age_recipient(3_u8)[0...-1] + "q",
     ]

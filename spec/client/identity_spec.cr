@@ -177,6 +177,19 @@ describe AgeSh::Client::Identity do
     end
   end
 
+  it "raises when the key is one byte off the exact length" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "identity")
+      [31, 33].each do |size|
+        wrong = Age::Bech32.encode("age-secret-key-pq-", Random::Secure.random_bytes(size)).upcase
+        write_identity(path, "#{wrong}\n")
+
+        ex = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.load(path) }
+        assert_includes ex.message.to_s, "invalid secret key"
+      end
+    end
+  end
+
   it "refuses an oversized secret key line" do
     with_temp_dir do |dir|
       path = File.join(dir, "identity")
