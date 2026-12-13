@@ -417,6 +417,12 @@ describe AgeSh::Server::ConfigFile do
         File.write(bad, "deny_user = [\"alice\"]\n")
         File.chmod(bad, 0o644)
 
+        # The default host key path is under HOME, which needs a safe .age.
+        home = File.join(dir, "home")
+        Dir.mkdir_p(File.join(home, ".age"), 0o700)
+        File.chmod(File.join(home, ".age"), 0o700)
+        env = {"HOME" => home}
+
         v6 = File.join(dir, "v6.toml")
         File.write(v6, "port = 2300\nbind = \"::1\"\nbogus = 1\nport2 = 2\n")
         File.chmod(v6, 0o644)
@@ -426,7 +432,7 @@ describe AgeSh::Server::ConfigFile do
 
         run = ->(args : Array(String)) do
           err = IO::Memory.new
-          status = Process.run(server, args, output: Process::Redirect::Close, error: err)
+          status = Process.run(server, args, env: env, output: Process::Redirect::Close, error: err)
           {status.exit_code, err.to_s}
         end
 
@@ -475,7 +481,7 @@ describe AgeSh::Server::ConfigFile do
           {["-c", good, "-t", "-p", "0"], 1},
           {["-t", "--bogus"], 1},
         }.each do |args, code|
-          status = Process.run(server, args, output: Process::Redirect::Close, error: Process::Redirect::Close)
+          status = Process.run(server, args, env: env, output: Process::Redirect::Close, error: Process::Redirect::Close)
           assert_equal code, status.exit_code, "agesh-server #{args.join(' ')}"
         end
       end
