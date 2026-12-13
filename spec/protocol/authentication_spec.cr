@@ -433,4 +433,124 @@ describe AgeSh::Authentication do
     assert_equal({false, "Malformed authentication request"}, seen.result)
     assert_equal 0, seen.lookups
   end
+
+  describe "pre-authentication frame bounds" do
+    it "derives each bound from the message sizes and the record overhead" do
+      assert_equal 17, AgeSh::Constants::RECORD_OVERHEAD
+      assert_equal AgeSh::Messages::MAX_AUTH_REQUEST_SIZE + 17, AgeSh::Messages::MAX_AUTH_REQUEST_FRAME
+      assert_equal 33 + 17, AgeSh::Messages::MAX_AUTH_RESPONSE_FRAME
+      assert_equal 1 + 1120 + 80 + 17, AgeSh::Messages::MAX_AUTH_CHALLENGE_FRAME
+      assert_equal AgeSh::Messages::MAX_AUTH_RESULT_SIZE + 17, AgeSh::Messages::MAX_AUTH_RESULT_FRAME
+      assert AgeSh::Messages::MAX_AUTH_CHALLENGE_FRAME >= AgeSh::Messages::MAX_AUTH_RESULT_SIZE + AgeSh::Constants::RECORD_OVERHEAD
+    end
+
+    it "caps a rejection message when writing and reading it" do
+      limit = AgeSh::Messages::MAX_AUTH_RESULT_MESSAGE_SIZE
+      encoded = AgeSh::Messages.write_auth_result(false, "x" * limit)
+      assert_equal AgeSh::Messages::MAX_AUTH_RESULT_SIZE, encoded.size
+      assert_equal({false, "x" * limit, nil}, AgeSh::Messages.read_auth_result(encoded))
+      assert_raises(AgeSh::Error) { AgeSh::Messages.write_auth_result(false, "x" * (limit + 1)) }
+      too_long = Bytes.new(AgeSh::Messages::MAX_AUTH_RESULT_SIZE + 1, 'x'.ord.to_u8)
+      too_long[0] = AgeSh::Constants::MSG_AUTH_RESULT
+      too_long[1] = 0x01_u8
+      too_long[-1] = 0_u8
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_auth_result(too_long) }
+    end
+
+    it "makes the server refuse an oversized header at each read without reading the payload" do
+      identity = spec_identity
+      key = Random::Secure.random_bytes(32)
+      transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+      resolver = AuthFlow.fixed_resolver("/nonexistent")
+      request = AuthFlow.client_transport(key).send_frame(
+        AgeSh::Constants::TAG_DATA, AgeSh::Messages.write_auth_request("alice", identity.public_key))
+
+      request_bound = AgeSh::Messages::MAX_AUTH_REQUEST_FRAME
+      response_bound = AgeSh::Messages::MAX_AUTH_RESPONSE_FRAME
+      {request_bound + 1, request_bound + 4096, UInt32::MAX}.each do |length|
+        input = spec_stream_with_header(Bytes.empty, length.to_u32)
+        error = assert_raises(AgeSh::Error) do
+          AgeSh::Authentication.server(AuthFlow.server_transport(key), DuplexIO.new(input, IO::Memory.new), transcript, resolver)
+        end
+        assert_includes error.message.to_s, "Frame too large: #{length} > #{request_bound}"
+        assert_equal 4, input.pos
+      end
+      {response_bound + 1, response_bound + 4096, UInt32::MAX}.each do |length|
+        input = spec_stream_with_header(request, length.to_u32)
+        error = assert_raises(AgeSh::Error) do
+          AgeSh::Authentication.server(AuthFlow.server_transport(key), DuplexIO.new(input, IO::Memory.new), transcript, resolver)
+        end
+        assert_includes error.message.to_s, "Frame too large: #{length} > #{response_bound}"
+        assert_equal request.size + 4, input.pos
+      end
+    end
+
+    it "makes the client refuse an oversized header at each read without reading the payload" do
+      identity = spec_identity
+      key = Random::Secure.random_bytes(32)
+      transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+      challenge_bound = AgeSh::Messages::MAX_AUTH_CHALLENGE_FRAME
+      result_bound = AgeSh::Messages::MAX_AUTH_RESULT_FRAME
+
+      {challenge_bound + 1, challenge_bound + 4096, UInt32::MAX}.each do |length|
+        input = spec_stream_with_header(Bytes.empty, length.to_u32)
+        error = assert_raises(AgeSh::Error) do
+          AgeSh::Authentication.client(AuthFlow.client_transport(key), DuplexIO.new(input, IO::Memory.new), transcript, "alice", identity)
+        end
+        assert_includes error.message.to_s, "Frame too large: #{length} > #{challenge_bound}"
+        assert_equal 4, input.pos
+      end
+
+      server = AuthFlow.server_transport(key)
+      plaintext = Bytes.new(AgeSh::Constants::CHALLENGE_SIZE + AgeSh::Crypto::Transcript::DIGEST_SIZE)
+      transcript.copy_to(plaintext[AgeSh::Constants::CHALLENGE_SIZE, AgeSh::Crypto::Transcript::DIGEST_SIZE])
+      enc, sealed, _, _ = AgeSh::Crypto::KemWrap.seal(plaintext, identity.public_bytes, AgeSh::Crypto::KemWrap::AUTH)
+      challenge = server.send_frame(AgeSh::Constants::TAG_DATA, AgeSh::Messages.write_auth_challenge(enc, sealed)).dup
+      {result_bound + 1, result_bound + 4096, UInt32::MAX}.each do |length|
+        # The client's transport must be fresh for every attempt, and so must
+        # the server's, as the challenge was sealed under counter 0.
+        input = spec_stream_with_header(challenge, length.to_u32)
+        error = assert_raises(AgeSh::Error) do
+          AgeSh::Authentication.client(AuthFlow.client_transport(key), DuplexIO.new(input, IO::Memory.new), transcript, "alice", identity)
+        end
+        assert_includes error.message.to_s, "Frame too large: #{length} > #{result_bound}"
+        assert_equal challenge.size + 4, input.pos
+      end
+    end
+
+    it "reads a rejection in the challenge slot at the largest size the server may write" do
+      identity = spec_identity
+      key = Random::Secure.random_bytes(32)
+      message = "x" * AgeSh::Messages::MAX_AUTH_RESULT_MESSAGE_SIZE
+      rejection = AuthFlow.server_transport(key).send_frame(
+        AgeSh::Constants::TAG_DATA, AgeSh::Messages.write_auth_result(false, message))
+      assert rejection.size - 4 <= AgeSh::Messages::MAX_AUTH_CHALLENGE_FRAME
+      error = assert_raises(AgeSh::Error) do
+        AgeSh::Authentication.client(
+          AuthFlow.client_transport(key), DuplexIO.new(IO::Memory.new(rejection.dup), IO::Memory.new),
+          Random::Secure.random_bytes(32), "alice", identity)
+      end
+      # The whole frame was read and parsed, not refused as too large.
+      refute_includes error.message.to_s, "Frame too large"
+      assert_includes error.message.to_s, "Auth failed: #{"x" * 100}"
+    end
+
+    it "accepts a request frame of exactly its bound" do
+      key = Random::Secure.random_bytes(32)
+      junk = Bytes.new(AgeSh::Messages::MAX_AUTH_REQUEST_SIZE, 'a'.ord.to_u8)
+      junk[0] = AgeSh::Constants::MSG_AUTH_REQUEST
+      frame = AuthFlow.client_transport(key).send_frame(AgeSh::Constants::TAG_DATA, junk)
+      assert_equal AgeSh::Messages::MAX_AUTH_REQUEST_FRAME, frame.size - 4
+      input = IO::Memory.new(frame.dup)
+      output = IO::Memory.new
+      error = assert_raises(AgeSh::Error) do
+        AgeSh::Authentication.server(
+          AuthFlow.server_transport(key), DuplexIO.new(input, output),
+          Random::Secure.random_bytes(32), AuthFlow.fixed_resolver("/nonexistent"))
+      end
+      # Read in full, then judged as a malformed request, not as too large.
+      assert_includes error.message.to_s, "Malformed auth request"
+      assert_equal frame.size, input.pos
+    end
+  end
 end

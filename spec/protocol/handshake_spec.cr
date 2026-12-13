@@ -114,6 +114,83 @@ private def play_server_until_challenge(io : IO, host_key : AgeSh::Server::HostK
 end
 
 describe AgeSh::Handshake do
+  describe "pre-authentication frame bounds" do
+    it "derives each bound from the message sizes" do
+      assert_equal 2, AgeSh::Messages::VERSION_SIZE
+      assert_equal 1 + 1216 + 32, AgeSh::Messages::KEY_EXCHANGE_SIZE
+      assert_equal 1 + 1120 + 1216, AgeSh::Messages::HOST_KEY_SIZE
+      assert_equal 1 + 1120 + 48, AgeSh::Messages::HOST_CHALLENGE_SIZE
+      assert_equal 1 + 32, AgeSh::Messages::HOST_CONFIRM_SIZE
+    end
+
+    it "makes the server refuse an oversized header at each read without reading the payload" do
+      version = wire_message(AgeSh::Messages.write_version)
+      key_exchange = wire_message(AgeSh::Messages.write_key_exchange(
+        PQ.expand(Random::Secure.random_bytes(32)).public_key,
+        Random::Secure.random_bytes(AgeSh::Constants::NONCE_SIZE)))
+      slots = [
+        {Bytes.empty, AgeSh::Messages::VERSION_SIZE},
+        {version, AgeSh::Messages::KEY_EXCHANGE_SIZE},
+        {version + key_exchange, AgeSh::Messages::HOST_CHALLENGE_SIZE},
+      ]
+      slots.each do |prefix, bound|
+        {bound + 1, bound + 4096, AgeSh::Constants::MAX_RECORD_SIZE, UInt32::MAX}.each do |length|
+          input = spec_stream_with_header(prefix, length.to_u32)
+          error = assert_raises(AgeSh::Error) { HS.server(DuplexIO.new(input, IO::Memory.new), spec_host_key) }
+          assert_includes error.message.to_s, "Frame too large: #{length} > #{bound}"
+          assert_equal prefix.size + AgeSh::Framer::FRAME_HEADER_SIZE, input.pos
+        end
+      end
+    end
+
+    it "makes the client refuse an oversized header at each read without reading the payload" do
+      version = wire_message(AgeSh::Messages.write_version)
+      slots = [
+        {Bytes.empty, AgeSh::Messages::VERSION_SIZE},
+        {version, AgeSh::Messages::HOST_KEY_SIZE},
+      ]
+      slots.each do |prefix, bound|
+        {bound + 1, AgeSh::Constants::MAX_RECORD_SIZE, UInt32::MAX}.each do |length|
+          input = spec_stream_with_header(prefix, length.to_u32)
+          error = assert_raises(AgeSh::Error) { HS.client(DuplexIO.new(input, IO::Memory.new), nil) }
+          assert_includes error.message.to_s, "Frame too large: #{length} > #{bound}"
+          assert_equal prefix.size + AgeSh::Framer::FRAME_HEADER_SIZE, input.pos
+        end
+      end
+
+      # The host confirmation, behind a host key the client accepts.
+      with_client(nil) do |io, outcomes|
+        AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
+        ek, _nonce = AgeSh::Messages.read_key_exchange(AgeSh::Framer.read_message(io))
+        _, ct = PQ.encap(ek)
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_key(ct, spec_host_key.public_bytes))
+        AgeSh::Messages.read_host_challenge(AgeSh::Framer.read_message(io))
+        bound = AgeSh::Messages::HOST_CONFIRM_SIZE
+        io.write(spec_frame_header((bound + 1).to_u32))
+        io.flush
+        error = client_error(outcomes)
+        assert_includes error.message.to_s, "Frame too large: #{bound + 1} > #{bound}"
+      end
+    end
+
+    it "accepts every message at exactly its bound" do
+      host_key = spec_host_key
+      with_server(host_key) do |io, _socket, outcomes|
+        start = start_client(io)
+        h1 = AgeSh::Crypto::Transcript.relay_binding(start.nonce, start.ek, start.ct, start.host_pk)
+        enc, sealed, _proof_key, _ss_h = AgeSh::Crypto::KemWrap.seal(h1, start.host_pk, AgeSh::Crypto::KemWrap::HOST)
+        challenge = AgeSh::Messages.write_host_challenge(enc, sealed)
+        assert_equal AgeSh::Messages::HOST_CHALLENGE_SIZE, challenge.size
+        AgeSh::Framer.write_message(io, challenge)
+        confirm = AgeSh::Framer.read_message(io, AgeSh::Messages::HOST_CONFIRM_SIZE)
+        assert_equal AgeSh::Messages::HOST_CONFIRM_SIZE, confirm.size
+        result = outcomes.receive
+        flunk "the server failed: #{result.as(Exception).message}" if result.is_a?(Exception)
+      end
+    end
+  end
+
   it "creates compatible transport sessions for client and server" do
     transport_key = Random::Secure.random_bytes(32)
     client = AgeSh::Transport::Session.new(transport_key, AgeSh::Transport::Role::Client)
@@ -203,7 +280,9 @@ describe AgeSh::Handshake do
           AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
           AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
           AgeSh::Framer.write_message(io, raw_message(AgeSh::Constants::MSG_KEY_EXCHANGE, size))
-          assert_includes server_error(outcomes).message.to_s, "Key exchange message must be"
+          # Above the bound the frame cap refuses it before the codec sees it.
+          expected = size > AgeSh::Messages::KEY_EXCHANGE_SIZE ? "Frame too large" : "Key exchange message must be"
+          assert_includes server_error(outcomes).message.to_s, expected
         end
       end
     end
@@ -236,7 +315,9 @@ describe AgeSh::Handshake do
         with_server(spec_host_key) do |io, _socket, outcomes|
           start_client(io)
           AgeSh::Framer.write_message(io, raw_message(AgeSh::Constants::MSG_HOST_CHALLENGE, size))
-          assert_includes server_error(outcomes).message.to_s, "Host key challenge must be"
+          # Above the bound the frame cap refuses it before the codec sees it.
+          expected = size > AgeSh::Messages::HOST_CHALLENGE_SIZE ? "Frame too large" : "Host key challenge must be"
+          assert_includes server_error(outcomes).message.to_s, expected
         end
       end
     end
@@ -306,7 +387,9 @@ describe AgeSh::Handshake do
           AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
           AgeSh::Framer.read_message(io)
           AgeSh::Framer.write_message(io, raw_message(AgeSh::Constants::MSG_HOST_KEY, size))
-          assert_includes client_error(outcomes).message.to_s, "Host key message must be"
+          # Above the bound the frame cap refuses it before the codec sees it.
+          expected = size > AgeSh::Messages::HOST_KEY_SIZE ? "Frame too large" : "Host key message must be"
+          assert_includes client_error(outcomes).message.to_s, expected
         end
       end
     end
@@ -343,7 +426,9 @@ describe AgeSh::Handshake do
         with_client(nil) do |io, outcomes|
           play_server_until_challenge(io, host_key)
           AgeSh::Framer.write_message(io, raw_message(AgeSh::Constants::MSG_HOST_CONFIRM, size))
-          assert_includes client_error(outcomes).message.to_s, "Host key confirmation must be"
+          # Above the bound the frame cap refuses it before the codec sees it.
+          expected = size > AgeSh::Messages::HOST_CONFIRM_SIZE ? "Frame too large" : "Host key confirmation must be"
+          assert_includes client_error(outcomes).message.to_s, expected
         end
       end
     end

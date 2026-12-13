@@ -46,7 +46,7 @@ module AgeSh
     def self.client(io : IO, expected_host_pub : Bytes?) : ClientResult
       Framer.write_message(io, Messages.write_version)
 
-      version = Messages.read_version(Framer.read_message(io))
+      version = Messages.read_version(Framer.read_message(io, Messages::VERSION_SIZE))
       raise Error.new("Unsupported server version: #{version}") unless version == Constants::PROTOCOL_VERSION
 
       ss_e, ek, nonce, ct, host_pub, host_key_known = client_exchange(io, expected_host_pub)
@@ -57,7 +57,7 @@ module AgeSh
         begin
           Framer.write_message(io, Messages.write_host_challenge(enc, sealed))
 
-          proof = Messages.read_host_confirm(Framer.read_message(io))
+          proof = Messages.read_host_confirm(Framer.read_message(io, Messages::HOST_CONFIRM_SIZE))
           unless Age::ConstantTime.eq(proof, Crypto::Transcript.host_proof(proof_key, h1))
             raise Error.new("Host key confirmation failed: the server does not hold the host secret key")
           end
@@ -90,7 +90,7 @@ module AgeSh
         nonce = Random::Secure.random_bytes(Constants::NONCE_SIZE)
         Framer.write_message(io, Messages.write_key_exchange(ek, nonce))
 
-        ct, host_pub = Messages.read_host_key(Framer.read_message(io))
+        ct, host_pub = Messages.read_host_key(Framer.read_message(io, Messages::HOST_KEY_SIZE))
 
         known = false
         if expected = expected_host_pub
@@ -116,18 +116,18 @@ module AgeSh
     # identity; its secret half is only ever used to open the client's
     # challenge.
     def self.server(io : IO, host_key : Server::HostKey::Key) : ServerResult
-      version = Messages.read_version(Framer.read_message(io))
+      version = Messages.read_version(Framer.read_message(io, Messages::VERSION_SIZE))
       raise Error.new("Unsupported client version: #{version}") unless version == Constants::PROTOCOL_VERSION
       Framer.write_message(io, Messages.write_version)
 
-      ek, nonce = Messages.read_key_exchange(Framer.read_message(io))
+      ek, nonce = Messages.read_key_exchange(Framer.read_message(io, Messages::KEY_EXCHANGE_SIZE))
 
       ss_e, ct = Crypto::PQKey.encap(ek)
       h2, transport = begin
         host_pk = host_key.public_bytes
         Framer.write_message(io, Messages.write_host_key(ct, host_pk))
 
-        enc, sealed = Messages.read_host_challenge(Framer.read_message(io))
+        enc, sealed = Messages.read_host_challenge(Framer.read_message(io, Messages::HOST_CHALLENGE_SIZE))
         h1 = Crypto::Transcript.relay_binding(nonce, ek, ct, host_pk)
         plaintext, proof_key, ss_h = begin
           Crypto::KemWrap.open(enc, sealed, host_key.private_key, host_pk, Crypto::KemWrap::HOST)

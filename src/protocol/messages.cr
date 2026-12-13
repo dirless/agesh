@@ -193,6 +193,9 @@ module AgeSh
         io.write_byte(0x00_u8)
         io.write(confirm)
       else
+        if message.bytesize > MAX_AUTH_RESULT_MESSAGE_SIZE
+          raise Error.new("Auth result message is longer than #{MAX_AUTH_RESULT_MESSAGE_SIZE} bytes")
+        end
         io.write_byte(0x01_u8)
         write_cstring(io, message)
       end
@@ -209,6 +212,9 @@ module AgeSh
         {true, "", data[2, 32]}
       else
         raise Error.new("Auth result is missing its message") if data.size < 3
+        if data.size > MAX_AUTH_RESULT_SIZE
+          raise Error.new("Auth result message is longer than #{MAX_AUTH_RESULT_MESSAGE_SIZE} bytes")
+        end
         message = String.new(data[2, data.size - 2])
         raise Error.new("Auth result message is not null-terminated") unless message.ends_with?('\0')
         {false, message.chomp('\0'), nil}
@@ -298,6 +304,31 @@ module AgeSh
       env = read_env(reader, env_count)
       {argv, env}
     end
+
+    # Bounds for the frames read before the peer is authenticated, so that
+    # `Framer.read_message` can refuse an oversized header before allocating
+    # anything. Handshake frames travel in plaintext and are exactly as large as
+    # their message; authentication frames are sealed records, which add
+    # Constants::RECORD_OVERHEAD to the message.
+    VERSION_SIZE        = 2
+    KEY_EXCHANGE_SIZE   = 1 + Crypto::PQKey::PUBLIC_KEY_SIZE + Constants::NONCE_SIZE
+    HOST_KEY_SIZE       = 1 + Crypto::PQKey::CIPHERTEXT_SIZE + Crypto::PQKey::PUBLIC_KEY_SIZE
+    HOST_CHALLENGE_SIZE = 1 + Crypto::PQKey::CIPHERTEXT_SIZE + Crypto::Transcript::HOST_CHALLENGE_SEALED_SIZE
+    HOST_CONFIRM_SIZE   = 1 + Crypto::Transcript::DIGEST_SIZE
+
+    AUTH_RESPONSE_SIZE       = 33
+    AUTH_RESULT_SUCCESS_SIZE = 2 + 32
+    # A rejection message is at most this many bytes before its terminator;
+    # `write_auth_result` refuses a longer one and `read_auth_result` too.
+    MAX_AUTH_RESULT_MESSAGE_SIZE = 256
+    MAX_AUTH_RESULT_SIZE         = 2 + MAX_AUTH_RESULT_MESSAGE_SIZE + 1
+
+    # Largest sealed frame the server accepts as the auth request or response.
+    MAX_AUTH_REQUEST_FRAME  = MAX_AUTH_REQUEST_SIZE + Constants::RECORD_OVERHEAD
+    MAX_AUTH_RESPONSE_FRAME = AUTH_RESPONSE_SIZE + Constants::RECORD_OVERHEAD
+    # The client expects a challenge but may get a rejection in its place.
+    MAX_AUTH_CHALLENGE_FRAME = (AUTH_CHALLENGE_SIZE > MAX_AUTH_RESULT_SIZE ? AUTH_CHALLENGE_SIZE : MAX_AUTH_RESULT_SIZE) + Constants::RECORD_OVERHEAD
+    MAX_AUTH_RESULT_FRAME    = (AUTH_RESULT_SUCCESS_SIZE > MAX_AUTH_RESULT_SIZE ? AUTH_RESULT_SUCCESS_SIZE : MAX_AUTH_RESULT_SIZE) + Constants::RECORD_OVERHEAD
 
     # [type][part][part]...
     private def self.join(type : UInt8, *parts : Bytes) : Bytes
