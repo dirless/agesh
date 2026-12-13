@@ -16,6 +16,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 user=agtest
 port=2202
 work=$(mktemp -d)
+# The test user cannot enter the runner's checkout, and programs that stat their
+# working directory fail there.
+cd /
 export DEBIAN_FRONTEND=noninteractive
 
 fail() {
