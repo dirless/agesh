@@ -51,9 +51,14 @@ login() {
 	local out
 	out=$(as_user age-cp -l "$user" -p "$port" 127.0.0.1 -- id -un) || fail "command login"
 	[ "$out" = "$user" ] || fail "command login ran as '$out', not $user"
+	# script ends the session when its input ends, so the input is paced: the
+	# connection takes a moment to come up.
 	# shellcheck disable=SC2016 # the arithmetic is for the remote shell
-	out=$(printf 'id -un; who; echo marker-$((6 * 7)); exit\n' |
-		as_user script -qefc "agesh -p $port $user@127.0.0.1" /dev/null) || fail "shell login"
+	out=$({
+		sleep 4
+		printf 'id -un; who; echo marker-$((6 * 7)); exit\n'
+		sleep 4
+	} | as_user script -qfc "agesh -p $port $user@127.0.0.1" /dev/null) || true
 	grep -q 'marker-42' <<<"$out" || fail "shell login printed no marker: $out"
 	grep -q "^$user " <<<"$out" || fail "shell login: no utmp entry for $user: $out"
 	ok "command and shell login"
