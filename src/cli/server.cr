@@ -16,21 +16,29 @@ module AgeSh
       end
 
       command = begin
-        Server::ArgParser.parse_command(args)
+        # A flag that overrides the config file is allowed, but said aloud, so a
+        # file edit that seems to have no effect is explained in the log, also
+        # when the settings then fail their checks.
+        Server::ArgParser.parse_command(args, ->(line : String) { Logger.warn(line) })
       rescue ex : UsageError
         STDERR.puts "Error: #{ex.message}"
         print_help(STDERR)
         LibC.exit(1)
       rescue ex : Server::ConfigError
-        STDERR.puts "Error: #{ex.message}"
+        # One line for each bad key; the command line is not to blame.
+        ex.errors.each { |line| STDERR.puts "Error: #{line}" }
         LibC.exit(1)
       end
       config = command.config
-      # A flag that overrides the config file is allowed, but said aloud, so a
-      # file edit that seems to have no effect is explained in the log.
-      command.overrides.each { |line| Logger.warn(line) }
 
       if command.check_only
+        # Like `sshd -t`: the host key is checked, not read or generated.
+        begin
+          Server::HostKey.check(config.host_key_path)
+        rescue ex : Error
+          STDERR.puts "Error: #{ex.message}"
+          LibC.exit(1)
+        end
         puts "agesh-server: configuration is valid"
         return
       end
@@ -76,6 +84,7 @@ module AgeSh
           -c, --config FILE    Read settings from a TOML file (see Configuration)
           -t, --check-config   Check the configuration and the options, print any
                                error, and exit 0 (valid) or 1 without starting
+                               (the host key path is checked, never created)
               --allow-users LIST
                                Only these users may log in (comma-separated;
                                the option may repeat)
@@ -99,10 +108,10 @@ module AgeSh
           list rather than adding to it. --ipv6 and --no-root-login can only
           turn a setting on. Each override of a value the file sets is logged
           as a warning. An unknown key, a value of the wrong type or an
-          invalid value is an error, and so is a file that is a link, is not
-          owned by root or the server's user, is writable by group or others,
-          is in a directory that is, or is over 64 KiB. Without -c no file is
-          read.
+          invalid value is an error (all of them are reported in one run), and
+          so is a file that is a link, is not owned by root or the server's
+          user, is writable by group or others, is in a directory that is, or
+          is over 64 KiB. Without -c no file is read.
 
           Users place post-quantum AGE public keys in ~/.age/authorized_keys
           One age1pq1... key per line, # comments supported. Classical

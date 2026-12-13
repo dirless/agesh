@@ -53,6 +53,28 @@ module AgeSh
         raise Error.new("cannot access host key #{path}: #{ex.message}")
       end
 
+      # What `-t` runs instead of `load_or_generate`: the checks start-up would
+      # apply, without creating or changing anything and without reading the
+      # key. An existing key must be a regular file owned by `uid`, in a safe
+      # directory, with no group or other access (start-up would tighten the
+      # mode; a check must not, so it is reported). A missing key needs a
+      # directory that exists and is safe, as `generate` requires.
+      def self.check(path : String, uid : Int32 = LibC.geteuid.to_i32) : Nil
+        if info = File.info?(path, follow_symlinks: false)
+          check_file(info, path, uid)
+          check_directory(File.dirname(path), uid)
+          unless (info.permissions.value.to_i32 & 0o077) == 0
+            raise Error.new("host key #{path} is accessible to other users (mode 0#{info.permissions.value.to_s(8)}); chmod 600 it")
+          end
+        else
+          check_directory(File.dirname(path), uid)
+        end
+      rescue ex : File::NotFoundError
+        raise Error.new("host key directory #{File.dirname(path)} does not exist (needed for #{path}): #{ex.message}")
+      rescue ex : File::Error
+        raise Error.new("cannot check host key #{path}: #{ex.message}")
+      end
+
       # Writes a new key unless something is already at `path`, then loads what
       # is there. The key is completed under a temporary name (created O_EXCL,
       # 0600) and then linked into place, which fails rather than replace or

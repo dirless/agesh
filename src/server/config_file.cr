@@ -5,7 +5,20 @@ module AgeSh
     # The config file is unusable: it is unsafe to read, is not valid TOML, or
     # holds a key or value the server does not accept. The message names the
     # file and, where it can, the key and the line.
-    class ConfigError < Error; end
+    # When the file has several bad keys, `errors` holds one message for each
+    # and the message is those joined by newlines.
+    class ConfigError < Error
+      getter errors : Array(String)
+
+      def initialize(message : String? = nil)
+        @errors = [message.to_s]
+        super(message)
+      end
+
+      def initialize(@errors : Array(String))
+        super(@errors.join('\n'))
+      end
+    end
 
     # The settings of `agesh-server -c FILE`. The file decides who may log in,
     # so it is read the way the host key is: one descriptor, a regular file
@@ -36,6 +49,17 @@ module AgeSh
         getter deny_users : Array(String)?
         getter deny_groups : Array(String)?
         getter root_login : Bool?
+        # The file these came from and the line of each key in it, so a rule
+        # that fails on the merged settings can still name its source.
+        getter path : String?
+        getter lines : Hash(String, Int32)
+
+        # The start of a message about `key` as the file wrote it, such as
+        # `/etc/agesh/agesh-server.toml:3: key "bind"`.
+        def locate(key : String) : String
+          line = lines[key]?
+          "#{path}#{line ? ":#{line}" : ""}: key #{key.inspect}"
+        end
 
         def initialize(
           @bind : String? = nil,
@@ -47,6 +71,8 @@ module AgeSh
           @deny_users : Array(String)? = nil,
           @deny_groups : Array(String)? = nil,
           @root_login : Bool? = nil,
+          @path : String? = nil,
+          @lines = {} of String => Int32,
         )
         end
       end
@@ -75,23 +101,41 @@ module AgeSh
         build(table, contents, path)
       end
 
+      # Every bad key is collected, so one run reports them all, in the order
+      # of the file.
       private def self.build(table : TOML::Table, contents : String, path : String) : Settings
+        errors = [] of {Int32, String}
         table.each_key do |key|
           next if KEYS.includes?(key)
-          raise error(path, contents, key, "unknown key (expected one of #{KEYS.join(", ")})")
+          fail = error(path, contents, key, "unknown key (expected one of #{KEYS.join(", ")})")
+          errors << {line_of(contents, key) || 0, fail.message.to_s}
         end
 
-        Settings.new(
-          bind: string(table, "bind", contents, path),
-          ipv6: bool(table, "ipv6", contents, path),
-          port: port(table, contents, path),
-          host_key: host_key(table, contents, path),
-          allow_users: names(table, "allow_users", contents, path),
-          allow_groups: names(table, "allow_groups", contents, path),
-          deny_users: names(table, "deny_users", contents, path),
-          deny_groups: names(table, "deny_groups", contents, path),
-          root_login: bool(table, "root_login", contents, path),
+        lines = {} of String => Int32
+        KEYS.each { |key| line_of(contents, key).try { |line| lines[key] = line } if table.has_key?(key) }
+
+        settings = Settings.new(
+          bind: attempt(errors, lines, "bind") { string(table, "bind", contents, path) },
+          ipv6: attempt(errors, lines, "ipv6") { bool(table, "ipv6", contents, path) },
+          port: attempt(errors, lines, "port") { port(table, contents, path) },
+          host_key: attempt(errors, lines, "host_key") { host_key(table, contents, path) },
+          allow_users: attempt(errors, lines, "allow_users") { names(table, "allow_users", contents, path) },
+          allow_groups: attempt(errors, lines, "allow_groups") { names(table, "allow_groups", contents, path) },
+          deny_users: attempt(errors, lines, "deny_users") { names(table, "deny_users", contents, path) },
+          deny_groups: attempt(errors, lines, "deny_groups") { names(table, "deny_groups", contents, path) },
+          root_login: attempt(errors, lines, "root_login") { bool(table, "root_login", contents, path) },
+          path: path, lines: lines,
         )
+        raise ConfigError.new(errors.sort_by(&.[0]).map(&.[1])) unless errors.empty?
+        settings
+      end
+
+      # The block's value, or nil with its error added to `errors`.
+      private def self.attempt(errors : Array({Int32, String}), lines : Hash(String, Int32), key : String, &)
+        yield
+      rescue ex : ConfigError
+        errors << {lines[key]? || 0, ex.message.to_s}
+        nil
       end
 
       private def self.string(table : TOML::Table, key : String, contents : String, path : String) : String?
