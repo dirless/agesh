@@ -207,7 +207,10 @@ describe AgeSh::Server::ConfigFile do
 
     it "applies the IPv6 bind rule to the merged settings" do
       with_config(%(bind = "::1"\n)) do |path|
-        assert_raises(AgeSh::UsageError) { AgeSh::Server::ArgParser.parse(["-c", path]) }
+        ex = assert_raises(AgeSh::Server::ConfigError) { AgeSh::Server::ArgParser.parse(["-c", path]) }
+        assert_includes ex.message.to_s, %(#{path}:1: key "bind": ::1 is an IPv6 address)
+        # From a flag it is still a command-line error, which prints the help.
+        assert_raises(AgeSh::UsageError) { AgeSh::Server::ArgParser.parse(["-c", path, "-b", "::1"]) }
         assert_equal "::1", AgeSh::Server::ArgParser.parse(["-c", path, "--ipv6"]).bind_address
       end
       with_config("ipv6 = true\n") do |path|
@@ -231,6 +234,29 @@ describe AgeSh::Server::ConfigFile do
         assert_includes message, ":2:"
         assert_includes message, "deny_user"
         assert_includes message, "unknown key"
+      end
+    end
+
+    it "reports every bad key and value, one per line" do
+      contents = "port = 2300\ndeny_user = [\"bob\"]\nport2 = 1\nbind = 5\nroot_login = 1\nallow_users = [\"a b\"]\n"
+      with_config(contents) do |path|
+        ex = assert_raises(AgeSh::Server::ConfigError) { AgeSh::Server::ArgParser.parse(["-c", path]) }
+        assert_equal 5, ex.errors.size
+        assert_equal ex.errors.join('\n'), ex.message
+        ex.errors.each { |line| assert_includes line, path }
+        assert_match(/:2: key "deny_user": unknown key/, ex.errors[0])
+        assert_match(/:3: key "port2": unknown key/, ex.errors[1])
+        assert_match(/:4: key "bind": must be a string/, ex.errors[2])
+        assert_match(/:5: key "root_login"/, ex.errors[3])
+        assert_match(/:6: key "allow_users"/, ex.errors[4])
+      end
+    end
+
+    it "still stops at a TOML syntax error" do
+      with_config("bogus = 1\nport = = 2\n") do |path|
+        ex = assert_raises(AgeSh::Server::ConfigError) { AgeSh::Server::ArgParser.parse(["-c", path]) }
+        assert_equal 1, ex.errors.size
+        assert_includes ex.message.to_s, ":2:"
       end
     end
 
@@ -352,6 +378,17 @@ describe AgeSh::Server::ConfigFile do
       refute AgeSh::Server::ArgParser.parse_command([] of String).check_only
     end
 
+    it "hands over the override notes before the merged settings fail" do
+      with_config(%(bind = "::1"\nport = 2300\n)) do |path|
+        notes = [] of String
+        assert_raises(AgeSh::Server::ConfigError) do
+          AgeSh::Server::ArgParser.parse_command(["-c", path, "-p", "2400", "-t"], ->(line : String) { notes << line; nil })
+        end
+        assert_equal 1, notes.size
+        assert_match(/--port 2400 overrides port = 2300/, notes[0])
+      end
+    end
+
     it "validates the file and the flags" do
       with_config("port = 2300\n") do |path|
         command = parse_command("-c", path, "-t")
@@ -380,6 +417,62 @@ describe AgeSh::Server::ConfigFile do
         File.write(bad, "deny_user = [\"alice\"]\n")
         File.chmod(bad, 0o644)
 
+        # The default host key path is under HOME, which needs a safe .age.
+        home = File.join(dir, "home")
+        Dir.mkdir_p(File.join(home, ".age"), 0o700)
+        File.chmod(File.join(home, ".age"), 0o700)
+        env = {"HOME" => home}
+
+        v6 = File.join(dir, "v6.toml")
+        File.write(v6, "port = 2300\nbind = \"::1\"\nbogus = 1\nport2 = 2\n")
+        File.chmod(v6, 0o644)
+        v6only = File.join(dir, "v6only.toml")
+        File.write(v6only, "port = 2300\nbind = \"::1\"\n")
+        File.chmod(v6only, 0o644)
+
+        run = ->(args : Array(String)) do
+          err = IO::Memory.new
+          status = Process.run(server, args, env: env, output: Process::Redirect::Close, error: err)
+          {status.exit_code, err.to_s}
+        end
+
+        status_code, err = run.call(["-c", v6, "-t"])
+        assert_equal 1, status_code
+        assert_equal 2, err.lines.size, err
+        assert_includes err, %(v6.toml:3: key "bogus")
+        assert_includes err, %(v6.toml:4: key "port2")
+
+        status_code, err = run.call(["-c", v6only, "-t", "-p", "2400"])
+        assert_equal 1, status_code
+        assert_includes err, %(v6only.toml:2: key "bind": ::1 is an IPv6 address)
+        refute_includes err, "Usage:"
+        assert_includes err, "--port 2400 overrides port = 2300"
+
+        status_code, err = run.call(["-t", "-b", "::1"])
+        assert_equal 1, status_code
+        assert_includes err, "Usage:"
+
+        # The host key path is checked, and nothing is created.
+        keydir = File.join(dir, "keys")
+        Dir.mkdir(keydir, 0o700)
+        File.chmod(keydir, 0o700)
+        assert_equal 0, run.call(["-t", "-k", File.join(keydir, "host_key")])[0]
+        status_code, err = run.call(["-t", "-k", File.join(dir, "nodir", "host_key")])
+        assert_equal 1, status_code
+        assert_includes err, "does not exist"
+        Dir.mkdir(File.join(dir, "open"), 0o777)
+        File.chmod(File.join(dir, "open"), 0o777)
+        assert_equal 1, run.call(["-t", "-k", File.join(dir, "open", "host_key")])[0]
+        key = File.join(keydir, "host_key")
+        File.write(key, "x\n")
+        File.chmod(key, 0o644)
+        assert_equal 1, run.call(["-t", "-k", key])[0]
+        File.chmod(key, 0o600)
+        assert_equal 0, run.call(["-t", "-k", key])[0]
+        assert_equal ["host_key"], Dir.children(keydir)
+        assert_equal 0o600, File.info(key).permissions.value
+        refute File.exists?(File.join(dir, "nodir"))
+
         {
           {["-c", good, "--check-config"], 0},
           {["-c", good, "-t", "-p", "2400"], 0},
@@ -388,7 +481,7 @@ describe AgeSh::Server::ConfigFile do
           {["-c", good, "-t", "-p", "0"], 1},
           {["-t", "--bogus"], 1},
         }.each do |args, code|
-          status = Process.run(server, args, output: Process::Redirect::Close, error: Process::Redirect::Close)
+          status = Process.run(server, args, env: env, output: Process::Redirect::Close, error: Process::Redirect::Close)
           assert_equal code, status.exit_code, "agesh-server #{args.join(' ')}"
         end
       end

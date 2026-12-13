@@ -12,6 +12,61 @@ private def with_temp_dir(&block : String ->) : Nil
 end
 
 describe AgeSh::Server::HostKey do
+  describe "check" do
+    it "accepts a safe key and a missing key in a safe directory, and creates nothing" do
+      with_temp_dir do |dir|
+        path = File.join(dir, "host_key")
+        AgeSh::Server::HostKey.check(path)
+        assert_empty Dir.children(dir)
+
+        File.write(path, "x\n")
+        File.chmod(path, 0o600)
+        AgeSh::Server::HostKey.check(path)
+        File.chmod(path, 0o400)
+        AgeSh::Server::HostKey.check(path)
+        assert_equal ["host_key"], Dir.children(dir)
+      end
+    end
+
+    it "refuses a key others can access, without changing it" do
+      with_temp_dir do |dir|
+        path = File.join(dir, "host_key")
+        File.write(path, "x\n")
+        File.chmod(path, 0o640)
+        ex = assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.check(path) }
+        assert_includes ex.message.to_s, "chmod 600"
+        assert_equal 0o640, File.info(path).permissions.value & 0o777
+      end
+    end
+
+    it "refuses a link, a non-file, another owner and an unsafe directory" do
+      with_temp_dir do |dir|
+        target = File.join(dir, "target")
+        File.write(target, "x\n")
+        File.chmod(target, 0o600)
+        link = File.join(dir, "link")
+        File.symlink(target, link)
+        assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.check(link) }
+        Dir.mkdir(File.join(dir, "adir"))
+        assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.check(File.join(dir, "adir")) }
+        assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.check(target, LibC.geteuid.to_i32 + 1) }
+
+        File.chmod(dir, 0o777)
+        assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.check(target) }
+        assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.check(File.join(dir, "missing")) }
+        File.chmod(dir, 0o700)
+      end
+    end
+
+    it "refuses a missing directory" do
+      with_temp_dir do |dir|
+        ex = assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.check(File.join(dir, "no", "host_key")) }
+        assert_includes ex.message.to_s, "does not exist"
+        refute File.exists?(File.join(dir, "no"))
+      end
+    end
+  end
+
   it "generates a host key on first use and reloads it unchanged" do
     with_temp_dir do |dir|
       path = File.join(dir, "host_key")

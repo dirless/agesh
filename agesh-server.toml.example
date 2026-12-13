@@ -2,7 +2,8 @@
 #
 #   agesh-server -c /etc/agesh/agesh-server.toml
 #
-# Check a file without starting the server (exit status 0 or 1):
+# Check a file without starting the server (exit status 0 or 1). Every bad key
+# is reported, and the host key path is checked too, but nothing is created:
 #
 #   agesh-server -c /etc/agesh/agesh-server.toml --check-config
 #

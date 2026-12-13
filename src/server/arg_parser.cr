@@ -20,7 +20,11 @@ module AgeSh
       # flag still add up. `--ipv6` and `--no-root-login` can only turn a
       # setting on, so a file that sets `ipv6` or denies root cannot be undone
       # from the command line.
-      def self.parse_command(args : Array(String)) : Command
+      #
+      # `on_override` gets each override note as soon as it is known, before
+      # the merged settings are checked, so the notes are not lost when that
+      # check fails.
+      def self.parse_command(args : Array(String), on_override : Proc(String, Nil)? = nil) : Command
         options, positionals = Args.split_end_of_options(args)
         flags = Flags.new
         i = 0
@@ -45,6 +49,7 @@ module AgeSh
         path = flags.config_path
         file = path ? ConfigFile.load(path) : ConfigFile::Settings.new
         overrides = path ? overrides(flags, file, path) : [] of String
+        overrides.each { |line| on_override.try(&.call(line)) }
         Command.new(merge(flags, file), flags.check_only?, overrides)
       end
 
@@ -134,7 +139,7 @@ module AgeSh
           flags.list("--allow-users", file.allow_users), flags.list("--allow-groups", file.allow_groups),
           flags.list("--deny-users", file.deny_users), flags.list("--deny-groups", file.deny_groups),
           permit_root)
-        Config.new(bind_address(flags.bind || file.bind, ipv6), flags.port || file.port || Constants::DEFAULT_PORT,
+        Config.new(bind_address(flags.bind, file, ipv6), flags.port || file.port || Constants::DEFAULT_PORT,
           host_key_path: flags.host_key || file.host_key || HostKey.default_path, ipv6: ipv6, access: access)
       end
 
@@ -147,12 +152,17 @@ module AgeSh
         names
       end
 
-      private def self.bind_address(bind : String?, ipv6 : Bool) : String
+      # A bind address that fails the rule is a command-line error when a flag
+      # gave it, and a config error, naming the file and key, when the file did.
+      private def self.bind_address(flag : String?, file : ConfigFile::Settings, ipv6 : Bool) : String
+        bind = flag || file.bind
         return ipv6 ? "::" : "0.0.0.0" unless bind
 
         # Only an IPv6 address holds a colon: not an IPv4 one, not a host name.
         if !ipv6 && bind.includes?(':')
-          raise UsageError.new("#{bind} is an IPv6 address: pass --ipv6 (or set ipv6 = true in the config file) to listen on it")
+          hint = "#{bind} is an IPv6 address: pass --ipv6 (or set ipv6 = true in the config file) to listen on it"
+          raise UsageError.new(hint) if flag
+          raise ConfigError.new("#{file.locate("bind")}: #{hint}")
         end
         bind
       end
