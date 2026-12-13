@@ -11,7 +11,8 @@
 # the same setting. A list option (--allow-users and the like) replaces the
 # file's list, it does not add to it. --ipv6 and --no-root-login can only turn
 # a setting on: a file that sets ipv6 = true or root_login = false cannot be
-# undone from the command line.
+# undone from the command line. Each override of a value set here is logged as
+# a warning at startup and by --check-config.
 #
 # The server refuses to start on an unknown key (a typo such as deny_user would
 # otherwise leave a login allowed), a value of the wrong type, or an invalid
