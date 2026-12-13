@@ -1,0 +1,15 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: agesh
+Upstream-Contact: Dirless <info@dirless.com>
+Source: https://github.com/dirless/agesh
+
+Files: *
+Copyright: 2026 Dirless
+License: Apache-2.0
+
+License: Apache-2.0
+ Licensed under the Apache License, Version 2.0. On Debian systems the full
+ text is in /usr/share/common-licenses/Apache-2.0.
+
+Comment: The binaries are statically linked against the Crystal runtime
+ (Apache-2.0), musl libc (MIT) and the libraries the build image carries.

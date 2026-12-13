@@ -58,3 +58,17 @@ jobs:
           crystal: ${{ matrix.crystal }}
       - run: shards install
       - run: crystal spec
+
+  # Builds the .deb from the static binaries, as the release does, and installs
+  # it on the runner (which runs systemd): service, host key, a real login,
+  # upgrade, remove and purge.
+  deb:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: sudo apt-get update && sudo apt-get install -y just lintian shellcheck
+      - run: shellcheck packaging/deb/*.sh packaging/deb/postinst packaging/deb/prerm packaging/deb/postrm
+      - run: just build-static-with-docker
+      - run: packaging/deb/build.sh amd64 bin .
+      - run: lintian --fail-on error,warning agesh_*.deb
+      - run: sudo packaging/deb/test-install.sh agesh_*.deb bin
