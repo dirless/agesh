@@ -46,6 +46,15 @@ describe AgeSh::Crypto::PQKey do
     assert_raises(AgeSh::Error) { PQ.parse_secret(Age::Bech32.encode("other-", Random::Secure.random_bytes(32)).upcase) }
   end
 
+  it "refuses a payload one byte off the exact size under the right HRP" do
+    [1215, 1217].each do |size|
+      assert_raises(AgeSh::Error) { PQ.parse_public(Age::Bech32.encode(PQ::PUBLIC_HRP, Random::Secure.random_bytes(size))) }
+    end
+    [31, 33].each do |size|
+      assert_raises(AgeSh::Error) { PQ.parse_secret(Age::Bech32.encode("age-secret-key-pq-", Random::Secure.random_bytes(size)).upcase) }
+    end
+  end
+
   it "refuses over-long strings before decoding" do
     err = assert_raises(AgeSh::Error) { PQ.parse_public("age1pq1" + "q" * 3000) }
     assert_match(/too long/, err.message.to_s)

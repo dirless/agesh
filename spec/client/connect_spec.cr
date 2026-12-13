@@ -280,6 +280,33 @@ describe AgeSh::Client::Connect do
       end
     end
 
+    it "refuses pins of the wrong HRP, one byte off the exact size or oversized" do
+      host_key = connection_host_key
+      pq = AgeSh::Crypto::PQKey::PUBLIC_HRP
+      pins = [
+        Age::Bech32.encode("agex", Bytes.new(1216, 1_u8)),
+        Age::Bech32.encode(pq, Bytes.new(1215, 1_u8)),
+        Age::Bech32.encode(pq, Bytes.new(1217, 1_u8)),
+        "age1pq1" + "q" * 3000,
+      ]
+
+      pins.each do |pin|
+        with_connection_known_hosts do |path|
+          File.write(path, "example.com:2202 #{pin}\n")
+          File.chmod(path, 0o600)
+          known_hosts = AgeSh::Client::KnownHosts.new(path)
+
+          with_connection(host_key) do |io, _results|
+            error = assert_raises(AgeSh::Error) do
+              AgeSh::Client::Connect.establish(io, "example.com", 2202, known_hosts, IO::Memory.new)
+            end
+            assert_includes error.message.to_s, "not a post-quantum host key"
+          end
+          assert_equal "example.com:2202 #{pin}\n", File.read(path)
+        end
+      end
+    end
+
     it "stores and finds the full 1959 character key" do
       host_key = connection_host_key
 

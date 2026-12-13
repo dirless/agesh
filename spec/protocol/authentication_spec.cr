@@ -181,7 +181,87 @@ private def run_client_against(identity : AgeSh::Client::Identity, &build : AgeS
   {error, result}
 end
 
+# Runs the real server against a client that sends a valid request and then
+# `response` instead of a proof. Returns what the server raised, if anything.
+private def run_server_against(identity : AgeSh::Client::Identity, response : Bytes) : Exception?
+  left, right = UNIXSocket.pair
+  client_io = DuplexIO.new(left, left)
+  key = Random::Secure.random_bytes(32)
+  client = AuthFlow.client_transport(key)
+  transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+  done = Channel(Exception?).new(1)
+  spawn do
+    AgeSh::Authentication.server(
+      AuthFlow.server_transport(key), DuplexIO.new(right, right), transcript,
+      AuthFlow.fixed_resolver("/nonexistent"))
+    done.send(nil)
+  rescue ex
+    done.send(ex)
+  end
+  request = AgeSh::Messages.write_auth_request("testuser", identity.public_key)
+  AgeSh::Framer.write_frame(client_io, client.send_frame(AgeSh::Constants::TAG_DATA, request))
+  AgeSh::Framer.read_message(client_io) # the challenge
+  AgeSh::Framer.write_frame(client_io, client.send_frame(AgeSh::Constants::TAG_DATA, response))
+  done.receive
+ensure
+  left.try(&.close) rescue nil
+  right.try(&.close) rescue nil
+end
+
+# Runs the real client against a server that answers correctly up to the
+# challenge and then sends `result` as the auth result. Returns the client's
+# outcome.
+private def run_client_with_result(identity : AgeSh::Client::Identity, result : Bytes) : Exception?
+  left, right = UNIXSocket.pair
+  server_io = DuplexIO.new(right, right)
+  key = Random::Secure.random_bytes(32)
+  server = AuthFlow.server_transport(key)
+  transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+  spawn do
+    AgeSh::Framer.read_message(server_io)
+    message, _ = seal_challenge(identity, challenge_plaintext(Random::Secure.random_bytes(32), transcript))
+    AgeSh::Framer.write_frame(server_io, server.send_frame(AgeSh::Constants::TAG_DATA, message))
+    AgeSh::Framer.read_message(server_io)
+    AgeSh::Framer.write_frame(server_io, server.send_frame(AgeSh::Constants::TAG_DATA, result))
+  rescue
+    nil
+  end
+  begin
+    AgeSh::Authentication.client(
+      AuthFlow.client_transport(key), DuplexIO.new(left, left), transcript, "testuser", identity)
+    nil
+  rescue ex
+    ex
+  end
+ensure
+  left.try(&.close) rescue nil
+  right.try(&.close) rescue nil
+end
+
 describe AgeSh::Authentication do
+  it "refuses an auth response of the wrong size or type with AgeSh::Error" do
+    identity = spec_identity
+    proof = Random::Secure.random_bytes(32)
+    wrong_type = AgeSh::Messages.write_auth_response(proof)
+    wrong_type[0] = AgeSh::Constants::MSG_AUTH_RESULT
+    [Bytes.new(1, AgeSh::Constants::MSG_AUTH_RESPONSE), AgeSh::Messages.write_auth_response(proof)[0, 32],
+     AgeSh::Messages.write_auth_response(proof) + Bytes.new(1), wrong_type].each do |response|
+      assert_instance_of AgeSh::Error, run_server_against(identity, response)
+    end
+  end
+
+  it "refuses an auth result of the wrong size or type with AgeSh::Error" do
+    identity = spec_identity
+    confirmation = Random::Secure.random_bytes(32)
+    ok = AgeSh::Messages.write_auth_result(true, confirmation: confirmation)
+    wrong_type = ok.dup
+    wrong_type[0] = AgeSh::Constants::MSG_AUTH_RESPONSE
+    [Bytes.new(1, AgeSh::Constants::MSG_AUTH_RESULT), ok[0, 33], ok + Bytes.new(1), wrong_type,
+     Bytes.new(2 + 300, 0x41_u8).tap { |b| b[0] = AgeSh::Constants::MSG_AUTH_RESULT; b[1] = 1_u8 }].each do |result|
+      assert_instance_of AgeSh::Error, run_client_with_result(identity, result)
+    end
+  end
+
   it "never puts the challenge on the wire in the clear" do
     identity = spec_identity
     challenge = Random::Secure.random_bytes(AgeSh::Constants::CHALLENGE_SIZE)
@@ -425,6 +505,13 @@ describe AgeSh::Authentication do
         assert_includes seen.error, "Invalid public key from testuser", name
       end
     end
+  end
+
+  it "refuses a 1217-byte key, whose string is over the cap, as a malformed request" do
+    seen = AuthFlow.attempt(Age::Bech32.encode(AgeSh::Crypto::PQKey::PUBLIC_HRP, Bytes.new(1217, 7_u8)), nil)
+    assert_nil seen.challenge_size
+    assert_equal({false, "Malformed authentication request"}, seen.result)
+    assert_equal 0, seen.lookups
   end
 
   it "refuses an oversized key as a malformed request" do

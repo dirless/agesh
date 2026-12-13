@@ -129,6 +129,23 @@ describe AgeSh::Server::HostKey do
     end
   end
 
+  it "refuses a host key under the wrong HRP, of the wrong length or oversized" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "host_key")
+      lines = [
+        Age::Bech32.encode("age-secret-key-pq-x", Random::Secure.random_bytes(32)).upcase,
+        Age::Bech32.encode("age-secret-key-pq-", Random::Secure.random_bytes(31)).upcase,
+        Age::Bech32.encode("age-secret-key-pq-", Random::Secure.random_bytes(33)).upcase,
+        "AGE-SECRET-KEY-PQ-1#{"Q" * 3000}",
+      ]
+      lines.each do |line|
+        File.write(path, "#{line}\n", perm: 0o600)
+        error = assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.load(path) }
+        assert_includes error.message.to_s, "invalid host key"
+      end
+    end
+  end
+
   # A host key readable by another local user can be copied and used to
   # impersonate the server, so an old 0644 key is tightened instead of used.
   it "tightens an existing host key readable by other users to 0600" do
