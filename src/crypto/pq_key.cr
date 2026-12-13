@@ -1,0 +1,125 @@
+require "base64"
+
+module AgeSh
+  module Crypto
+    # Post-quantum identity keys: the ML-KEM-768 + X25519 hybrid (X-Wing), in the
+    # same `age1pq1...` / `AGE-SECRET-KEY-PQ-1...` encodings that age uses.
+    # Classical X25519 age keys are refused with an explicit message.
+    module PQKey
+      PUBLIC_HRP         = "age1pq"
+      SECRET_HRP         = "age-secret-key-pq-"
+      SECRET_PREFIX      = "AGE-SECRET-KEY-PQ-"
+      PUBLIC_KEY_SIZE    = 1216
+      SECRET_KEY_SIZE    =   32
+      CIPHERTEXT_SIZE    = 1120
+      SHARED_SECRET_SIZE =   32
+      # HRP (6) + "1" + 1946 data characters + 6 checksum characters.
+      MAX_PUBLIC_KEY_CHARS = 1959
+      # HRP (18) + "1" + 52 data characters + 6 checksum characters.
+      MAX_SECRET_KEY_CHARS = 77
+
+      REJECTED = "X-Wing key exchange rejected"
+
+      # Returns `{secret_key_string, public_key_string}` for a fresh identity.
+      def self.generate : {String, String}
+        seed = Random::Secure.random_bytes(SECRET_KEY_SIZE)
+        begin
+          secret = Age::Bech32.encode(SECRET_HRP, seed).upcase
+          public = public_key_string(Age::HPKE::XWingSuite.public_key(seed))
+          {secret, public}
+        rescue Age::Error
+          raise AgeSh::Error.new("Key generation failed")
+        ensure
+          Age::Secure.zeroize(seed)
+        end
+      end
+
+      # Parses an `age1pq1...` public key into its 1216 raw bytes.
+      def self.parse_public(text : String) : Bytes
+        text = text.strip
+        if text.size > MAX_PUBLIC_KEY_CHARS
+          raise AgeSh::Error.new("Public key is too long (an age1pq key is #{MAX_PUBLIC_KEY_CHARS} characters)")
+        end
+        hrp, bytes = begin
+          Age::Bech32.decode(text, max_length: nil)
+        rescue ex : Age::Error
+          raise AgeSh::Error.new("Invalid public key: #{ex.message}")
+        end
+        if hrp == "age"
+          raise AgeSh::Error.new("Classical X25519 age keys are not supported; an age1pq (post-quantum) public key is required")
+        end
+        raise AgeSh::Error.new("Invalid public key: expected an #{PUBLIC_HRP} key") unless hrp == PUBLIC_HRP
+        raise AgeSh::Error.new("Invalid public key: wrong length") unless bytes.size == PUBLIC_KEY_SIZE
+        bytes
+      end
+
+      # Parses an `AGE-SECRET-KEY-PQ-1...` secret key into its 32-byte seed.
+      # The key text never appears in an error message.
+      def self.parse_secret(text : String) : Bytes
+        text = text.strip.upcase
+        if text.size > MAX_SECRET_KEY_CHARS
+          raise AgeSh::Error.new("Invalid secret key: too long")
+        end
+        hrp, bytes = begin
+          Age::Bech32.decode(text, max_length: nil)
+        rescue Age::Error
+          # The decoder's message can quote a character of the input, and the
+          # input is a secret, so it is not passed on.
+          raise AgeSh::Error.new("Invalid secret key: not a valid bech32 string")
+        end
+        if hrp == "age-secret-key-"
+          Age::Secure.zeroize(bytes)
+          raise AgeSh::Error.new("Classical X25519 age keys are not supported; an AGE-SECRET-KEY-PQ key is required")
+        end
+        unless hrp == SECRET_HRP && bytes.size == SECRET_KEY_SIZE
+          Age::Secure.zeroize(bytes)
+          raise AgeSh::Error.new("Invalid secret key: expected an #{SECRET_PREFIX}1... key")
+        end
+        bytes
+      end
+
+      def self.public_key_string(bytes : Bytes) : String
+        raise AgeSh::Error.new("Invalid public key: wrong length") unless bytes.size == PUBLIC_KEY_SIZE
+        Age::Bech32.encode(PUBLIC_HRP, bytes)
+      rescue ex : Age::Error
+        raise AgeSh::Error.new("Invalid public key: #{ex.message}")
+      end
+
+      def self.public_from_secret(seed : Bytes) : Bytes
+        raise AgeSh::Error.new("Invalid secret key: wrong length") unless seed.size == SECRET_KEY_SIZE
+        Age::HPKE::XWingSuite.public_key(seed)
+      rescue ex : Age::Error
+        raise AgeSh::Error.new("Invalid secret key: #{ex.message}")
+      end
+
+      # Short display fingerprint ("SHA256:" and unpadded base64, like OpenSSH).
+      # For display only: it must never be compared to make a trust decision.
+      def self.fingerprint(public_bytes : Bytes) : String
+        digest = Age::SHA256.digest(public_bytes)
+        "SHA256:" + Base64.strict_encode(digest).rstrip('=')
+      end
+
+      # Returns `{shared_secret, ciphertext}`. Every failure gives the same error.
+      def self.encap(recipient : Bytes) : {Bytes, Bytes}
+        raise AgeSh::Error.new(REJECTED) unless recipient.size == PUBLIC_KEY_SIZE
+        Age::HPKE::XWingSuite.encap(recipient)
+      rescue Age::Error
+        raise AgeSh::Error.new(REJECTED)
+      end
+
+      def self.decap(key : Age::HPKE::XWingSuite::PrivateKey, ciphertext : Bytes) : Bytes
+        raise AgeSh::Error.new(REJECTED) unless ciphertext.size == CIPHERTEXT_SIZE
+        key.decap(ciphertext)
+      rescue Age::Error
+        raise AgeSh::Error.new(REJECTED)
+      end
+
+      def self.expand(seed : Bytes) : Age::HPKE::XWingSuite::PrivateKey
+        raise AgeSh::Error.new("Invalid secret key: wrong length") unless seed.size == SECRET_KEY_SIZE
+        Age::HPKE::XWingSuite::PrivateKey.new(seed)
+      rescue ex : Age::Error
+        raise AgeSh::Error.new("Invalid secret key: #{ex.message}")
+      end
+    end
+  end
+end
