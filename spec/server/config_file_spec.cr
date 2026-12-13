@@ -140,6 +140,32 @@ describe AgeSh::Server::ConfigFile do
       end
     end
 
+    it "notes each flag that overrides a different value from the file" do
+      contents = %(bind = "10.0.0.1"\nport = 2300\nhost_key = "/tmp/file_key"\nipv6 = false\n) +
+                 %(root_login = true\nallow_users = ["alice"]\ndeny_groups = ["staff"]\n)
+      with_config(contents) do |path|
+        command = parse_command("-c", path, "-b", "127.0.0.1", "-p", "2400", "-k", "/tmp/flag_key",
+          "--ipv6", "--no-root-login", "--allow-users", "bob,carol")
+        assert_equal [
+          %(--bind 127.0.0.1 overrides bind = "10.0.0.1" from #{path}),
+          %(--port 2400 overrides port = 2300 from #{path}),
+          %(--host-key /tmp/flag_key overrides host_key = "/tmp/file_key" from #{path}),
+          %(--ipv6 overrides ipv6 = false from #{path}),
+          %(--no-root-login overrides root_login = true from #{path}),
+          %(--allow-users bob,carol overrides allow_users = ["alice"] from #{path}),
+        ], command.overrides
+      end
+    end
+
+    it "notes nothing when a flag repeats the file's value or the file leaves the key out" do
+      with_config(%(port = 2300\nipv6 = true\nroot_login = false\nallow_users = ["alice"]\n)) do |path|
+        command = parse_command("-c", path, "-p", "2300", "--ipv6", "--no-root-login",
+          "--allow-users", "alice", "-b", "127.0.0.1", "--deny-users", "mallory")
+        assert_empty command.overrides
+      end
+      assert_empty parse_command("-p", "2400").overrides
+    end
+
     it "lets a bare-- bind address override the file's" do
       with_config(%(bind = "10.0.0.1"\n)) do |path|
         assert_equal "-weird", AgeSh::Server::ArgParser.parse(["-c", path, "--", "-weird"]).bind_address

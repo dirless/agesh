@@ -3,9 +3,11 @@ module AgeSh
     # The server command line, kept out of the entry point so its rules are
     # testable. `--version` and `--help` are the entry point's.
     module ArgParser
-      # What the command line asks for: the settings to serve with, and whether
-      # to only check them (`-t`).
-      record Command, config : Config, check_only : Bool
+      # What the command line asks for: the settings to serve with, whether to
+      # only check them (`-t`), and a note for each setting where a flag
+      # overrode a different value from the config file, for the entry point
+      # to log so the override is not silent.
+      record Command, config : Config, check_only : Bool, overrides : Array(String) = [] of String
 
       def self.parse(args : Array(String)) : Config
         parse_command(args).config
@@ -40,8 +42,10 @@ module AgeSh
           flags.bind = positionals[0]
         end
 
-        file = (path = flags.config_path) ? ConfigFile.load(path) : ConfigFile::Settings.new
-        Command.new(merge(flags, file), flags.check_only?)
+        path = flags.config_path
+        file = path ? ConfigFile.load(path) : ConfigFile::Settings.new
+        overrides = path ? overrides(flags, file, path) : [] of String
+        Command.new(merge(flags, file), flags.check_only?, overrides)
       end
 
       private VALUE_OPTIONS = {"-b", "--bind", "-p", "--port", "-k", "--host-key", "-c", "--config",
@@ -57,6 +61,11 @@ module AgeSh
         property? check_only = false
         property? permit_root = true
         @lists = {} of String => Array(String)
+
+        # The list the flag gave, or nil when the flag was not given.
+        def flag_list(option : String) : Array(String)?
+          @lists[option]?
+        end
 
         # The list the flag gave, which replaces the file's, or else the file's.
         def list(option : String, from_file : Array(String)?) : Array(String)
@@ -85,6 +94,37 @@ module AgeSh
             raise UsageError.new("Unknown option: #{option}")
           end
         end
+      end
+
+      # One line per setting where a flag replaced a different value the file
+      # set. A flag that repeats the file's value is not an override.
+      private def self.overrides(flags : Flags, file : ConfigFile::Settings, path : String) : Array(String)
+        override_candidates(flags, file).compact_map do |flag, key, given, from_file|
+          next unless given && from_file && given != from_file
+          "#{flag} overrides #{key} = #{from_file} from #{path}"
+        end
+      end
+
+      # For each setting: the flag as written, the file's key, and both values
+      # rendered the way the file writes them (nil where that side is unset).
+      private def self.override_candidates(flags : Flags, file : ConfigFile::Settings)
+        candidates = [
+          {"--bind #{flags.bind}", "bind", flags.bind.try(&.inspect), file.bind.try(&.inspect)},
+          {"--port #{flags.port}", "port", flags.port.try(&.to_s), file.port.try(&.to_s)},
+          {"--host-key #{flags.host_key}", "host_key", flags.host_key.try(&.inspect), file.host_key.try(&.inspect)},
+          {"--ipv6", "ipv6", flags.ipv6? ? "true" : nil, file.ipv6.try(&.to_s)},
+          {"--no-root-login", "root_login", flags.permit_root? ? nil : "false", file.root_login.try(&.to_s)},
+        ]
+        {
+          {"--allow-users", "allow_users", file.allow_users},
+          {"--allow-groups", "allow_groups", file.allow_groups},
+          {"--deny-users", "deny_users", file.deny_users},
+          {"--deny-groups", "deny_groups", file.deny_groups},
+        }.each do |option, key, from_file|
+          given = flags.flag_list(option)
+          candidates << {"#{option} #{given.try(&.join(','))}", key, given.try(&.inspect), from_file.try(&.inspect)}
+        end
+        candidates
       end
 
       private def self.merge(flags : Flags, file : ConfigFile::Settings) : Config
