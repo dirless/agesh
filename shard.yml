@@ -1,7 +1,7 @@
 name: agesh
 version: 0.6.2
 
-description: AGE-encrypted terminal access client/server
+description: Post-quantum AGE-encrypted terminal access client/server
 
 authors:
   - "Dirless <info@dirless.com>"
