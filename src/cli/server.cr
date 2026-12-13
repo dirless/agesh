@@ -26,6 +26,9 @@ module AgeSh
         LibC.exit(1)
       end
       config = command.config
+      # A flag that overrides the config file is allowed, but said aloud, so a
+      # file edit that seems to have no effect is explained in the log.
+      command.overrides.each { |line| Logger.warn(line) }
 
       if command.check_only
         puts "agesh-server: configuration is valid"
@@ -94,7 +97,8 @@ module AgeSh
           agesh-server.toml.example. A command-line option overrides the file's
           value for the same setting, and a list option replaces the file's
           list rather than adding to it. --ipv6 and --no-root-login can only
-          turn a setting on. An unknown key, a value of the wrong type or an
+          turn a setting on. Each override of a value the file sets is logged
+          as a warning. An unknown key, a value of the wrong type or an
           invalid value is an error, and so is a file that is a link, is not
           owned by root or the server's user, is writable by group or others,
           is in a directory that is, or is over 64 KiB. Without -c no file is
