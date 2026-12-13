@@ -4,11 +4,9 @@ module AgeSh
   module Crypto
     # Wraps and unwraps the authentication challenge using the X25519 + HKDF +
     # ChaCha20-Poly1305 construction of AGE file encryption, but with an HKDF
-    # info label chosen by the caller (Constants::AUTH_WRAP_INFO or
-    # HOST_WRAP_INFO), never Age::X25519_INFO. An age file stanza made for the
-    # same identity therefore does not open as a challenge, and a client
-    # challenge does not open as a host challenge. There is deliberately no
-    # default label.
+    # info label chosen by the caller (Constants::AUTH_WRAP_INFO), never
+    # Age::X25519_INFO. An age file stanza made for the same identity therefore
+    # does not open as a challenge. There is deliberately no default label.
     #
     # This proves that the client holds the private key corresponding to the
     # public key in authorized_keys, without exposing the secret key.

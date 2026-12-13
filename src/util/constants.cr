@@ -1,7 +1,7 @@
 module AgeSh
   module Constants
     VERSION          = "0.6.2"
-    PROTOCOL_VERSION = 8_u8
+    PROTOCOL_VERSION = 9_u8
     DEFAULT_PORT     = 2202
 
     # Message types
@@ -36,36 +36,27 @@ module AgeSh
     MAX_PAYLOAD_SIZE = MAX_RECORD_SIZE - RECORD_OVERHEAD
     CHALLENGE_SIZE   = 32
 
-    # Handshake sizes. The client nonce makes each host key challenge fresh, and
-    # the host material binds that challenge to both ephemeral keys and the host
-    # key, so a proof cannot be relayed onto another handshake.
-    KEY_SIZE           = 32
-    NONCE_SIZE         = 32
-    HOST_MATERIAL_SIZE = NONCE_SIZE + KEY_SIZE * 3
+    # The client nonce makes each host key challenge fresh; H1 binds it to the
+    # ephemeral exchange and the host key, so a proof cannot be relayed onto
+    # another handshake.
+    NONCE_SIZE = 32
+
+    # An X25519 public key, as the classical authentication still sends it.
+    KEY_SIZE = 32
 
     # HKDF info strings
-    TRANSPORT_INFO = "age-terminal.org/v1/transport"
-    SEND_INFO      = "age-terminal.org/v1/send"
-    RECV_INFO      = "age-terminal.org/v1/recv"
+    SEND_INFO = "age-terminal.org/v1/send"
+    RECV_INFO = "age-terminal.org/v1/recv"
 
     # Domain separation prefixes for everything hashed or MACed by the
     # handshake and the authentication phase.
-    TRANSCRIPT_INFO    = "age-terminal.org/v6/transcript"
-    AUTH_PROOF_INFO    = "age-terminal.org/v6/auth-proof"
-    AUTH_CONFIRM_INFO  = "age-terminal.org/v6/auth-confirm"
-    CONFIRM_KEY_INFO   = "age-terminal.org/v6/confirm-key"
-    HOST_MATERIAL_INFO = "age-terminal.org/v6/host-key-challenge"
-    HOST_PROOF_INFO    = "age-terminal.org/v6/host-proof"
+    AUTH_PROOF_INFO   = "age-terminal.org/v6/auth-proof"
+    AUTH_CONFIRM_INFO = "age-terminal.org/v6/auth-confirm"
+    CONFIRM_KEY_INFO  = "age-terminal.org/v6/confirm-key"
 
-    # HKDF info labels of the two challenge wraps. They differ from each other
-    # and from the age file label, so neither wrap opens as the other or as an
-    # age file stanza.
+    # HKDF info label of the classical auth challenge wrap. It differs from the
+    # age file label, so the wrap does not open as an age file stanza.
     AUTH_WRAP_INFO = "age-terminal.org/v8/auth-wrap"
-    HOST_WRAP_INFO = "age-terminal.org/v8/host-wrap"
-
-    # Protocol version 9 (post-quantum only). The next step folds this into
-    # PROTOCOL_VERSION.
-    PROTOCOL_VERSION_V9 = 9_u8
 
     # Every v9 label lives in one namespace, distinct from each other and from
     # age's "age-encryption.org/..." labels.

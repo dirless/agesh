@@ -9,10 +9,7 @@ end
 
 # A host key in memory, so the session spec never reads or writes ~/.age.
 private def e2e_host_key : AgeSh::Server::HostKey::Key
-  keypair = Age.keygen
-  _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
-  _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-  AgeSh::Server::HostKey::Key.new(keypair.public_key.value, public_bytes, secret_bytes)
+  spec_host_key
 end
 
 # The account the spec runs as: the session is spawned for it, so its ids match
@@ -81,9 +78,7 @@ private def with_e2e_session(command : Array(String)?, shell : String? = nil, &b
 
     begin
       result = AgeSh::Handshake.client(socket, host_key.public_bytes)
-      transcript = AgeSh::Crypto::Transcript.digest(
-        result.client_pub, result.server_pub, result.host_pub, result.nonce
-      )
+      transcript = result.transcript
       AgeSh::Authentication.client(
         result.transport, socket, transcript, username,
         keypair.public_key.value, secret_bytes, public_bytes

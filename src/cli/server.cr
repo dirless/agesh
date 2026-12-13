@@ -34,6 +34,7 @@ module AgeSh
         STDERR.puts "Error: #{ex.message}"
         LibC.exit(1)
       end
+      Logger.info("Host key fingerprint: #{host_key.fingerprint}")
       Logger.info("Host key: #{host_key.public_key}")
 
       server = begin
@@ -78,9 +79,9 @@ module AgeSh
           Users place AGE public keys in ~/.age/authorized_keys
           One age1... key per line, # comments supported
 
-          The host key is generated on first start. Clients pin its public
-          half in ~/.age/known_hosts and refuse a server that presents a
-          different one.
+          The host key is a post-quantum (X-Wing) key, generated on first
+          start. Clients pin its public half in ~/.age/known_hosts and refuse
+          a server that presents a different one.
 
           Connection limits count a source by its IPv4 address or IPv6 /64.
           A source whose connection ends without authenticating is refused

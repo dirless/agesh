@@ -20,13 +20,18 @@ describe AgeSh::Server::HostKey do
       assert File.exists?(path)
       # The secret must not be readable by anyone else from the moment it exists.
       assert_equal 0o600, File.info(path).permissions.value & 0o777
-      assert_equal AgeSh::Constants::KEY_SIZE, generated.public_bytes.size
-      assert_equal AgeSh::Constants::KEY_SIZE, generated.secret_bytes.size
+      assert_equal AgeSh::Crypto::PQKey::PUBLIC_KEY_SIZE, generated.public_bytes.size
+      assert_equal 1959, generated.public_key.size
+      assert generated.public_key.starts_with?("age1pq1")
+      assert_equal AgeSh::Crypto::PQKey.fingerprint(generated.public_bytes), generated.fingerprint
+      assert File.read(path).starts_with?("AGE-SECRET-KEY-PQ-1")
 
       reloaded = AgeSh::Server::HostKey.load(path)
       assert_equal generated.public_key, reloaded.public_key
       assert_equal generated.public_bytes, reloaded.public_bytes
-      assert_equal generated.secret_bytes, reloaded.secret_bytes
+      assert_equal generated.fingerprint, reloaded.fingerprint
+      # The cached private key is the one that matches the public half.
+      assert_equal generated.public_bytes, reloaded.private_key.public_key
 
       # A stable key is what pinning relies on: a restart must not change it.
       assert_equal generated.public_key, AgeSh::Server::HostKey.load_or_generate(path).public_key
@@ -61,7 +66,66 @@ describe AgeSh::Server::HostKey do
       error = assert_raises(AgeSh::Error) do
         AgeSh::Server::HostKey.load(path)
       end
-      assert_includes error.message.to_s, "no AGE secret key"
+      assert_includes error.message.to_s, "no AGE post-quantum secret key"
+    end
+  end
+
+  it "refuses a classical host key file with a clear message" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "host_key")
+      File.write(path, "#{Age.keygen.secret_key.value}\n", perm: 0o600)
+
+      error = assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.load(path) }
+      assert_includes error.message.to_s, "classical"
+      assert_includes error.message.to_s, "no longer supported"
+      assert_includes error.message.to_s, "Remove the file"
+      # The server must not replace it behind the admin's back.
+      assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.load_or_generate(path) }
+    end
+  end
+
+  it "does not let a classical line hide a post-quantum line" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "host_key")
+      secret, public = AgeSh::Crypto::PQKey.generate
+      File.write(path, "#{Age.keygen.secret_key.value}\n#{secret}\n", perm: 0o600)
+
+      assert_equal public, AgeSh::Server::HostKey.load(path).public_key
+    end
+  end
+
+  it "loads an age-keygen style file with comment lines" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "host_key")
+      secret, public = AgeSh::Crypto::PQKey.generate
+      File.write(path, "# created: 2026-01-01T00:00:00Z\n# public key: #{public}\n#{secret}\n", perm: 0o600)
+
+      key = AgeSh::Server::HostKey.load(path)
+      assert_equal public, key.public_key
+      assert_equal public, AgeSh::Crypto::PQKey.public_key_string(key.private_key.public_key)
+    end
+  end
+
+  it "ignores a commented-out classical key" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "host_key")
+      secret, public = AgeSh::Crypto::PQKey.generate
+      File.write(path, "# #{Age.keygen.secret_key.value}\n#{secret}\n", perm: 0o600)
+
+      assert_equal public, AgeSh::Server::HostKey.load(path).public_key
+    end
+  end
+
+  it "refuses a corrupt post-quantum key without quoting it" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "host_key")
+      secret, _ = AgeSh::Crypto::PQKey.generate
+      corrupt = secret[0...-1] + (secret[-1] == 'Q' ? "P" : "Q")
+      File.write(path, "#{corrupt}\n", perm: 0o600)
+
+      error = assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.load(path) }
+      assert_includes error.message.to_s, "invalid host key"
+      refute_includes error.message.to_s, secret[18, 20]
     end
   end
 

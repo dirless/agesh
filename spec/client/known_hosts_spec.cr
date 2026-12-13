@@ -30,6 +30,24 @@ describe AgeSh::Client::KnownHosts do
     end
   end
 
+  it "records and finds a full 1959 character post-quantum public key" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      key = spec_host_key.public_key
+      assert_equal 1959, key.size
+      known.record("example.com", 2202, key)
+      known.record("other.example", 2202, key)
+
+      assert_equal key, known.lookup("example.com", 2202)
+      assert_equal key, known.lookup("other.example", 2202)
+      assert_equal "example.com:2202 #{key}\nother.example:2202 #{key}\n", File.read(path)
+
+      # The same key again is a no-op; a different one is refused.
+      known.record("example.com", 2202, key)
+      assert_raises(AgeSh::Error) { known.record("example.com", 2202, spec_host_key.public_key) }
+    end
+  end
+
   it "keeps hosts and ports apart" do
     with_known_hosts do |path|
       known = AgeSh::Client::KnownHosts.new(path)

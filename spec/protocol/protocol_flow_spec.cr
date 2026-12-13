@@ -42,10 +42,7 @@ module ProtocolFlow
 
   # A host key in memory, so a handshake test does not write to the real home.
   def host_key : AgeSh::Server::HostKey::Key
-    keypair = Age.keygen
-    _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
-    _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-    AgeSh::Server::HostKey::Key.new(keypair.public_key.value, public_bytes, secret_bytes)
+    spec_host_key
   end
 
   def in_fiber(channel : Channel(Side(T)), &block : -> T) : Nil forall T
@@ -92,20 +89,12 @@ describe "protocol flow" do
     client_result = AgeSh::Handshake.client(client_io, nil)
     server_result = ProtocolFlow.unwrap(server_side.receive)
 
-    assert_equal client_result.client_pub, server_result.client_pub
-    assert_equal client_result.server_pub, server_result.server_pub
-    assert_equal client_result.nonce, server_result.nonce
     assert_equal host_key.public_bytes, client_result.host_pub
     # No pin was supplied, so this is a first contact.
     refute client_result.host_key_known?
 
-    client_transcript = AgeSh::Crypto::Transcript.digest(
-      client_result.client_pub, client_result.server_pub, client_result.host_pub, client_result.nonce
-    )
-    server_transcript = AgeSh::Crypto::Transcript.digest(
-      server_result.client_pub, server_result.server_pub, host_key.public_bytes, server_result.nonce
-    )
-    assert_equal client_transcript, server_transcript
+    assert_equal 32, client_result.transcript.size
+    assert_equal client_result.transcript, server_result.transcript
 
     frame = client_result.transport.send_frame(AgeSh::Constants::TAG_DATA, "hello over the transport".to_slice)
     AgeSh::Framer.write_frame(client_io, frame)
@@ -147,7 +136,12 @@ describe "protocol flow" do
       error = assert_raises(AgeSh::Error) do
         AgeSh::Handshake.client(client_io, impostor_key.public_bytes)
       end
-      assert_includes error.message.to_s, "Host key mismatch"
+      message = error.message.to_s
+      assert_includes message, "Host key mismatch"
+      assert_includes message, impostor_key.fingerprint
+      assert_includes message, host_key.fingerprint
+      refute_includes message, host_key.public_key
+      refute_includes message, impostor_key.public_key
 
       # The client hung up before challenging the host key, so release the
       # server's pending read before waiting on it.
@@ -159,13 +153,13 @@ describe "protocol flow" do
     end
   end
 
-  it "refuses a server that cannot unwrap the challenge" do
+  it "refuses a server that cannot open the challenge" do
     ProtocolFlow.with_pair do |client_io, server_io, _left, right|
       real_key = ProtocolFlow.host_key
       # Announces one public key but holds another secret: exactly what an
       # impostor that only knows a public key can do.
       liar = AgeSh::Server::HostKey::Key.new(
-        real_key.public_key, real_key.public_bytes, ProtocolFlow.host_key.secret_bytes)
+        real_key.public_key, real_key.public_bytes, ProtocolFlow.host_key.private_key)
       server_side = Channel(ProtocolFlow::Side(AgeSh::Handshake::ServerResult)).new(1)
       spawn do
         server_side.send(ProtocolFlow::Side(AgeSh::Handshake::ServerResult).new(
@@ -182,8 +176,8 @@ describe "protocol flow" do
       end
 
       server_error = server_side.receive.error
-      flunk "expected the server to fail the unwrap" unless server_error
-      assert_includes server_error.message.to_s, "could not be unwrapped"
+      flunk "expected the server to fail to open it" unless server_error
+      assert_includes server_error.message.to_s, "could not be opened"
     end
   end
 
@@ -279,13 +273,8 @@ describe "protocol flow" do
     # The MITM regression: a relay running two handshakes ends up with two
     # different transcripts, and the client refuses to prove anything for one
     # the server did not take part in.
-    host_pub = Random::Secure.random_bytes(32)
-    server_transcript = AgeSh::Crypto::Transcript.digest(
-      Random::Secure.random_bytes(32), Random::Secure.random_bytes(32), host_pub, Random::Secure.random_bytes(32)
-    )
-    client_transcript = AgeSh::Crypto::Transcript.digest(
-      Random::Secure.random_bytes(32), Random::Secure.random_bytes(32), host_pub, Random::Secure.random_bytes(32)
-    )
+    server_transcript = Random::Secure.random_bytes(32)
+    client_transcript = Random::Secure.random_bytes(32)
     refute_equal client_transcript, server_transcript
 
     begin

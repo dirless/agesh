@@ -4,10 +4,7 @@ require "../support/minitest_helper"
 
 # A host key in memory, so a spec never reads or writes ~/.age/host_key.
 private def connection_host_key : AgeSh::Server::HostKey::Key
-  keypair = Age.keygen
-  _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
-  _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-  AgeSh::Server::HostKey::Key.new(keypair.public_key.value, public_bytes, secret_bytes)
+  spec_host_key
 end
 
 # A scratch known_hosts path, removed even when an assertion fails.
@@ -58,12 +55,6 @@ private def connection_server_result(
   end
 end
 
-# The transcript both ends are bound to, computed from the server's view of the
-# handshake and the host key it presented.
-private def connection_transcript(server : AgeSh::Handshake::ServerResult, host_key : AgeSh::Server::HostKey::Key) : Bytes
-  AgeSh::Crypto::Transcript.digest(server.client_pub, server.server_pub, host_key.public_bytes, server.nonce)
-end
-
 describe AgeSh::Client::Connect do
   describe ".establish" do
     it "pins the host key on first contact and says so on the log" do
@@ -81,7 +72,7 @@ describe AgeSh::Client::Connect do
             known_hosts.lookup("example.com", 2202)
 
           assert_equal 32, transcript.size
-          assert_equal connection_transcript(server, host_key), transcript
+          assert_equal server.transcript, transcript
 
           # Both ends derived the session keys from this handshake: what the
           # client seals, the server's own transport opens.
@@ -94,11 +85,12 @@ describe AgeSh::Client::Connect do
 
         assert_includes log.to_s, "Warning: permanently added the host key for example.com:2202"
         assert_includes log.to_s, path
-        assert_includes log.to_s, AgeSh::Handshake.host_key_string(host_key.public_bytes)
+        assert_includes log.to_s, host_key.fingerprint
+        refute_includes log.to_s, host_key.public_key
       end
     end
 
-    it "refuses an unknown host in strict mode, shows the key and pins nothing" do
+    it "refuses an unknown host in strict mode, shows the fingerprint and pins nothing" do
       host_key = connection_host_key
 
       with_connection_known_hosts do |path|
@@ -108,9 +100,11 @@ describe AgeSh::Client::Connect do
             AgeSh::Client::Connect.establish(io, "example.com", 2202, known_hosts, IO::Memory.new, strict: true)
           end
           message = error.message.to_s
-          assert_includes message, AgeSh::Handshake.host_key_string(host_key.public_bytes)
+          assert_includes message, host_key.fingerprint
+          refute_includes message, host_key.public_key
           assert_includes message, "example.com:2202"
-          assert_includes message, path
+          assert_includes message, "fingerprint the server printed at startup"
+          refute_includes message, "age1pq"
         end
         assert_nil known_hosts.lookup("example.com", 2202)
       end
@@ -165,7 +159,7 @@ describe AgeSh::Client::Connect do
           server = connection_server_result(results)
 
           assert_equal 32, transcript.size
-          assert_equal connection_transcript(server, host_key), transcript
+          assert_equal server.transcript, transcript
         end
 
         assert_equal "", log.to_s
@@ -188,7 +182,12 @@ describe AgeSh::Client::Connect do
           error = assert_raises(AgeSh::Error) do
             AgeSh::Client::Connect.establish(io, "example.com", 2202, known_hosts, IO::Memory.new)
           end
-          assert_includes error.message.to_s, "Host key mismatch"
+          message = error.message.to_s
+          assert_includes message, "Host key mismatch"
+          assert_includes message, impostor_key.fingerprint
+          assert_includes message, host_key.fingerprint
+          refute_includes message, host_key.public_key
+          refute_includes message, impostor
         end
 
         # The pin survives a refused connection: an impostor must not be able to
@@ -209,7 +208,8 @@ describe AgeSh::Client::Connect do
           error = assert_raises(AgeSh::Error) do
             AgeSh::Client::Connect.establish(io, "example.com", 2202, known_hosts, IO::Memory.new)
           end
-          assert_includes error.message.to_s, "not a valid AGE key"
+          assert_includes error.message.to_s, "example.com:2202"
+          assert_includes error.message.to_s, "not a post-quantum host key"
         end
 
         # Falling back to first contact would silently drop the pin.
@@ -236,11 +236,12 @@ describe AgeSh::Client::Connect do
       end
     end
 
-    it "refuses a known_hosts entry that decodes to the wrong length" do
+    it "refuses a classical known_hosts entry and tells the user to remove it" do
       host_key = connection_host_key
 
       with_connection_known_hosts do |path|
-        entry = Age::Bech32.encode("age", Bytes.new(AgeSh::Constants::KEY_SIZE - 16))
+        _, classical = Age::X25519.generate_keypair
+        entry = Age::Bech32.encode("age", classical)
         File.write(path, "example.com:2202 #{entry}\n")
         File.chmod(path, 0o600)
         known_hosts = AgeSh::Client::KnownHosts.new(path)
@@ -249,10 +250,53 @@ describe AgeSh::Client::Connect do
           error = assert_raises(AgeSh::Error) do
             AgeSh::Client::Connect.establish(io, "example.com", 2202, known_hosts, IO::Memory.new)
           end
-          assert_includes error.message.to_s, "decodes to 16 bytes, expected 32"
+          message = error.message.to_s
+          assert_includes message, "example.com:2202"
+          assert_includes message, "post-quantum"
+          assert_includes message, "remove that stale line"
+          assert_includes message, path
         end
 
+        # The pin file is left alone: nothing was pinned over the stale line.
         assert_includes File.read(path), entry
+      end
+    end
+
+    it "refuses a post-quantum known_hosts entry of the wrong length" do
+      host_key = connection_host_key
+
+      with_connection_known_hosts do |path|
+        entry = Age::Bech32.encode(AgeSh::Crypto::PQKey::PUBLIC_HRP, Bytes.new(AgeSh::Crypto::PQKey::PUBLIC_KEY_SIZE - 16))
+        File.write(path, "example.com:2202 #{entry}\n")
+        File.chmod(path, 0o600)
+        known_hosts = AgeSh::Client::KnownHosts.new(path)
+
+        with_connection(host_key) do |io, _results|
+          error = assert_raises(AgeSh::Error) do
+            AgeSh::Client::Connect.establish(io, "example.com", 2202, known_hosts, IO::Memory.new)
+          end
+          assert_includes error.message.to_s, "not a post-quantum host key"
+        end
+      end
+    end
+
+    it "stores and finds the full 1959 character key" do
+      host_key = connection_host_key
+
+      with_connection_known_hosts do |path|
+        known_hosts = AgeSh::Client::KnownHosts.new(path)
+        assert_equal 1959, host_key.public_key.size
+
+        with_connection(host_key) do |io, results|
+          AgeSh::Client::Connect.establish(io, "example.com", 2202, known_hosts, IO::Memory.new)
+          connection_server_result(results)
+        end
+
+        assert_equal host_key.public_key, known_hosts.lookup("example.com", 2202)
+        with_connection(host_key) do |io, results|
+          AgeSh::Client::Connect.establish(io, "example.com", 2202, known_hosts, IO::Memory.new, strict: true)
+          connection_server_result(results)
+        end
       end
     end
 

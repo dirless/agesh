@@ -34,65 +34,85 @@ describe AgeSh::Messages do
   end
 
   describe ".write_key_exchange / .read_key_exchange" do
-    it "round-trips an ephemeral public key and a client nonce" do
-      ephemeral_pub = Random::Secure.random_bytes(32)
+    it "round-trips an ephemeral encapsulation key and a client nonce" do
+      ek = Random::Secure.random_bytes(1216)
       nonce = Random::Secure.random_bytes(32)
-      message = AgeSh::Messages.write_key_exchange(ephemeral_pub, nonce)
-      assert_equal 65, message.size
-      parsed_pub, parsed_nonce = AgeSh::Messages.read_key_exchange(message)
-      assert_equal ephemeral_pub, parsed_pub
+      message = AgeSh::Messages.write_key_exchange(ek, nonce)
+      assert_equal 1 + 1216 + 32, message.size
+      parsed_ek, parsed_nonce = AgeSh::Messages.read_key_exchange(message)
+      assert_equal ek, parsed_ek
       assert_equal nonce, parsed_nonce
     end
 
-    it "rejects a key exchange without a nonce" do
-      message = Bytes.new(33)
-      message[0] = AgeSh::Constants::MSG_KEY_EXCHANGE
-      assert_raises(AgeSh::Error) do
-        AgeSh::Messages.read_key_exchange(message)
-      end
+    it "refuses any other length, short or long" do
+      message = AgeSh::Messages.write_key_exchange(Random::Secure.random_bytes(1216), Random::Secure.random_bytes(32))
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_key_exchange(message[0, message.size - 1]) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_key_exchange(message + Bytes[0_u8]) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_key_exchange(Bytes.new(65)) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.write_key_exchange(Bytes.new(32), Bytes.new(32)) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.write_key_exchange(Bytes.new(1216), Bytes.new(31)) }
+    end
+
+    it "refuses another message type" do
+      message = AgeSh::Messages.write_key_exchange(Bytes.new(1216), Bytes.new(32))
+      message[0] = AgeSh::Constants::MSG_HOST_KEY
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_key_exchange(message) }
     end
   end
 
   describe ".write_host_key / .read_host_key" do
-    it "round-trips the server ephemeral key and the host key" do
-      ephemeral_pub = Random::Secure.random_bytes(32)
-      host_pub = Random::Secure.random_bytes(32)
-      message = AgeSh::Messages.write_host_key(ephemeral_pub, host_pub)
-      parsed_ephemeral, parsed_host = AgeSh::Messages.read_host_key(message)
-      assert_equal ephemeral_pub, parsed_ephemeral
-      assert_equal host_pub, parsed_host
+    it "round-trips the ciphertext and the host key" do
+      ct = Random::Secure.random_bytes(1120)
+      host_pk = Random::Secure.random_bytes(1216)
+      message = AgeSh::Messages.write_host_key(ct, host_pk)
+      assert_equal 1 + 1120 + 1216, message.size
+      parsed_ct, parsed_host = AgeSh::Messages.read_host_key(message)
+      assert_equal ct, parsed_ct
+      assert_equal host_pk, parsed_host
+    end
+
+    it "refuses any other length, short or long" do
+      message = AgeSh::Messages.write_host_key(Bytes.new(1120), Bytes.new(1216))
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_host_key(message[0, message.size - 1]) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_host_key(message + Bytes[0_u8]) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_host_key(Bytes.new(65)) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.write_host_key(Bytes.new(32), Bytes.new(1216)) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.write_host_key(Bytes.new(1120), Bytes.new(32)) }
     end
   end
 
   describe ".write_host_challenge / .read_host_challenge" do
-    it "round-trips the wrap addressed to the host key" do
-      ephemeral_pub = Random::Secure.random_bytes(32)
-      wrapped = Random::Secure.random_bytes(49)
-      message = AgeSh::Messages.write_host_challenge(ephemeral_pub, wrapped)
-      parsed_ephemeral, parsed_wrapped = AgeSh::Messages.read_host_challenge(message)
-      assert_equal ephemeral_pub, parsed_ephemeral
-      assert_equal wrapped, parsed_wrapped
+    it "round-trips the sealed challenge addressed to the host key" do
+      enc = Random::Secure.random_bytes(1120)
+      sealed = Random::Secure.random_bytes(48)
+      message = AgeSh::Messages.write_host_challenge(enc, sealed)
+      assert_equal 1 + 1120 + 48, message.size
+      parsed_enc, parsed_sealed = AgeSh::Messages.read_host_challenge(message)
+      assert_equal enc, parsed_enc
+      assert_equal sealed, parsed_sealed
     end
 
-    it "rejects a truncating wrap" do
-      message = Bytes.new(1 + 32 + 16)
-      message[0] = AgeSh::Constants::MSG_HOST_CHALLENGE
-      assert_raises(AgeSh::Error) do
-        AgeSh::Messages.read_host_challenge(message)
-      end
+    it "refuses any other length, short or long" do
+      message = AgeSh::Messages.write_host_challenge(Bytes.new(1120), Bytes.new(48))
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_host_challenge(message[0, message.size - 1]) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_host_challenge(message + Bytes[0_u8]) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.write_host_challenge(Bytes.new(1120), Bytes.new(49)) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.write_host_challenge(Bytes.new(32), Bytes.new(48)) }
     end
   end
 
   describe ".write_host_confirm / .read_host_confirm" do
     it "round-trips the host proof" do
-      proof = Random::Secure.random_bytes(AgeSh::Constants::KEY_SIZE)
+      proof = Random::Secure.random_bytes(32)
       message = AgeSh::Messages.write_host_confirm(proof)
       assert_equal proof, AgeSh::Messages.read_host_confirm(message)
     end
 
     it "refuses a confirmation that is not exactly one proof long" do
-      message = AgeSh::Messages.write_host_confirm(Bytes.new(AgeSh::Constants::KEY_SIZE))
+      message = AgeSh::Messages.write_host_confirm(Bytes.new(32))
       assert_raises(AgeSh::Error) { AgeSh::Messages.read_host_confirm(message[0, message.size - 1]) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.read_host_confirm(message + Bytes[0_u8]) }
+      assert_raises(AgeSh::Error) { AgeSh::Messages.write_host_confirm(Bytes.new(31)) }
     end
   end
 

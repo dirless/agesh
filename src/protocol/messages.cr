@@ -18,92 +18,80 @@ module AgeSh
       data[1]
     end
 
-    # Key exchange: [type=0x10][client_ephemeral_pub: 32][client_nonce: 32]
+    # Key exchange: [type=0x10][ek: 1216][client_nonce: 32]
     #
-    # The nonce is chosen before the server's host key is known; it keeps the
-    # host key challenge that follows fresh and gives the transcript a value
-    # only this client-server pair has seen.
-    def self.write_key_exchange(ephemeral_pub : Bytes, nonce : Bytes) : Bytes
-      require_size!(ephemeral_pub, Constants::KEY_SIZE, "Ephemeral key")
+    # `ek` is the client's ephemeral X-Wing encapsulation key. The nonce is
+    # chosen before the server's host key is known; it keeps the host key
+    # challenge that follows fresh and gives the transcript a value only this
+    # client-server pair has seen.
+    def self.write_key_exchange(ek : Bytes, nonce : Bytes) : Bytes
+      require_size!(ek, Crypto::PQKey::PUBLIC_KEY_SIZE, "Ephemeral key")
       require_size!(nonce, Constants::NONCE_SIZE, "Client nonce")
-      msg = Bytes.new(1 + Constants::KEY_SIZE + Constants::NONCE_SIZE)
-      msg[0] = Constants::MSG_KEY_EXCHANGE
-      ephemeral_pub.copy_to(msg[1, Constants::KEY_SIZE])
-      nonce.copy_to(msg[1 + Constants::KEY_SIZE, Constants::NONCE_SIZE])
-      msg
+      join(Constants::MSG_KEY_EXCHANGE, ek, nonce)
     end
 
     def self.read_key_exchange(data : Bytes) : {Bytes, Bytes}
-      expected = 1 + Constants::KEY_SIZE + Constants::NONCE_SIZE
+      ek_size = Crypto::PQKey::PUBLIC_KEY_SIZE
+      expected = 1 + ek_size + Constants::NONCE_SIZE
       raise Error.new("Key exchange message must be #{expected} bytes, got #{data.size}") unless data.size == expected
       raise Error.new("Not a key exchange message") unless data[0] == Constants::MSG_KEY_EXCHANGE
-      {data[1, Constants::KEY_SIZE], data[1 + Constants::KEY_SIZE, Constants::NONCE_SIZE]}
+      {data[1, ek_size], data[1 + ek_size, Constants::NONCE_SIZE]}
     end
 
-    # Host key announcement: [type=0x11][server_ephemeral_pub: 32][host_pub: 32]
+    # Host key announcement: [type=0x11][ct: 1120][host_pk: 1216]
     #
-    # The host key is the server's long-term X25519 key. The client pins it in
-    # `~/.age/known_hosts` and then challenges it with MSG_HOST_CHALLENGE before
-    # it sends anything worth reading.
-    def self.write_host_key(ephemeral_pub : Bytes, host_pub : Bytes) : Bytes
-      require_size!(ephemeral_pub, Constants::KEY_SIZE, "Ephemeral key")
-      require_size!(host_pub, Constants::KEY_SIZE, "Host key")
-      msg = Bytes.new(1 + Constants::KEY_SIZE * 2)
-      msg[0] = Constants::MSG_HOST_KEY
-      ephemeral_pub.copy_to(msg[1, Constants::KEY_SIZE])
-      host_pub.copy_to(msg[1 + Constants::KEY_SIZE, Constants::KEY_SIZE])
-      msg
+    # `ct` is the server's X-Wing encapsulation to the client's ephemeral key;
+    # `host_pk` is the server's long-term X-Wing public key. The client pins the
+    # host key in `~/.age/known_hosts` and then challenges it with
+    # MSG_HOST_CHALLENGE before it sends anything worth reading.
+    def self.write_host_key(ct : Bytes, host_pk : Bytes) : Bytes
+      require_size!(ct, Crypto::PQKey::CIPHERTEXT_SIZE, "Ciphertext")
+      require_size!(host_pk, Crypto::PQKey::PUBLIC_KEY_SIZE, "Host key")
+      join(Constants::MSG_HOST_KEY, ct, host_pk)
     end
 
     def self.read_host_key(data : Bytes) : {Bytes, Bytes}
-      expected = 1 + Constants::KEY_SIZE * 2
+      ct_size = Crypto::PQKey::CIPHERTEXT_SIZE
+      expected = 1 + ct_size + Crypto::PQKey::PUBLIC_KEY_SIZE
       raise Error.new("Host key message must be #{expected} bytes, got #{data.size}") unless data.size == expected
       raise Error.new("Not a host key message") unless data[0] == Constants::MSG_HOST_KEY
-      {data[1, Constants::KEY_SIZE], data[1 + Constants::KEY_SIZE, Constants::KEY_SIZE]}
+      {data[1, ct_size], data[1 + ct_size, Crypto::PQKey::PUBLIC_KEY_SIZE]}
     end
 
-    # Host key challenge: [type=0x12][ephemeral_pub: 32][wrapped: remainder]
+    # Host key challenge: [type=0x12][enc: 1120][sealed: 48]
     #
-    # `wrapped` is the AGE-style wrap of the host material to the server's host
-    # key. Only a party holding the host secret key can unwrap it, and the
-    # material names the two ephemeral keys and the nonce, so a wrapped value
-    # cannot be relayed from another handshake.
-    def self.write_host_challenge(ephemeral_pub : Bytes, wrapped : Bytes) : Bytes
-      require_size!(ephemeral_pub, Constants::KEY_SIZE, "Ephemeral key")
-      raise Error.new("Wrapped payload must be at least 17 bytes (1 + 16 tag)") if wrapped.size < 17
-      msg = Bytes.new(1 + Constants::KEY_SIZE + wrapped.size)
-      msg[0] = Constants::MSG_HOST_CHALLENGE
-      ephemeral_pub.copy_to(msg[1, Constants::KEY_SIZE])
-      wrapped.copy_to(msg[1 + Constants::KEY_SIZE, wrapped.size])
-      msg
+    # `sealed` is H1 (32 bytes) sealed to the host key with a 16 byte tag. Only
+    # a party holding the host secret key can open it, and H1 names the nonce,
+    # the ephemeral exchange and the host key, so a challenge cannot be relayed
+    # from another handshake.
+    def self.write_host_challenge(enc : Bytes, sealed : Bytes) : Bytes
+      require_size!(enc, Crypto::PQKey::CIPHERTEXT_SIZE, "Host challenge encapsulation")
+      require_size!(sealed, Crypto::Transcript::HOST_CHALLENGE_SEALED_SIZE, "Sealed host challenge")
+      join(Constants::MSG_HOST_CHALLENGE, enc, sealed)
     end
 
     def self.read_host_challenge(data : Bytes) : {Bytes, Bytes}
-      min_size = 1 + Constants::KEY_SIZE + 17
-      unless data.size >= min_size
-        raise Error.new("Host key challenge wrong size: #{data.size}, expected at least #{min_size}")
-      end
+      enc_size = Crypto::PQKey::CIPHERTEXT_SIZE
+      expected = 1 + enc_size + Crypto::Transcript::HOST_CHALLENGE_SEALED_SIZE
+      raise Error.new("Host key challenge must be #{expected} bytes, got #{data.size}") unless data.size == expected
       raise Error.new("Not a host key challenge") unless data[0] == Constants::MSG_HOST_CHALLENGE
-      {data[1, Constants::KEY_SIZE], data[1 + Constants::KEY_SIZE, data.size - 1 - Constants::KEY_SIZE]}
+      {data[1, enc_size], data[1 + enc_size, Crypto::Transcript::HOST_CHALLENGE_SEALED_SIZE]}
     end
 
     # Host key confirmation: [type=0x13][proof: 32]
     #
     # The proof is a MAC only the holder of the host secret key can compute (see
-    # `Crypto::Transcript.host_proof`).
+    # `Crypto::Transcript.host_proof_v9`).
     def self.write_host_confirm(proof : Bytes) : Bytes
-      require_size!(proof, Constants::KEY_SIZE, "Host proof")
-      msg = Bytes.new(1 + Constants::KEY_SIZE)
-      msg[0] = Constants::MSG_HOST_CONFIRM
-      proof.copy_to(msg[1, Constants::KEY_SIZE])
-      msg
+      require_size!(proof, Crypto::Transcript::DIGEST_SIZE, "Host proof")
+      join(Constants::MSG_HOST_CONFIRM, proof)
     end
 
     def self.read_host_confirm(data : Bytes) : Bytes
-      expected = 1 + Constants::KEY_SIZE
+      expected = 1 + Crypto::Transcript::DIGEST_SIZE
       raise Error.new("Host key confirmation must be #{expected} bytes, got #{data.size}") unless data.size == expected
       raise Error.new("Not a host key confirmation") unless data[0] == Constants::MSG_HOST_CONFIRM
-      data[1, Constants::KEY_SIZE]
+      data[1, Crypto::Transcript::DIGEST_SIZE]
     end
 
     # Auth request: [type=0x20][username: null-terminated][age_pubkey: null-terminated]
@@ -300,6 +288,18 @@ module AgeSh
       env_count = read_uint(reader, UInt16)
       env = read_env(reader, env_count)
       {argv, env}
+    end
+
+    # [type][part][part]...
+    private def self.join(type : UInt8, *parts : Bytes) : Bytes
+      msg = Bytes.new(1 + parts.sum(&.size))
+      msg[0] = type
+      offset = 1
+      parts.each do |part|
+        part.copy_to(msg + offset)
+        offset += part.size
+      end
+      msg
     end
 
     private def self.require_size!(value : Bytes, size : Int32, name : String) : Nil
