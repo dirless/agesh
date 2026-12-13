@@ -84,10 +84,24 @@ jobs:
           "$name/agesh-server" -v
           tar czf "$name.tar.gz" --owner=0 --group=0 "$name"
 
+      # The package is checked before it is published: lintian, then an install
+      # on this runner, which runs systemd, with a real login (see
+      # packaging/deb/test-install.sh).
+      - name: Debian package
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y lintian
+          packaging/deb/build.sh "$ARCH" bin .
+          lintian --fail-on error,warning agesh_*.deb
+          sudo packaging/deb/test-install.sh agesh_*.deb bin
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-${{ matrix.arch }}
-          path: agesh-*-linux-*.tar.gz
+          path: |
+            agesh-*-linux-*.tar.gz
+            agesh_*.deb
           if-no-files-found: error
 
   publish:
@@ -104,7 +118,7 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - run: cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - run: cd dist && sha256sum *.tar.gz *.deb > SHA256SUMS && cat SHA256SUMS
 
       - name: Create release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
@@ -113,4 +127,5 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
+            dist/*.deb
             dist/SHA256SUMS

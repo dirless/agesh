@@ -1,0 +1,28 @@
+[Unit]
+Description=agesh post-quantum remote shell server
+Documentation=https://github.com/dirless/agesh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# A broken config file fails here, with the reason in the journal, before the
+# server starts.
+ExecStartPre=/usr/sbin/agesh-server -c /etc/agesh/agesh-server.toml --check-config
+ExecStart=/usr/sbin/agesh-server -c /etc/agesh/agesh-server.toml
+Restart=on-failure
+RestartSec=2
+
+# The server runs as root: it forks a session for the account that logs in and
+# drops to that account's uid, gid and groups itself.
+#
+# There is deliberately no sandboxing here. Every login session is a child of
+# this service, so it inherits the unit's restrictions. NoNewPrivileges= and
+# RestrictSUIDSGID= would break sudo, su and passwd; ProtectHome=,
+# ProtectSystem= and PrivateTmp= would give users a different file system than
+# the one they log in to; PrivateDevices= and DevicePolicy= risk the PTYs;
+# MemoryDenyWriteExecute=, SystemCallFilter= and RestrictAddressFamilies= would
+# break ordinary programs. Add an option only after logging in with it.
+
+[Install]
+WantedBy=multi-user.target

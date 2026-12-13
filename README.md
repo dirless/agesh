@@ -17,6 +17,18 @@ Requires Crystal >= 1.20.0 and the `age-crystal` shard (see `shard.yml`). `just 
 
 [Releases](https://github.com/dirless/agesh/releases) carry a source tarball, static Linux binaries for x86_64 and aarch64, and a `SHA256SUMS` file to check them against (`sha256sum -c SHA256SUMS --ignore-missing`).
 
+### Debian package
+
+Each release also carries `agesh_<version>_amd64.deb` and `agesh_<version>_arm64.deb`, built from the static binaries:
+
+```sh
+sudo apt install ./agesh_<version>_amd64.deb
+```
+
+It installs `agesh` and `age-cp` in `/usr/bin` and `agesh-server` in `/usr/sbin`, and enables and starts the `agesh-server` systemd service, which runs as root and listens on port 2202. The settings are in `/etc/agesh/agesh-server.toml` (a dpkg conffile, so your edits survive upgrades; run `sudo systemctl restart agesh-server` after changing it). The unit checks the file with `--check-config` before it starts the server, so a mistake shows up in `journalctl -u agesh-server`. The same log has the host key fingerprint and public key to compare with what clients pin.
+
+The host key is generated on first start as `/etc/agesh/host_key` (the directory is root-only, mode 0700). As with `openssh-server`, `apt remove` and upgrades keep it and the config; `apt purge` deletes both, and the next install makes a new host key that every client has to pin again. An upgrade restarts the service, which ends the sessions that are open. The unit has no sandboxing options, because each login session inherits them; see the comment in `packaging/deb/agesh-server.service`.
+
 ## Setup
 
 ```sh

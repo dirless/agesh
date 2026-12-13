@@ -1,0 +1,15 @@
+# The binaries are static-pie builds against musl on purpose: one package runs
+# on any Debian or Ubuntu release, with no shared libraries to swap. lintian
+# takes a static-pie executable for a shared library with no dependencies.
+agesh: shared-library-lacks-prerequisites [usr/bin/agesh]
+agesh: shared-library-lacks-prerequisites [usr/bin/age-cp]
+agesh: shared-library-lacks-prerequisites [usr/sbin/agesh-server]
+
+# The tools have no manual pages; usage is in --help and the README.
+agesh: no-manual-page [usr/bin/agesh]
+agesh: no-manual-page [usr/bin/age-cp]
+agesh: no-manual-page [usr/sbin/agesh-server]
+
+# The server refuses a host key directory that group or others can write, and
+# /etc/agesh holds the host key, so it is root-only on purpose.
+agesh: non-standard-dir-perm 0700 != 0755 [etc/agesh/]

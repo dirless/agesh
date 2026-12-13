@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "remove" ]; then
+	if [ -x "/usr/bin/deb-systemd-helper" ]; then
+		deb-systemd-helper mask 'agesh-server.service' >/dev/null || true
+	fi
+fi
+
+if [ "$1" = "purge" ]; then
+	if [ -x "/usr/bin/deb-systemd-helper" ]; then
+		deb-systemd-helper purge 'agesh-server.service' >/dev/null || true
+		deb-systemd-helper unmask 'agesh-server.service' >/dev/null || true
+	fi
+
+	# As openssh-server does: purge deletes the generated host key and the
+	# config, and the directory only if nothing else is in it. A later install
+	# generates a new host key, which clients have to pin again.
+	rm -f /etc/agesh/host_key /etc/agesh/agesh-server.toml
+	rmdir --ignore-fail-on-non-empty /etc/agesh
+fi
+
+if [ -d /run/systemd/system ]; then
+	systemctl --system daemon-reload >/dev/null || true
+fi
+
+exit 0
