@@ -2,23 +2,26 @@ require "age-crystal"
 
 module AgeSh
   module Crypto
-    # Derive the transport key from an X25519 shared secret.
-    #
-    # Both sides call this with the same inputs (they derive the same shared secret
-    # via DH, and use the same salt = concat of both ephemeral public keys).
     module SessionKey
-      # Derive a transport key from the X25519 shared secret and the
-      # concatenated ephemeral public keys (client_pub + server_pub).
-      def self.derive(shared_secret : Bytes, client_pub : Bytes, server_pub : Bytes) : Bytes
-        raise Error.new("Shared secret must be 32 bytes") unless shared_secret.size == 32
-        raise Error.new("Client pubkey must be 32 bytes") unless client_pub.size == 32
-        raise Error.new("Server pubkey must be 32 bytes") unless server_pub.size == 32
+      # transport_key = HKDF-SHA256(ikm = ss_ephemeral || ss_host, salt = h2,
+      # info = V9_TRANSPORT_INFO, 32).
+      #
+      # The host secret is mixed in as well as proven explicitly, so a flaw in
+      # the explicit host proof still leaves the two sides with mismatched
+      # keys. A raw KEM secret is never used as a key.
+      def self.derive_hybrid(ss_ephemeral : Bytes, ss_host : Bytes, h2 : Bytes) : Bytes
+        raise Error.new("Ephemeral secret must be 32 bytes") unless ss_ephemeral.size == 32
+        raise Error.new("Host secret must be 32 bytes") unless ss_host.size == 32
+        raise Error.new("H2 must be 32 bytes") unless h2.size == 32
 
-        salt = Bytes.new(64)
-        client_pub.copy_to(salt[0, 32])
-        server_pub.copy_to(salt[32, 32])
-
-        Age::HKDF.sha256(shared_secret, salt, Constants::TRANSPORT_INFO.to_slice, 32)
+        ikm = Bytes.new(64)
+        ss_ephemeral.copy_to(ikm)
+        ss_host.copy_to(ikm + 32)
+        begin
+          Age::HKDF.sha256(ikm, h2, Constants::V9_TRANSPORT_INFO.to_slice, 32)
+        ensure
+          Age::Secure.zeroize(ikm)
+        end
       end
     end
   end

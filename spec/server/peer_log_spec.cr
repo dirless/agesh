@@ -76,10 +76,7 @@ describe "peer address in log lines" do
     client = TCPSocket.new("127.0.0.1", listener.local_address.port)
     socket = listener.accept
     peer = socket.remote_address.to_s
-    keypair = Age.keygen
-    _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
-    _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-    host_key = AgeSh::Server::HostKey::Key.new(keypair.public_key.value, public_bytes, secret_bytes)
+    host_key = spec_host_key
 
     begin
       connection = AgeSh::Server::Connection.new(socket, AgeSh::Server::Config.new, host_key)

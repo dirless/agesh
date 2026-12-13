@@ -115,21 +115,5 @@ describe AgeSh::Crypto::AuthWrap do
         AgeSh::Crypto::AuthWrap.unwrap(ephem_pub, wrapped, secret_bytes, pub_bytes, AgeSh::Constants::AUTH_WRAP_INFO)
       end
     end
-
-    it "keeps the auth and host labels apart" do
-      keypair = Age.keygen
-      _, pub_bytes = Age::Bech32.decode(keypair.public_key.value)
-      _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-      payload = Random::Secure.random_bytes(64)
-
-      [{AgeSh::Constants::AUTH_WRAP_INFO, AgeSh::Constants::HOST_WRAP_INFO},
-       {AgeSh::Constants::HOST_WRAP_INFO, AgeSh::Constants::AUTH_WRAP_INFO}].each do |made, tried|
-        ephem_pub, wrapped = AgeSh::Crypto::AuthWrap.wrap(payload, pub_bytes, made)
-        assert_raises(AgeSh::Error) do
-          AgeSh::Crypto::AuthWrap.unwrap(ephem_pub, wrapped, secret_bytes, pub_bytes, tried)
-        end
-      end
-      refute_equal AgeSh::Constants::AUTH_WRAP_INFO, Age::X25519_INFO
-    end
   end
 end

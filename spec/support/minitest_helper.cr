@@ -19,3 +19,14 @@ class DuplexIO < IO
     @output.flush
   end
 end
+
+# A fresh post-quantum host key in memory, so a spec never reads or writes
+# ~/.age/host_key.
+def spec_host_key : AgeSh::Server::HostKey::Key
+  seed = Random::Secure.random_bytes(32)
+  begin
+    AgeSh::Server::HostKey::Key.from_seed(seed)
+  ensure
+    Age::Secure.zeroize(seed)
+  end
+end

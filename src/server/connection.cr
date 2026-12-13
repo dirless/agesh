@@ -62,9 +62,7 @@ module AgeSh
         # long-term host key to the client.
         handshake = Handshake.server(@socket, @host_key)
         transport = handshake.transport
-        transcript = Crypto::Transcript.digest(
-          handshake.client_pub, handshake.server_pub, @host_key.public_bytes, handshake.nonce
-        )
+        transcript = handshake.transcript
 
         # Phase 2: Authentication. The resolver hands back the key file and the
         # uid of the account it belongs to, so authorization binds to the

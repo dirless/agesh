@@ -56,10 +56,7 @@ end
 
 # A host key in memory, so the watchdog spec never touches ~/.age.
 private def watchdog_host_key : AgeSh::Server::HostKey::Key
-  keypair = Age.keygen
-  _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
-  _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-  AgeSh::Server::HostKey::Key.new(keypair.public_key.value, public_bytes, secret_bytes)
+  spec_host_key
 end
 
 # The watchdog closes a real socket, so the pair below is a real TCP connection

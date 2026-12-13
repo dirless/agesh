@@ -1,51 +1,38 @@
 require "../support/minitest_helper"
 
 describe AgeSh::Crypto::SessionKey do
-  it "derives the same key from the same inputs" do
-    shared_secret = Random::Secure.random_bytes(32)
-    client_pub = Random::Secure.random_bytes(32)
-    server_pub = Random::Secure.random_bytes(32)
-
-    key1 = AgeSh::Crypto::SessionKey.derive(shared_secret, client_pub, server_pub)
-    key2 = AgeSh::Crypto::SessionKey.derive(shared_secret, client_pub, server_pub)
-    assert_equal key2, key1
-    assert_equal 32, key1.size
+  it "is deterministic and matches the documented HKDF call" do
+    a = Random::Secure.random_bytes(32)
+    b = Random::Secure.random_bytes(32)
+    h2 = Random::Secure.random_bytes(32)
+    key = AgeSh::Crypto::SessionKey.derive_hybrid(a, b, h2)
+    assert_equal 32, key.size
+    assert_equal key, AgeSh::Crypto::SessionKey.derive_hybrid(a, b, h2)
+    assert_equal Age::HKDF.sha256(a + b, h2, AgeSh::Constants::V9_TRANSPORT_INFO.to_slice, 32), key
   end
 
-  it "derives different keys for different shared secrets" do
-    client_pub = Random::Secure.random_bytes(32)
-    server_pub = Random::Secure.random_bytes(32)
-
-    key1 = AgeSh::Crypto::SessionKey.derive(Random::Secure.random_bytes(32), client_pub, server_pub)
-    key2 = AgeSh::Crypto::SessionKey.derive(Random::Secure.random_bytes(32), client_pub, server_pub)
-    refute_equal key1, key2
+  it "depends on both secrets and on h2, and equals neither raw secret" do
+    a = Random::Secure.random_bytes(32)
+    b = Random::Secure.random_bytes(32)
+    h2 = Random::Secure.random_bytes(32)
+    key = AgeSh::Crypto::SessionKey.derive_hybrid(a, b, h2)
+    refute_equal key, AgeSh::Crypto::SessionKey.derive_hybrid(Random::Secure.random_bytes(32), b, h2)
+    refute_equal key, AgeSh::Crypto::SessionKey.derive_hybrid(a, Random::Secure.random_bytes(32), h2)
+    refute_equal key, AgeSh::Crypto::SessionKey.derive_hybrid(a, b, Random::Secure.random_bytes(32))
+    refute_equal key, AgeSh::Crypto::SessionKey.derive_hybrid(b, a, h2)
+    refute_equal key, a
+    refute_equal key, b
   end
 
-  it "derives different keys when client/server pubs are swapped" do
-    shared_secret = Random::Secure.random_bytes(32)
-    client_pub = Random::Secure.random_bytes(32)
-    server_pub = Random::Secure.random_bytes(32)
-
-    key_ab = AgeSh::Crypto::SessionKey.derive(shared_secret, client_pub, server_pub)
-    key_ba = AgeSh::Crypto::SessionKey.derive(shared_secret, server_pub, client_pub)
-    refute_equal key_ab, key_ba
-  end
-
-  it "raises on wrong input sizes" do
-    shared = Random::Secure.random_bytes(32)
-    client_pub = Random::Secure.random_bytes(32)
-    server_pub = Random::Secure.random_bytes(32)
-
-    assert_raises(AgeSh::Error) do
-      AgeSh::Crypto::SessionKey.derive(Bytes.new(16), client_pub, server_pub)
-    end
-
-    assert_raises(AgeSh::Error) do
-      AgeSh::Crypto::SessionKey.derive(shared, Bytes.new(16), server_pub)
-    end
-
-    assert_raises(AgeSh::Error) do
-      AgeSh::Crypto::SessionKey.derive(shared, client_pub, Bytes.new(16))
-    end
+  it "does not modify its inputs and rejects wrong sizes" do
+    a = Random::Secure.random_bytes(32)
+    b = Random::Secure.random_bytes(32)
+    h2 = Random::Secure.random_bytes(32)
+    copy = a.dup
+    AgeSh::Crypto::SessionKey.derive_hybrid(a, b, h2)
+    assert_equal copy, a
+    assert_raises(AgeSh::Error) { AgeSh::Crypto::SessionKey.derive_hybrid(a[0, 31], b, h2) }
+    assert_raises(AgeSh::Error) { AgeSh::Crypto::SessionKey.derive_hybrid(a, b[0, 31], h2) }
+    assert_raises(AgeSh::Error) { AgeSh::Crypto::SessionKey.derive_hybrid(a, b, h2[0, 31]) }
   end
 end

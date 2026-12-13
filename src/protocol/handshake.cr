@@ -1,59 +1,41 @@
 require "age-crystal"
 
 module AgeSh
-  # Establishes the encrypted channel and authenticates both ends of it.
+  # Establishes the encrypted channel and authenticates the server's end of it.
   #
-  # The ephemeral X25519 exchange alone is anonymous: whoever terminates it can
-  # read everything sent afterwards. So the server also announces its long-term
-  # host key, and then has to prove it holds the matching secret: the client wraps
-  # a challenge to that key, bound to this exact handshake, and the server answers
-  # with a MAC keyed by the wrap's shared secret.
-  # The client pins the host key (see `Client::KnownHosts`) and refuses a
-  # connection whose host key changed.
+  # Protocol version 9 is post-quantum only. The client sends a fresh ephemeral
+  # X-Wing key, the server encapsulates to it and announces its long-term X-Wing
+  # host key, and the client then seals H1 (a hash of everything exchanged so
+  # far) to that host key. Only the holder of the host secret key can open it
+  # and answer with a MAC under a key derived from the same secret. The client
+  # pins the host key (see `Client::KnownHosts`) and refuses a connection
+  # whose host key changed. The transport key mixes in both KEM secrets and H2,
+  # the hash of the whole handshake, which authentication is bound to.
   module Handshake
     # What the client learned. `host_key_known` is false when this was the first
-    # contact and the caller still has to record the key.
+    # contact and the caller still has to record the key. `transcript` is H2.
     struct ClientResult
-      getter client_pub : Bytes
-      getter server_pub : Bytes
       getter host_pub : Bytes
       getter? host_key_known : Bool
-      getter nonce : Bytes
+      getter transcript : Bytes
       getter transport : Transport::Session
 
-      def initialize(@client_pub, @server_pub, @host_pub, @host_key_known, @nonce, @transport)
+      def initialize(@host_pub, @host_key_known, @transcript, @transport)
       end
     end
 
+    # `transcript` is H2.
     struct ServerResult
-      getter client_pub : Bytes
-      getter server_pub : Bytes
-      getter nonce : Bytes
+      getter transcript : Bytes
       getter transport : Transport::Session
 
-      def initialize(@client_pub, @server_pub, @nonce, @transport)
+      def initialize(@transcript, @transport)
       end
     end
 
-    # The host key as the "age1..." string used in known_hosts and error lines.
+    # The host key as the "age1pq1..." string used in known_hosts.
     def self.host_key_string(public_bytes : Bytes) : String
-      Age::Bech32.encode("age", public_bytes)
-    end
-
-    # The value wrapped to the host key, and MACed back by the server:
-    # label || client_nonce || client_ephemeral_pub || server_ephemeral_pub || host_pub.
-    #
-    # Naming both ephemeral keys is what defeats a relay: a server on a spliced
-    # leg derives a different pair and rejects the challenge instead of
-    # answering it.
-    def self.host_material(nonce : Bytes, client_pub : Bytes, server_pub : Bytes, host_pub : Bytes) : Bytes
-      io = IO::Memory.new(Constants::HOST_MATERIAL_INFO.bytesize + Constants::HOST_MATERIAL_SIZE)
-      io.write(Constants::HOST_MATERIAL_INFO.to_slice)
-      io.write(nonce)
-      io.write(client_pub)
-      io.write(server_pub)
-      io.write(host_pub)
-      io.to_slice
+      Crypto::PQKey.public_key_string(public_bytes)
     end
 
     # Perform the client-side handshake.
@@ -67,83 +49,121 @@ module AgeSh
       version = Messages.read_version(Framer.read_message(io))
       raise Error.new("Unsupported server version: #{version}") unless version == Constants::PROTOCOL_VERSION
 
-      ephem_priv, ephem_pub = Age::X25519.generate_keypair
-      nonce = Random::Secure.random_bytes(Constants::NONCE_SIZE)
-      Framer.write_message(io, Messages.write_key_exchange(ephem_pub, nonce))
+      ss_e, ek, nonce, ct, host_pub, host_key_known = client_exchange(io, expected_host_pub)
 
-      server_pub, host_pub = Messages.read_host_key(Framer.read_message(io))
+      h2, transport = begin
+        h1 = Crypto::Transcript.relay_binding(nonce, ek, ct, host_pub)
+        enc, sealed, proof_key, ss_h = Crypto::KemWrap.seal(h1, host_pub, Crypto::KemWrap::HOST)
+        begin
+          Framer.write_message(io, Messages.write_host_challenge(enc, sealed))
 
-      host_key_known = false
-      if expected = expected_host_pub
-        unless Age::ConstantTime.eq(expected, host_pub)
-          raise Error.new(
-            "Host key mismatch for this server: expected #{host_key_string(expected)}, " \
-            "got #{host_key_string(host_pub)}. This can mean a man-in-the-middle attack; " \
-            "remove the stale entry from known_hosts only if the server key really changed.")
+          proof = Messages.read_host_confirm(Framer.read_message(io))
+          unless Age::ConstantTime.eq(proof, Crypto::Transcript.host_proof_v9(proof_key, h1))
+            raise Error.new("Host key confirmation failed: the server does not hold the host secret key")
+          end
+
+          h2 = Crypto::Transcript.session_hash(h1, enc, sealed, proof)
+          {h2, build_transport(ss_e, ss_h, h2, Transport::Role::Client)}
+        ensure
+          Age::Secure.zeroize(proof_key, ss_h)
         end
-        host_key_known = true
+      ensure
+        Age::Secure.zeroize(ss_e)
       end
 
-      material = host_material(nonce, ephem_pub, server_pub, host_pub)
-      wrap_ephem, wrapped, wrap_secret = Crypto::AuthWrap.wrap_with_shared(material, host_pub, Constants::HOST_WRAP_INFO)
-      Framer.write_message(io, Messages.write_host_challenge(wrap_ephem, wrapped))
+      Logger.debug("Client handshake complete: host key #{Crypto::PQKey.fingerprint(host_pub)}")
+      ClientResult.new(host_pub, host_key_known, h2, transport)
+    end
 
-      proof = Messages.read_host_confirm(Framer.read_message(io))
-      unless Age::ConstantTime.eq(proof, Crypto::Transcript.host_proof(wrap_secret, material))
-        raise Error.new("Host key confirmation failed: the server does not hold the host secret key")
+    # The first half of the client handshake: the ephemeral exchange and the
+    # host key pin check. Returns `{ss_e, ek, nonce, ct, host_pub, known}`.
+    private def self.client_exchange(io : IO, expected_host_pub : Bytes?) : {Bytes, Bytes, Bytes, Bytes, Bytes, Bool}
+      seed = Random::Secure.random_bytes(Crypto::PQKey::SECRET_KEY_SIZE)
+      ephemeral = begin
+        Crypto::PQKey.expand(seed)
+      ensure
+        Age::Secure.zeroize(seed)
       end
 
-      shared_secret = shared_secret(ephem_priv, server_pub)
-      transport_key = Crypto::SessionKey.derive(shared_secret, ephem_pub, server_pub)
-      Age::Secure.zeroize(shared_secret, ephem_priv, wrap_secret)
-      transport = Transport::Session.new(transport_key, Transport::Role::Client)
+      begin
+        ek = ephemeral.public_key
+        nonce = Random::Secure.random_bytes(Constants::NONCE_SIZE)
+        Framer.write_message(io, Messages.write_key_exchange(ek, nonce))
 
-      Logger.debug("Client handshake complete: host key #{host_key_string(host_pub)}")
-      ClientResult.new(ephem_pub, server_pub, host_pub, host_key_known, nonce, transport)
+        ct, host_pub = Messages.read_host_key(Framer.read_message(io))
+
+        known = false
+        if expected = expected_host_pub
+          # The full key is compared; fingerprints are only shown.
+          unless Age::ConstantTime.eq(expected, host_pub)
+            raise Error.new(
+              "Host key mismatch for this server: expected #{Crypto::PQKey.fingerprint(expected)}, " \
+              "got #{Crypto::PQKey.fingerprint(host_pub)}. This can mean a man-in-the-middle attack; " \
+              "remove the stale entry from known_hosts only if the server key really changed.")
+          end
+          known = true
+        end
+
+        {Crypto::PQKey.decap(ephemeral, ct), ek, nonce, ct, host_pub, known}
+      ensure
+        # Forward secrecy: the ephemeral secret is gone as soon as it is used,
+        # and on every error path too.
+        ephemeral.wipe
+      end
     end
 
     # Perform the server-side handshake. `host_key` is the server's long-term
-    # identity; its secret half is only ever used to unwrap the client's
+    # identity; its secret half is only ever used to open the client's
     # challenge.
     def self.server(io : IO, host_key : Server::HostKey::Key) : ServerResult
       version = Messages.read_version(Framer.read_message(io))
       raise Error.new("Unsupported client version: #{version}") unless version == Constants::PROTOCOL_VERSION
       Framer.write_message(io, Messages.write_version)
 
-      client_pub, nonce = Messages.read_key_exchange(Framer.read_message(io))
+      ek, nonce = Messages.read_key_exchange(Framer.read_message(io))
 
-      ephem_priv, ephem_pub = Age::X25519.generate_keypair
-      Framer.write_message(io, Messages.write_host_key(ephem_pub, host_key.public_bytes))
+      ss_e, ct = Crypto::PQKey.encap(ek)
+      h2, transport = begin
+        host_pk = host_key.public_bytes
+        Framer.write_message(io, Messages.write_host_key(ct, host_pk))
 
-      wrap_ephem, wrapped = Messages.read_host_challenge(Framer.read_message(io))
-      expected = host_material(nonce, client_pub, ephem_pub, host_key.public_bytes)
-      opened, wrap_secret = begin
-        Crypto::AuthWrap.unwrap_with_shared(wrap_ephem, wrapped, host_key.secret_bytes, host_key.public_bytes, Constants::HOST_WRAP_INFO)
-      rescue ex : Error
-        raise Error.new("Host key challenge could not be unwrapped: #{ex.message}")
+        enc, sealed = Messages.read_host_challenge(Framer.read_message(io))
+        h1 = Crypto::Transcript.relay_binding(nonce, ek, ct, host_pk)
+        plaintext, proof_key, ss_h = begin
+          Crypto::KemWrap.open(enc, sealed, host_key.private_key, host_pk, Crypto::KemWrap::HOST)
+        rescue ex : Error
+          raise Error.new("Host key challenge could not be opened: #{ex.message}")
+        end
+        begin
+          # Answer only a challenge that is bound to this very handshake.
+          unless Age::ConstantTime.eq(plaintext, h1)
+            raise Error.new("Host key challenge is not bound to this handshake")
+          end
+          proof = Crypto::Transcript.host_proof_v9(proof_key, h1)
+          Framer.write_message(io, Messages.write_host_confirm(proof))
+
+          h2 = Crypto::Transcript.session_hash(h1, enc, sealed, proof)
+          {h2, build_transport(ss_e, ss_h, h2, Transport::Role::Server)}
+        ensure
+          Age::Secure.zeroize(plaintext, proof_key, ss_h)
+        end
+      ensure
+        Age::Secure.zeroize(ss_e)
       end
-      unless Age::ConstantTime.eq(opened, expected)
-        raise Error.new("Host key challenge is not bound to this handshake")
-      end
-      Framer.write_message(io, Messages.write_host_confirm(Crypto::Transcript.host_proof(wrap_secret, expected)))
-
-      shared_secret = shared_secret(ephem_priv, client_pub)
-      transport_key = Crypto::SessionKey.derive(shared_secret, client_pub, ephem_pub)
-      Age::Secure.zeroize(shared_secret, ephem_priv, wrap_secret)
-      transport = Transport::Session.new(transport_key, Transport::Role::Server)
 
       Logger.debug("Server handshake complete")
-      ServerResult.new(client_pub, ephem_pub, nonce, transport)
+      ServerResult.new(h2, transport)
     end
 
-    # A peer's ephemeral key can be a low-order point, which the shard rejects
-    # by raising its own Age::Error. That is a hostile handshake value rather
-    # than an internal bug, so it becomes this project's error and a caller
-    # reports one clean protocol failure instead of a backtrace.
-    private def self.shared_secret(private_key : Bytes, peer_public : Bytes) : Bytes
-      Age::X25519.shared_secret(private_key, peer_public)
-    rescue ex : Age::Error
-      raise Error.new("X25519 key exchange rejected: #{ex.message}")
+    # transport_key = HKDF(ss_e || ss_h, salt = H2). The key is wiped once the
+    # session has derived its directional keys.
+    private def self.build_transport(ss_e : Bytes, ss_h : Bytes, h2 : Bytes, role : Transport::Role) : Transport::Session
+      key = Crypto::SessionKey.derive_hybrid(ss_e, ss_h, h2)
+      begin
+        Transport::Session.new(key, role)
+      ensure
+        Age::Secure.zeroize(key)
+      end
     end
   end
 end

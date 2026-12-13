@@ -16,79 +16,7 @@ private def random_32_bytes
   Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
 end
 
-# A full set of handshake values, so a test can vary exactly one of them.
-private def transcript_values
-  {
-    client_pub: Random::Secure.random_bytes(32),
-    server_pub: Random::Secure.random_bytes(32),
-    host_pub:   Random::Secure.random_bytes(32),
-    nonce:      Random::Secure.random_bytes(AgeSh::Constants::NONCE_SIZE),
-  }
-end
-
-private def transcript_digest(client_pub : Bytes, server_pub : Bytes, host_pub : Bytes, nonce : Bytes,
-                              version : UInt8 = AgeSh::Constants::PROTOCOL_VERSION) : Bytes
-  AgeSh::Crypto::Transcript.digest(client_pub, server_pub, host_pub, nonce, version)
-end
-
 describe AgeSh::Crypto::Transcript do
-  describe ".digest" do
-    it "hashes identical handshake values to the same 32-byte digest" do
-      values = transcript_values
-
-      first = transcript_digest(values[:client_pub], values[:server_pub], values[:host_pub], values[:nonce])
-      second = transcript_digest(values[:client_pub], values[:server_pub], values[:host_pub], values[:nonce])
-
-      assert_equal second, first
-      assert_equal 32, first.size
-      assert_equal AgeSh::Crypto::Transcript::DIGEST_SIZE, first.size
-    end
-
-    it "changes when any handshake value changes" do
-      values = transcript_values
-      base = transcript_digest(values[:client_pub], values[:server_pub], values[:host_pub], values[:nonce])
-
-      # Any of these changing means a different connection: splicing a leg of
-      # another handshake onto this one must show up here.
-      refute_equal base,
-        transcript_digest(random_32_bytes, values[:server_pub], values[:host_pub], values[:nonce])
-      refute_equal base,
-        transcript_digest(values[:client_pub], random_32_bytes, values[:host_pub], values[:nonce])
-      refute_equal base,
-        transcript_digest(values[:client_pub], values[:server_pub], random_32_bytes, values[:nonce])
-      refute_equal base,
-        transcript_digest(values[:client_pub], values[:server_pub], values[:host_pub], random_32_bytes)
-    end
-
-    it "changes with the protocol version, so a downgrade cannot go unnoticed" do
-      values = transcript_values
-      current = AgeSh::Constants::PROTOCOL_VERSION
-      base = transcript_digest(values[:client_pub], values[:server_pub], values[:host_pub], values[:nonce], current)
-
-      refute_equal base,
-        transcript_digest(values[:client_pub], values[:server_pub], values[:host_pub], values[:nonce], current - 1_u8)
-    end
-
-    it "raises for a handshake value of the wrong size" do
-      values = transcript_values
-      short = Bytes.new(31)
-      long = Bytes.new(33)
-
-      assert_raises(AgeSh::Error) do
-        transcript_digest(short, values[:server_pub], values[:host_pub], values[:nonce])
-      end
-      assert_raises(AgeSh::Error) do
-        transcript_digest(values[:client_pub], long, values[:host_pub], values[:nonce])
-      end
-      assert_raises(AgeSh::Error) do
-        transcript_digest(values[:client_pub], values[:server_pub], short, values[:nonce])
-      end
-      assert_raises(AgeSh::Error) do
-        transcript_digest(values[:client_pub], values[:server_pub], values[:host_pub], short)
-      end
-    end
-  end
-
   describe ".proof" do
     it "is deterministic and 32 bytes" do
       wrap_secret = Random::Secure.random_bytes(32)

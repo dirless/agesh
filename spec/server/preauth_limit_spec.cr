@@ -2,10 +2,7 @@ require "system/user"
 require "../support/minitest_helper"
 
 private def preauth_host_key : AgeSh::Server::HostKey::Key
-  keypair = Age.keygen
-  _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
-  _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-  AgeSh::Server::HostKey::Key.new(keypair.public_key.value, public_bytes, secret_bytes)
+  spec_host_key
 end
 
 # Whether the server kept an idle client: it says nothing until the client does,
@@ -26,9 +23,7 @@ private def log_in(socket : TCPSocket, host_key : AgeSh::Server::HostKey::Key, k
   _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
   socket.read_timeout = 5.seconds
   result = AgeSh::Handshake.client(socket, host_key.public_bytes)
-  transcript = AgeSh::Crypto::Transcript.digest(
-    result.client_pub, result.server_pub, result.host_pub, result.nonce
-  )
+  transcript = result.transcript
   AgeSh::Authentication.client(
     result.transport, socket, transcript, System::User.find_by(id: LibC.getuid.to_s).username,
     keypair.public_key.value, secret_bytes, public_bytes

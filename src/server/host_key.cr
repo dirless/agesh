@@ -6,15 +6,16 @@ module AgeSh
     #
     # The ephemeral keys exchanged during the handshake protect the session from
     # eavesdropping; this key is what lets a client tell the real server from an
-    # impostor. The secret half never leaves the server, and it is stored in the
-    # same AGE identity format as a user identity, so the usual tooling can read
-    # it.
+    # impostor. The secret half never leaves the server. It is a post-quantum
+    # X-Wing (ML-KEM-768 + X25519) key in the `AGE-SECRET-KEY-PQ-1...` format
+    # that age uses, one line with perhaps comment lines around it.
     module HostKey
-      SECRET_KEY_PREFIX = "AGE-SECRET-KEY-"
-      SECRET_KEY_HRP    = "age-secret-key-"
-      SECRET_KEY_SIZE   = 32
+      SECRET_KEY_PREFIX = Crypto::PQKey::SECRET_PREFIX
+      # The prefix of a classical X25519 key, which is recognised only to refuse
+      # it with a clear message.
+      CLASSICAL_PREFIX = "AGE-SECRET-KEY-1"
 
-      # A key file is one 74 character line and perhaps a comment or two.
+      # A key file is one 77 character line and perhaps a comment or two.
       MAX_FILE_BYTES = 4096
 
       # A new key is built under a temporary name in the same directory.
@@ -22,12 +23,24 @@ module AgeSh
       FILE_MODE   = 0o600
 
       struct Key
-        # The public half as an "age1..." string, for known_hosts and logs.
+        # The public half as an "age1pq1..." string, for known_hosts and logs.
         getter public_key : String
         getter public_bytes : Bytes
-        getter secret_bytes : Bytes
+        # SHA256 fingerprint of the public key, for display only.
+        getter fingerprint : String
+        # The expanded private key, built once so a connection does not repeat
+        # the ML-KEM key generation. The seed is not kept.
+        getter private_key : Age::HPKE::XWingSuite::PrivateKey
 
-        def initialize(@public_key : String, @public_bytes : Bytes, @secret_bytes : Bytes)
+        def initialize(@public_key : String, @public_bytes : Bytes, @private_key : Age::HPKE::XWingSuite::PrivateKey)
+          @fingerprint = Crypto::PQKey.fingerprint(@public_bytes)
+        end
+
+        # Expands a 32-byte seed. The caller still owns (and should zeroize) it.
+        def self.from_seed(seed : Bytes) : Key
+          private_key = Crypto::PQKey.expand(seed)
+          public_bytes = private_key.public_key
+          new(Crypto::PQKey.public_key_string(public_bytes), public_bytes, private_key)
         end
       end
 
@@ -58,7 +71,7 @@ module AgeSh
         temp = File.tempfile(TEMP_PREFIX, ".tmp", dir: dir)
         begin
           temp.chmod(FILE_MODE)
-          temp.puts(Age.keygen.secret_key.value)
+          temp.puts(Crypto::PQKey.generate[0])
           temp.flush
           temp.fsync
           publish(temp.path, path)
@@ -84,18 +97,17 @@ module AgeSh
       # group or ACL access, which means the secret is not the server's alone.
       def self.load(path : String, uid : Int32 = LibC.geteuid.to_i32) : Key
         secret = secret_key_line(read_verified(path, uid), path)
-        begin
-          hrp, secret_bytes = Age::Bech32.decode(secret)
-          unless hrp == SECRET_KEY_HRP
-            raise Error.new("unexpected key type #{hrp.inspect}")
-          end
-          unless secret_bytes.size == SECRET_KEY_SIZE
-            raise Error.new("key decodes to #{secret_bytes.size} bytes, expected #{SECRET_KEY_SIZE}")
-          end
-          public_bytes = Age::X25519.public_from_private(secret_bytes)
-          Key.new(Age::Bech32.encode("age", public_bytes), public_bytes, secret_bytes)
-        rescue ex : Age::Error
+        seed = begin
+          Crypto::PQKey.parse_secret(secret)
+        rescue ex : Error
           raise Error.new("invalid host key in #{path}: #{ex.message}")
+        end
+        begin
+          Key.from_seed(seed)
+        rescue ex : Error
+          raise Error.new("invalid host key in #{path}: #{ex.message}")
+        ensure
+          Age::Secure.zeroize(seed)
         end
       end
 
@@ -150,10 +162,20 @@ module AgeSh
         buffer.to_s
       end
 
+      # The first post-quantum key line. Comment lines (as `age-keygen` writes
+      # them) are ignored, and a classical line does not hide a later
+      # post-quantum one; a file with only classical keys is refused by name.
       private def self.secret_key_line(contents : String, path : String) : String
-        line = contents.lines.find { |candidate| candidate.strip.upcase.starts_with?(SECRET_KEY_PREFIX) }
-        raise Error.new("no AGE secret key in host key file #{path}") unless line
-        line.strip.upcase
+        candidates = contents.lines.map(&.strip).reject { |line| line.empty? || line.starts_with?('#') }
+        if line = candidates.find(&.upcase.starts_with?(SECRET_KEY_PREFIX))
+          return line
+        end
+        if candidates.any?(&.upcase.starts_with?(CLASSICAL_PREFIX))
+          raise Error.new(
+            "host key #{path} is a classical X25519 key; classical host keys are no longer supported. " \
+            "Remove the file so that a post-quantum host key is generated, then pin the new key on the clients")
+        end
+        raise Error.new("no AGE post-quantum secret key in host key file #{path}")
       end
     end
   end

@@ -62,11 +62,12 @@ end
 private def fuzz_valid_messages : Array(Bytes)
   key = Bytes.new(32)
   message = Bytes.new(32)
+  ek = Bytes.new(1216)
   [
     AgeSh::Messages.write_version,
-    AgeSh::Messages.write_key_exchange(key, key),
-    AgeSh::Messages.write_host_key(key, key),
-    AgeSh::Messages.write_host_challenge(key, message),
+    AgeSh::Messages.write_key_exchange(ek, key),
+    AgeSh::Messages.write_host_key(Bytes.new(1120), ek),
+    AgeSh::Messages.write_host_challenge(Bytes.new(1120), Bytes.new(48)),
     AgeSh::Messages.write_host_confirm(message),
     AgeSh::Messages.write_auth_request("alice", "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"),
     AgeSh::Messages.write_auth_challenge(key, message),

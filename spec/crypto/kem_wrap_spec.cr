@@ -16,35 +16,37 @@ describe AgeSh::Crypto::KemWrap do
     priv, pub = pq_pair
     payload = Random::Secure.random_bytes(80)
     [KW::HOST, KW::AUTH].each do |labels|
-      enc, sealed, proof = KW.seal(payload, pub, labels)
+      enc, sealed, proof, ss = KW.seal(payload, pub, labels)
       assert_equal PQ::CIPHERTEXT_SIZE, enc.size
       assert_equal payload.size + 16, sealed.size
-      plaintext, proof2 = KW.open(enc, sealed, priv, pub, labels)
+      plaintext, proof2, ss2 = KW.open(enc, sealed, priv, pub, labels)
       assert_equal payload, plaintext
       assert_equal proof, proof2
+      assert_equal ss, ss2
+      assert_equal 32, ss.size
       assert_equal 32, proof.size
     end
   end
 
   it "does not open across HOST and AUTH labels" do
     priv, pub = pq_pair
-    enc, sealed, _ = KW.seal(Random::Secure.random_bytes(32), pub, KW::HOST)
+    enc, sealed, _, _ = KW.seal(Random::Secure.random_bytes(32), pub, KW::HOST)
     assert_raises(AgeSh::Error) { KW.open(enc, sealed, priv, pub, KW::AUTH) }
-    enc, sealed, _ = KW.seal(Random::Secure.random_bytes(32), pub, KW::AUTH)
+    enc, sealed, _, _ = KW.seal(Random::Secure.random_bytes(32), pub, KW::AUTH)
     assert_raises(AgeSh::Error) { KW.open(enc, sealed, priv, pub, KW::HOST) }
   end
 
   it "fails for a different recipient key" do
     _, pub = pq_pair
     other_priv, other_pub = pq_pair
-    enc, sealed, _ = KW.seal(Random::Secure.random_bytes(32), pub, KW::AUTH)
+    enc, sealed, _, _ = KW.seal(Random::Secure.random_bytes(32), pub, KW::AUTH)
     assert_raises(AgeSh::Error) { KW.open(enc, sealed, other_priv, other_pub, KW::AUTH) }
     assert_raises(AgeSh::Error) { KW.open(enc, sealed, other_priv, pub, KW::AUTH) }
   end
 
   it "fails with one uniform message for tampered enc or sealed" do
     priv, pub = pq_pair
-    enc, sealed, _ = KW.seal(Random::Secure.random_bytes(32), pub, KW::AUTH)
+    enc, sealed, _, _ = KW.seal(Random::Secure.random_bytes(32), pub, KW::AUTH)
     messages = [] of String?
     [0, 100, 1119].each do |i|
       bad = enc.dup
@@ -66,8 +68,8 @@ describe AgeSh::Crypto::KemWrap do
   it "uses fresh keys for every seal" do
     _, pub = pq_pair
     payload = Random::Secure.random_bytes(32)
-    enc1, sealed1, proof1 = KW.seal(payload, pub, KW::AUTH)
-    enc2, sealed2, proof2 = KW.seal(payload, pub, KW::AUTH)
+    enc1, sealed1, proof1, _ = KW.seal(payload, pub, KW::AUTH)
+    enc2, sealed2, proof2, _ = KW.seal(payload, pub, KW::AUTH)
     refute_equal enc1, enc2
     refute_equal sealed1, sealed2
     refute_equal proof1, proof2
@@ -81,8 +83,8 @@ describe AgeSh::Crypto::KemWrap do
     refute_equal KW::HOST.proof_key_info, KW::AUTH.proof_key_info
     refute_equal KW::HOST.wrap_key_info, KW::HOST.proof_key_info
     _, pub = pq_pair
-    _, _, host_proof = KW.seal(Random::Secure.random_bytes(32), pub, KW::HOST)
-    _, _, auth_proof = KW.seal(Random::Secure.random_bytes(32), pub, KW::AUTH)
+    _, _, host_proof, _ = KW.seal(Random::Secure.random_bytes(32), pub, KW::HOST)
+    _, _, auth_proof, _ = KW.seal(Random::Secure.random_bytes(32), pub, KW::AUTH)
     refute_equal host_proof, auth_proof
   end
 
@@ -91,7 +93,7 @@ describe AgeSh::Crypto::KemWrap do
     payload = Random::Secure.random_bytes(32)
     assert_raises(AgeSh::Error) { KW.seal(Bytes.new(0), pub, KW::AUTH) }
     assert_raises(AgeSh::Error) { KW.seal(payload, pub[0, 1215], KW::AUTH) }
-    enc, sealed, _ = KW.seal(payload, pub, KW::AUTH)
+    enc, sealed, _, _ = KW.seal(payload, pub, KW::AUTH)
     assert_raises(AgeSh::Error) { KW.open(enc[0, 1119], sealed, priv, pub, KW::AUTH) }
     assert_raises(AgeSh::Error) { KW.open(enc, sealed, priv, pub[0, 1215], KW::AUTH) }
     assert_raises(AgeSh::Error) { KW.open(enc, sealed[0, 16], priv, pub, KW::AUTH) }

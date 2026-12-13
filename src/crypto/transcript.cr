@@ -2,38 +2,83 @@ require "age-crystal"
 
 module AgeSh
   module Crypto
-    # Binds the authentication challenge-response to the handshake that produced
-    # the transport keys, so a relay cannot splice two independent sessions.
+    # Transcript hashes and proofs. Every hashed field has a fixed length, which
+    # is enforced, so the plain concatenation is unambiguous. H1 and H2 bind the
+    # handshake; the authentication proof is bound to H2, so a relay cannot
+    # splice two independent sessions.
     module Transcript
-      PUBKEY_SIZE = 32
       DIGEST_SIZE = 32
 
-      # SHA256(label || version || client_pub || server_pub || host_pub || nonce).
-      #
-      # Everything that identifies this session on the wire is inside: the
-      # protocol version (so a downgrade cannot go unnoticed), both ephemeral
-      # keys, the server's long-term host key and the client's nonce. A proof
-      # over this digest is therefore bound to one exact connection.
-      def self.digest(
-        client_pub : Bytes,
-        server_pub : Bytes,
-        host_pub : Bytes,
+      HOST_CHALLENGE_SEALED_SIZE = DIGEST_SIZE + 16
+
+      # H1 = SHA-256(label || version || nonce || ek || ct || host_pk): binds
+      # the client nonce, the ephemeral key exchange and the host key.
+      def self.relay_binding(
         nonce : Bytes,
+        ek : Bytes,
+        ct : Bytes,
+        host_pk : Bytes,
         version : UInt8 = Constants::PROTOCOL_VERSION,
       ) : Bytes
-        require_size!(client_pub, PUBKEY_SIZE, "Client pubkey")
-        require_size!(server_pub, PUBKEY_SIZE, "Server pubkey")
-        require_size!(host_pub, PUBKEY_SIZE, "Host pubkey")
         require_size!(nonce, Constants::NONCE_SIZE, "Client nonce")
-
-        io = IO::Memory.new(Constants::TRANSCRIPT_INFO.bytesize + 1 + PUBKEY_SIZE * 3 + Constants::NONCE_SIZE)
-        io.write(Constants::TRANSCRIPT_INFO.to_slice)
+        require_size!(ek, PQKey::PUBLIC_KEY_SIZE, "Ephemeral key")
+        require_size!(ct, PQKey::CIPHERTEXT_SIZE, "Ciphertext")
+        require_size!(host_pk, PQKey::PUBLIC_KEY_SIZE, "Host key")
+        io = IO::Memory.new
+        io.write(Constants::V9_H1_INFO.to_slice)
         io.write_byte(version)
-        io.write(client_pub)
-        io.write(server_pub)
-        io.write(host_pub)
         io.write(nonce)
+        io.write(ek)
+        io.write(ct)
+        io.write(host_pk)
         Age::SHA256.digest(io.to_slice)
+      end
+
+      # H2 = SHA-256(label || h1 || host_challenge_enc || host_challenge_ct ||
+      # host_proof). All fields are fixed-length (32, 1120, 48 and 32 bytes),
+      # which is enforced.
+      def self.session_hash(h1 : Bytes, host_challenge_enc : Bytes, host_challenge_ct : Bytes, host_proof : Bytes) : Bytes
+        require_size!(h1, DIGEST_SIZE, "H1")
+        require_size!(host_challenge_enc, PQKey::CIPHERTEXT_SIZE, "Host challenge encapsulation")
+        require_size!(host_challenge_ct, HOST_CHALLENGE_SEALED_SIZE, "Sealed host challenge")
+        require_size!(host_proof, DIGEST_SIZE, "Host proof")
+        io = IO::Memory.new
+        io.write(Constants::V9_H2_INFO.to_slice)
+        io.write(h1)
+        io.write(host_challenge_enc)
+        io.write(host_challenge_ct)
+        io.write(host_proof)
+        Age::SHA256.digest(io.to_slice)
+      end
+
+      # HMAC-SHA256(proof_key, label || challenge || h2).
+      def self.auth_proof_v9(proof_key : Bytes, challenge : Bytes, h2 : Bytes) : Bytes
+        require_size!(proof_key, 32, "Proof key")
+        require_size!(challenge, Constants::CHALLENGE_SIZE, "Challenge")
+        require_size!(h2, DIGEST_SIZE, "H2")
+        io = IO::Memory.new
+        io.write(Constants::V9_AUTH_PROOF_INFO.to_slice)
+        io.write(challenge)
+        io.write(h2)
+        Age::HMAC.digest(proof_key, io.to_slice)
+      end
+
+      # HMAC-SHA256(proof_key, h1): the server's proof that it opened the host
+      # challenge.
+      def self.host_proof_v9(proof_key : Bytes, h1 : Bytes) : Bytes
+        require_size!(proof_key, 32, "Proof key")
+        require_size!(h1, DIGEST_SIZE, "H1")
+        Age::HMAC.digest(proof_key, h1)
+      end
+
+      # direction.mac(label || h2). The key confirmation is never part of any
+      # hash.
+      def self.confirmation_v9(direction : Transport::Direction, h2 : Bytes) : Bytes
+        require_size!(h2, DIGEST_SIZE, "H2")
+        io = IO::Memory.new
+        io.write(Constants::V9_KEY_CONFIRM_INFO.to_slice)
+        io.write(h2)
+        direction.mac(io.to_slice)
       end
 
       # HMAC-SHA256(wrap_secret, label || challenge || transcript).
@@ -47,17 +92,6 @@ module AgeSh
         require_size!(challenge, Constants::CHALLENGE_SIZE, "Challenge")
         require_size!(transcript, DIGEST_SIZE, "Transcript")
         Age::HMAC.digest(wrap_secret, material(Constants::AUTH_PROOF_INFO, challenge, transcript))
-      end
-
-      # HMAC-SHA256(wrap_secret, label || material): the server's answer to the
-      # host key challenge.
-      #
-      # The material is public, so echoing it would prove nothing. `wrap_secret`
-      # is known only to the client that made the wrap and to the holder of the
-      # host secret key.
-      def self.host_proof(wrap_secret : Bytes, material : Bytes) : Bytes
-        require_size!(wrap_secret, 32, "Wrap secret")
-        Age::HMAC.digest(wrap_secret, material(Constants::HOST_PROOF_INFO, material))
       end
 
       # HMAC-SHA256(direction_mac_key, label || transcript): the key confirmation a

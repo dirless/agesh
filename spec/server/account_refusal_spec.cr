@@ -20,10 +20,7 @@ private def policy_user(uid : Int32) : AgeSh::UserInfo
 end
 
 private def refusal_host_key : AgeSh::Server::HostKey::Key
-  keypair = Age.keygen
-  _, public_bytes = Age::Bech32.decode(keypair.public_key.value)
-  _, secret_bytes = Age::Bech32.decode(keypair.secret_key.value.downcase)
-  AgeSh::Server::HostKey::Key.new(keypair.public_key.value, public_bytes, secret_bytes)
+  spec_host_key
 end
 
 # Authenticates against a `Connection` whose account has `shell` as its login
@@ -57,9 +54,7 @@ private def session_answer(shell : String?, setup : Bytes, uid : LibC::UidT = Li
     end
 
     result = AgeSh::Handshake.client(socket, host_key.public_bytes)
-    transcript = AgeSh::Crypto::Transcript.digest(
-      result.client_pub, result.server_pub, result.host_pub, result.nonce
-    )
+    transcript = result.transcript
     AgeSh::Authentication.client(
       result.transport, socket, transcript, username,
       keypair.public_key.value, secret_bytes, public_bytes

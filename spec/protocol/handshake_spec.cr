@@ -2,36 +2,118 @@ require "file_utils"
 require "socket"
 require "../support/minitest_helper"
 
+private alias PQ = AgeSh::Crypto::PQKey
+private alias HS = AgeSh::Handshake
+
 private def wire_message(payload : Bytes) : Bytes
   io = IO::Memory.new
   AgeSh::Framer.write_message(io, payload)
   io.to_slice.dup
 end
 
-private def with_temp_host_key(&block : AgeSh::Server::HostKey::Key ->) : Nil
-  dir = File.tempname("agesh-handshake-spec")
-  Dir.mkdir_p(dir, mode: 0o700)
+# A message of `type` and `size` bytes in total, for a length the writers refuse.
+private def raw_message(type : UInt8, size : Int32) : Bytes
+  message = Bytes.new(size)
+  message[0] = type
+  message
+end
+
+# Runs the real `Handshake.server` on one end of a socket pair and hands the
+# other end to the block, which plays the client by hand. The channel carries
+# the server's result or what it raised. Closing the server's end once it has
+# finished lets the block observe that nothing more was sent.
+private def with_server(
+  host_key : AgeSh::Server::HostKey::Key,
+  &block : (DuplexIO, UNIXSocket, Channel(HS::ServerResult | Exception)) ->
+) : Nil
+  client_side, server_side = UNIXSocket.pair
+  outcomes = Channel(HS::ServerResult | Exception).new(1)
+  spawn do
+    outcomes.send(HS.server(DuplexIO.new(server_side, server_side), host_key))
+  rescue ex
+    outcomes.send(ex)
+  end
   begin
-    block.call(AgeSh::Server::HostKey.load_or_generate(File.join(dir, "host_key")))
+    block.call(DuplexIO.new(client_side, client_side), server_side, outcomes)
   ensure
-    FileUtils.rm_rf(dir)
+    client_side.close rescue nil
+    server_side.close rescue nil
   end
 end
 
-describe AgeSh::Handshake do
-  it "derives matching transport keys on both sides" do
-    client_priv, client_pub = Age::X25519.generate_keypair
-    server_priv, server_pub = Age::X25519.generate_keypair
-
-    client_shared = Age::X25519.shared_secret(client_priv, server_pub)
-    server_shared = Age::X25519.shared_secret(server_priv, client_pub)
-    assert_equal server_shared, client_shared
-
-    client_key = AgeSh::Crypto::SessionKey.derive(client_shared, client_pub, server_pub)
-    server_key = AgeSh::Crypto::SessionKey.derive(server_shared, client_pub, server_pub)
-    assert_equal server_key, client_key
+# Runs the real `Handshake.client` on one end of a socket pair and hands the
+# other end to the block, which plays the server by hand.
+private def with_client(
+  expected : Bytes?,
+  &block : (DuplexIO, Channel(HS::ClientResult | Exception)) ->
+) : Nil
+  client_side, server_side = UNIXSocket.pair
+  outcomes = Channel(HS::ClientResult | Exception).new(1)
+  spawn do
+    outcomes.send(HS.client(DuplexIO.new(client_side, client_side), expected))
+  rescue ex
+    outcomes.send(ex)
   end
+  begin
+    block.call(DuplexIO.new(server_side, server_side), outcomes)
+  ensure
+    client_side.close rescue nil
+    server_side.close rescue nil
+  end
+end
 
+# What a client sends before the host challenge, and what it learns.
+private record ClientStart, ephemeral : Age::HPKE::XWingSuite::PrivateKey, ek : Bytes, nonce : Bytes, ct : Bytes, host_pk : Bytes
+
+# Plays a client up to the point where it holds the server's HOST_KEY.
+private def start_client(io : IO, ek_override : Bytes? = nil) : ClientStart
+  AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
+  AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
+  ephemeral = PQ.expand(Random::Secure.random_bytes(32))
+  ek = ek_override || ephemeral.public_key
+  nonce = Random::Secure.random_bytes(AgeSh::Constants::NONCE_SIZE)
+  AgeSh::Framer.write_message(io, AgeSh::Messages.write_key_exchange(ek, nonce))
+  ct, host_pk = AgeSh::Messages.read_host_key(AgeSh::Framer.read_message(io))
+  ClientStart.new(ephemeral, ek, nonce, ct, host_pk)
+end
+
+# The server's outcome, which must be a protocol error.
+private def server_error(outcomes : Channel(HS::ServerResult | Exception)) : AgeSh::Error
+  case outcome = outcomes.receive
+  when AgeSh::Error
+    outcome
+  when Exception
+    raise "expected an AgeSh::Error, got #{outcome.class}: #{outcome.message}"
+  else
+    raise "the server completed the handshake"
+  end
+end
+
+private def client_error(outcomes : Channel(HS::ClientResult | Exception)) : AgeSh::Error
+  case outcome = outcomes.receive
+  when AgeSh::Error
+    outcome
+  when Exception
+    raise "expected an AgeSh::Error, got #{outcome.class}: #{outcome.message}"
+  else
+    raise "the client completed the handshake"
+  end
+end
+
+# Plays a server up to the point where the client has sent its challenge.
+# Returns the client's key exchange values and its challenge.
+private def play_server_until_challenge(io : IO, host_key : AgeSh::Server::HostKey::Key, ct_override : Bytes? = nil) : {Bytes, Bytes, Bytes, Bytes, Bytes}
+  AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
+  AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
+  ek, nonce = AgeSh::Messages.read_key_exchange(AgeSh::Framer.read_message(io))
+  _, ct = PQ.encap(ek)
+  ct = ct_override || ct
+  AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_key(ct, host_key.public_bytes))
+  enc, sealed = AgeSh::Messages.read_host_challenge(AgeSh::Framer.read_message(io))
+  {ek, nonce, ct, enc, sealed}
+end
+
+describe AgeSh::Handshake do
   it "creates compatible transport sessions for client and server" do
     transport_key = Random::Secure.random_bytes(32)
     client = AgeSh::Transport::Session.new(transport_key, AgeSh::Transport::Role::Client)
@@ -50,125 +132,292 @@ describe AgeSh::Handshake do
     assert_equal "world", String.new(payload)
   end
 
-  it "binds the host material to both ephemeral keys and the host key" do
-    client_pub = Random::Secure.random_bytes(AgeSh::Constants::KEY_SIZE)
-    server_pub = Random::Secure.random_bytes(AgeSh::Constants::KEY_SIZE)
-    host_pub = Random::Secure.random_bytes(AgeSh::Constants::KEY_SIZE)
-    nonce = Random::Secure.random_bytes(AgeSh::Constants::NONCE_SIZE)
-
-    material = AgeSh::Handshake.host_material(nonce, client_pub, server_pub, host_pub)
-    assert_equal material, AgeSh::Handshake.host_material(nonce, client_pub, server_pub, host_pub)
-    refute_equal material, AgeSh::Handshake.host_material(nonce, server_pub, client_pub, host_pub)
-    refute_equal material, AgeSh::Handshake.host_material(Random::Secure.random_bytes(AgeSh::Constants::NONCE_SIZE), client_pub, server_pub, host_pub)
+  it "speaks protocol version 9 only" do
+    assert_equal 9_u8, AgeSh::Constants::PROTOCOL_VERSION
   end
 
   it "refuses a server that announces another version" do
-    reply = wire_message(AgeSh::Messages.write_version(AgeSh::Constants::PROTOCOL_VERSION + 1_u8))
-    io = DuplexIO.new(IO::Memory.new(reply), IO::Memory.new)
+    [8_u8, 10_u8].each do |other|
+      reply = wire_message(AgeSh::Messages.write_version(other))
+      io = DuplexIO.new(IO::Memory.new(reply), IO::Memory.new)
 
-    error = assert_raises(AgeSh::Error) { AgeSh::Handshake.client(io, nil) }
-    assert_includes error.message.to_s, "Unsupported server version"
+      error = assert_raises(AgeSh::Error) { HS.client(io, nil) }
+      assert_includes error.message.to_s, "Unsupported server version"
+    end
   end
 
-  it "refuses a client that announces another version" do
-    greeting = wire_message(AgeSh::Messages.write_version(AgeSh::Constants::PROTOCOL_VERSION + 1_u8))
-    io = DuplexIO.new(IO::Memory.new(greeting), IO::Memory.new)
+  it "refuses a client that announces another version, without answering" do
+    [8_u8, 10_u8].each do |other|
+      greeting = wire_message(AgeSh::Messages.write_version(other))
+      output = IO::Memory.new
+      io = DuplexIO.new(IO::Memory.new(greeting), output)
 
-    with_temp_host_key do |host_key|
-      error = assert_raises(AgeSh::Error) { AgeSh::Handshake.server(io, host_key) }
+      error = assert_raises(AgeSh::Error) { HS.server(io, spec_host_key) }
       assert_includes error.message.to_s, "Unsupported client version"
+      assert_equal 0, output.size
     end
   end
 
-  # A low-order point makes the age shard raise its own Age::Error. That is a
-  # hostile handshake value, so the caller must see a protocol error and a clean
-  # message rather than an unhandled exception.
-  it "reports a low-order host key as a protocol error" do
-    _, server_pub = Age::X25519.generate_keypair
-    low_order = Bytes.new(AgeSh::Constants::KEY_SIZE)
-
-    reply = IO::Memory.new
-    AgeSh::Framer.write_message(reply, AgeSh::Messages.write_version)
-    AgeSh::Framer.write_message(reply, AgeSh::Messages.write_host_key(server_pub, low_order))
-    reply.rewind
-
-    error = assert_raises(AgeSh::Error) do
-      AgeSh::Handshake.client(DuplexIO.new(reply, IO::Memory.new), nil)
-    end
-    assert_includes error.message.to_s, "X25519"
+  it "reports the host key as an age1pq string" do
+    host_key = spec_host_key
+    assert_equal host_key.public_key, HS.host_key_string(host_key.public_bytes)
+    assert host_key.public_key.starts_with?("age1pq1")
   end
 
-  # An on-path attacker sees every value on the wire and can announce the pinned
-  # public key, but cannot unwrap the challenge, so the best it can do is MAC the
-  # public material under a key of its own.
-  it "refuses an impostor that does not hold the host secret key" do
-    with_temp_host_key do |host_key|
-      client_side, server_side = UNIXSocket.pair
-      outcomes = Channel(AgeSh::Handshake::ClientResult | Exception).new(1)
-      spawn do
-        io = DuplexIO.new(client_side, client_side)
-        outcomes.send(AgeSh::Handshake.client(io, host_key.public_bytes))
-      rescue ex
-        outcomes.send(ex)
-      end
-
-      begin
-        io = DuplexIO.new(server_side, server_side)
-        AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
-        AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
-        client_pub, nonce = AgeSh::Messages.read_key_exchange(AgeSh::Framer.read_message(io))
-        _, server_pub = Age::X25519.generate_keypair
-        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_key(server_pub, host_key.public_bytes))
-        AgeSh::Framer.read_message(io)
-
-        material = AgeSh::Handshake.host_material(nonce, client_pub, server_pub, host_key.public_bytes)
-        guess = AgeSh::Crypto::Transcript.host_proof(Random::Secure.random_bytes(32), material)
-        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_confirm(guess))
-
-        outcome = outcomes.receive
-        flunk "the client accepted an impostor" unless outcome.is_a?(AgeSh::Error)
-        assert_includes outcome.message.to_s, "Host key confirmation"
-      ensure
-        client_side.close rescue nil
-        server_side.close rescue nil
-      end
-    end
+  it "wipes a spent ephemeral key, so it cannot decapsulate again" do
+    ephemeral = PQ.expand(Random::Secure.random_bytes(32))
+    _, ct = PQ.encap(ephemeral.public_key)
+    ephemeral.wipe
+    assert_raises(AgeSh::Error) { PQ.decap(ephemeral, ct) }
   end
 
-  it "reports a low-order client key as a protocol error on the server" do
-    with_temp_host_key do |host_key|
-      client_side, server_side = UNIXSocket.pair
-      outcomes = Channel(AgeSh::Handshake::ServerResult | Exception).new(1)
-      spawn do
-        outcomes.send(AgeSh::Handshake.server(DuplexIO.new(server_side, server_side), host_key))
-      rescue ex
-        outcomes.send(ex)
+  describe "server side" do
+    it "completes a handshake with a client that follows the protocol" do
+      host_key = spec_host_key
+      with_server(host_key) do |io, _socket, outcomes|
+        start = start_client(io)
+        ss_e = PQ.decap(start.ephemeral, start.ct)
+        h1 = AgeSh::Crypto::Transcript.relay_binding(start.nonce, start.ek, start.ct, start.host_pk)
+        enc, sealed, proof_key, ss_h = AgeSh::Crypto::KemWrap.seal(h1, start.host_pk, AgeSh::Crypto::KemWrap::HOST)
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_challenge(enc, sealed))
+        proof = AgeSh::Messages.read_host_confirm(AgeSh::Framer.read_message(io))
+        assert_equal AgeSh::Crypto::Transcript.host_proof_v9(proof_key, h1), proof
+
+        h2 = AgeSh::Crypto::Transcript.session_hash(h1, enc, sealed, proof)
+        result = outcomes.receive
+        flunk "the server failed: #{result.as(Exception).message}" if result.is_a?(Exception)
+        assert_equal h2, result.transcript
+
+        key = AgeSh::Crypto::SessionKey.derive_hybrid(ss_e, ss_h, h2)
+        client = AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Client)
+        frame = client.send_frame(AgeSh::Constants::TAG_DATA, "ping".to_slice)
+        tag, payload = result.transport.recv_record(frame[AgeSh::Framer::FRAME_HEADER_SIZE, frame.size - AgeSh::Framer::FRAME_HEADER_SIZE])
+        assert_equal AgeSh::Constants::TAG_DATA, tag
+        assert_equal "ping", String.new(payload)
       end
+    end
 
-      begin
-        low_order = Bytes.new(AgeSh::Constants::KEY_SIZE)
-        nonce = Random::Secure.random_bytes(AgeSh::Constants::NONCE_SIZE)
-        io = DuplexIO.new(client_side, client_side)
-
-        # Play the client far enough to pass the host challenge, so the failure
-        # is the X25519 exchange with the low-order key that follows it.
-        AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
-        AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
-        AgeSh::Framer.write_message(io, AgeSh::Messages.write_key_exchange(low_order, nonce))
-        server_pub, host_pub = AgeSh::Messages.read_host_key(AgeSh::Framer.read_message(io))
-        material = AgeSh::Handshake.host_material(nonce, low_order, server_pub, host_pub)
-        wrap_ephem, wrapped = AgeSh::Crypto::AuthWrap.wrap(material, host_pub, AgeSh::Constants::HOST_WRAP_INFO)
-        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_challenge(wrap_ephem, wrapped))
-
-        case outcome = outcomes.receive
-        when AgeSh::Error
-          assert_includes outcome.message.to_s, "X25519"
-        else
-          flunk "expected an AgeSh::Error, got #{outcome.class}"
+    it "refuses a key exchange of the wrong size" do
+      [65, 1 + 1216 + 31, 1 + 1216 + 33, 1 + 1216].each do |size|
+        with_server(spec_host_key) do |io, _socket, outcomes|
+          AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
+          AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
+          AgeSh::Framer.write_message(io, raw_message(AgeSh::Constants::MSG_KEY_EXCHANGE, size))
+          assert_includes server_error(outcomes).message.to_s, "Key exchange message must be"
         end
-      ensure
-        client_side.close rescue nil
-        server_side.close rescue nil
+      end
+    end
+
+    it "refuses an ephemeral key with an unreduced ML-KEM coefficient" do
+      with_server(spec_host_key) do |io, _socket, outcomes|
+        ek = PQ.expand(Random::Secure.random_bytes(32)).public_key
+        ek[0] = 0xFF_u8
+        ek[1] = 0xFF_u8
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
+        AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_key_exchange(ek, Random::Secure.random_bytes(32)))
+        server_error(outcomes)
+      end
+    end
+
+    it "refuses an ephemeral key whose X25519 half is all zero" do
+      with_server(spec_host_key) do |io, _socket, outcomes|
+        ek = PQ.expand(Random::Secure.random_bytes(32)).public_key
+        ek[ek.size - 32, 32].fill(0_u8)
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
+        AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_key_exchange(ek, Random::Secure.random_bytes(32)))
+        server_error(outcomes)
+      end
+    end
+
+    it "refuses a host challenge of the wrong size" do
+      [65, 1 + 1120 + 47, 1 + 1120 + 49, 1 + 1120].each do |size|
+        with_server(spec_host_key) do |io, _socket, outcomes|
+          start_client(io)
+          AgeSh::Framer.write_message(io, raw_message(AgeSh::Constants::MSG_HOST_CHALLENGE, size))
+          assert_includes server_error(outcomes).message.to_s, "Host key challenge must be"
+        end
+      end
+    end
+
+    it "refuses a challenge that does not open under the host key" do
+      with_server(spec_host_key) do |io, socket, outcomes|
+        start_client(io)
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_challenge(
+          Random::Secure.random_bytes(1120), Random::Secure.random_bytes(48)))
+        assert_includes server_error(outcomes).message.to_s, "could not be opened"
+        socket.close
+        assert_raises(AgeSh::Error) { AgeSh::Framer.read_message(io) }
+      end
+    end
+
+    # A relay or another handshake's challenge: sealed to the right key, over
+    # the wrong H1. The server must not answer it, or it would become an oracle
+    # for the host proof of another handshake.
+    it "refuses a challenge sealed over the wrong H1 and sends no confirmation" do
+      with_server(spec_host_key) do |io, socket, outcomes|
+        start = start_client(io)
+        wrong_h1 = AgeSh::Crypto::Transcript.relay_binding(
+          Random::Secure.random_bytes(32), start.ek, start.ct, start.host_pk)
+        enc, sealed, _, _ = AgeSh::Crypto::KemWrap.seal(wrong_h1, start.host_pk, AgeSh::Crypto::KemWrap::HOST)
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_challenge(enc, sealed))
+
+        assert_includes server_error(outcomes).message.to_s, "not bound to this handshake"
+        socket.close
+        assert_raises(AgeSh::Error) { AgeSh::Framer.read_message(io) }
+      end
+    end
+
+    it "refuses a challenge sealed under the auth labels" do
+      with_server(spec_host_key) do |io, _socket, outcomes|
+        start = start_client(io)
+        h1 = AgeSh::Crypto::Transcript.relay_binding(start.nonce, start.ek, start.ct, start.host_pk)
+        enc, sealed, _, _ = AgeSh::Crypto::KemWrap.seal(h1, start.host_pk, AgeSh::Crypto::KemWrap::AUTH)
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_challenge(enc, sealed))
+        assert_includes server_error(outcomes).message.to_s, "could not be opened"
+      end
+    end
+
+    it "refuses a hostile peer without leaking anything but AgeSh::Error" do
+      rng = Random.new(35)
+      20.times do
+        with_server(spec_host_key) do |io, socket, outcomes|
+          start = start_client(io)
+          h1 = AgeSh::Crypto::Transcript.relay_binding(start.nonce, start.ek, start.ct, start.host_pk)
+          enc, sealed, _, _ = AgeSh::Crypto::KemWrap.seal(h1, start.host_pk, AgeSh::Crypto::KemWrap::HOST)
+          enc = enc.dup
+          sealed = sealed.dup
+          target = rng.next_bool ? enc : sealed
+          target[rng.rand(target.size)] ^= (1_u8 << rng.rand(8))
+          AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_challenge(enc, sealed))
+          server_error(outcomes)
+          socket.close
+        end
+      end
+    end
+  end
+
+  describe "client side" do
+    it "refuses a host key message of the wrong size" do
+      [65, 1 + 1120 + 1215, 1 + 1120 + 1217, 1 + 1120].each do |size|
+        with_client(nil) do |io, outcomes|
+          AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
+          AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
+          AgeSh::Framer.read_message(io)
+          AgeSh::Framer.write_message(io, raw_message(AgeSh::Constants::MSG_HOST_KEY, size))
+          assert_includes client_error(outcomes).message.to_s, "Host key message must be"
+        end
+      end
+    end
+
+    it "refuses a ciphertext whose X25519 half is all zero" do
+      with_client(nil) do |io, outcomes|
+        AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
+        ek, _ = AgeSh::Messages.read_key_exchange(AgeSh::Framer.read_message(io))
+        _, ct = PQ.encap(ek)
+        ct[ct.size - 32, 32].fill(0_u8)
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_key(ct, spec_host_key.public_bytes))
+        client_error(outcomes)
+      end
+    end
+
+    it "refuses a host key that is not a valid X-Wing key" do
+      with_client(nil) do |io, outcomes|
+        AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
+        ek, _ = AgeSh::Messages.read_key_exchange(AgeSh::Framer.read_message(io))
+        _, ct = PQ.encap(ek)
+        host_pk = spec_host_key.public_bytes.dup
+        host_pk[0] = 0xFF_u8
+        host_pk[1] = 0xFF_u8
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_key(ct, host_pk))
+        client_error(outcomes)
+      end
+    end
+
+    it "refuses a confirmation of the wrong size" do
+      host_key = spec_host_key
+      [1, 1 + 31, 1 + 33].each do |size|
+        with_client(nil) do |io, outcomes|
+          play_server_until_challenge(io, host_key)
+          AgeSh::Framer.write_message(io, raw_message(AgeSh::Constants::MSG_HOST_CONFIRM, size))
+          assert_includes client_error(outcomes).message.to_s, "Host key confirmation must be"
+        end
+      end
+    end
+
+    # An on-path attacker sees every value on the wire and can announce the
+    # pinned public key, but cannot open the challenge, so the best it can do is
+    # MAC with a key of its own.
+    it "refuses an impostor that does not hold the host secret key" do
+      host_key = spec_host_key
+      with_client(host_key.public_bytes) do |io, outcomes|
+        play_server_until_challenge(io, host_key)
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_confirm(Random::Secure.random_bytes(32)))
+        assert_includes client_error(outcomes).message.to_s, "Host key confirmation"
+      end
+    end
+
+    it "refuses a forged host proof computed over the wrong H1" do
+      host_key = spec_host_key
+      with_client(host_key.public_bytes) do |io, outcomes|
+        ek, nonce, ct, enc, sealed = play_server_until_challenge(io, host_key)
+        h1 = AgeSh::Crypto::Transcript.relay_binding(nonce, ek, ct, host_key.public_bytes)
+        plaintext, proof_key, _ = AgeSh::Crypto::KemWrap.open(
+          enc, sealed, host_key.private_key, host_key.public_bytes, AgeSh::Crypto::KemWrap::HOST)
+        assert_equal h1, plaintext
+        # The right key, over the wrong message.
+        forged = AgeSh::Crypto::Transcript.host_proof_v9(proof_key, Random::Secure.random_bytes(32))
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_confirm(forged))
+        assert_includes client_error(outcomes).message.to_s, "Host key confirmation"
+      end
+    end
+
+    it "accepts the real server's proof" do
+      host_key = spec_host_key
+      with_client(host_key.public_bytes) do |io, outcomes|
+        ek, nonce, ct, enc, sealed = play_server_until_challenge(io, host_key)
+        h1 = AgeSh::Crypto::Transcript.relay_binding(nonce, ek, ct, host_key.public_bytes)
+        _, proof_key, _ = AgeSh::Crypto::KemWrap.open(
+          enc, sealed, host_key.private_key, host_key.public_bytes, AgeSh::Crypto::KemWrap::HOST)
+        proof = AgeSh::Crypto::Transcript.host_proof_v9(proof_key, h1)
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_confirm(proof))
+        result = outcomes.receive
+        flunk "the client failed: #{result.as(Exception).message}" if result.is_a?(Exception)
+        assert result.host_key_known?
+        assert_equal AgeSh::Crypto::Transcript.session_hash(h1, enc, sealed, proof), result.transcript
+      end
+    end
+
+    it "names both fingerprints, never the full key, on a pin mismatch" do
+      host_key = spec_host_key
+      pinned = spec_host_key
+      with_client(pinned.public_bytes) do |io, outcomes|
+        AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
+        ek, _ = AgeSh::Messages.read_key_exchange(AgeSh::Framer.read_message(io))
+        _, ct = PQ.encap(ek)
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_key(ct, host_key.public_bytes))
+        message = client_error(outcomes).message.to_s
+        assert_includes message, "Host key mismatch"
+        assert_includes message, pinned.fingerprint
+        assert_includes message, host_key.fingerprint
+        refute_includes message, host_key.public_key
+        refute_includes message, pinned.public_key
+      end
+    end
+
+    it "does not accept a pin that differs only in the length" do
+      host_key = spec_host_key
+      with_client(host_key.public_bytes[0, 1215]) do |io, outcomes|
+        AgeSh::Messages.read_version(AgeSh::Framer.read_message(io))
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_version)
+        ek, _ = AgeSh::Messages.read_key_exchange(AgeSh::Framer.read_message(io))
+        _, ct = PQ.encap(ek)
+        AgeSh::Framer.write_message(io, AgeSh::Messages.write_host_key(ct, host_key.public_bytes))
+        assert_includes client_error(outcomes).message.to_s, "Host key mismatch"
       end
     end
   end

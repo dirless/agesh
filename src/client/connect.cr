@@ -30,49 +30,50 @@ module AgeSh
         result = Handshake.client(io, expected)
 
         unless result.host_key_known?
-          key = Handshake.host_key_string(result.host_pub)
-          raise Error.new(unknown_host_message(host, port, key, known_hosts.path)) if strict
-          known_hosts.record(host, port, key)
-          log_first_contact(log, "#{host}:#{port}", known_hosts.path, key)
+          fingerprint = Crypto::PQKey.fingerprint(result.host_pub)
+          raise Error.new(unknown_host_message(host, port, fingerprint)) if strict
+          known_hosts.record(host, port, Handshake.host_key_string(result.host_pub))
+          log_first_contact(log, "#{host}:#{port}", known_hosts.path, fingerprint)
         end
 
-        transcript = Crypto::Transcript.digest(result.client_pub, result.server_pub, result.host_pub, result.nonce)
-        {result.transport, transcript}
+        {result.transport, result.transcript}
       end
 
       # Strict mode ends here, before authentication: nothing was sent yet. The
-      # key is printed so the user can compare it with the server's own output
-      # over another channel before pinning it.
-      private def self.unknown_host_message(host : String, port : Int32, key : String, path : String) : String
+      # fingerprint is printed so the user can compare it with the one the
+      # server printed at startup over another channel before pinning it. It is
+      # display only; the pin itself is the full public key.
+      private def self.unknown_host_message(host : String, port : Int32, fingerprint : String) : String
         label = Sanitize.text("#{host}:#{port}", LOG_LIMIT)
         "the host key of #{label} is not known and strict host key checking is on " \
-        "(--strict-host-keys or #{STRICT_ENV}); the server presented #{Sanitize.text(key, LOG_LIMIT)}. " \
-        "Compare it with the key the server printed at startup, then pin it by connecting once without " \
-        "strict checking or by adding the line \"#{label} #{Sanitize.text(key, LOG_LIMIT)}\" to #{Sanitize.text(path, LOG_LIMIT)}"
+        "(--strict-host-keys or #{STRICT_ENV}); the server presented the key with fingerprint " \
+        "#{Sanitize.text(fingerprint, LOG_LIMIT)}. Compare it with the fingerprint the server printed " \
+        "at startup, then pin the key by connecting once without strict checking"
       end
 
-      # The key is printed so that it can be compared with the one the server
-      # prints at startup. The host and path come from the command line or the
-      # environment, so nothing is printed with its control characters.
-      private def self.log_first_contact(log : IO, server : String, path : String, key : String) : Nil
+      # The fingerprint is printed so that it can be compared with the one the
+      # server prints at startup. The host and path come from the command line or
+      # the environment, so nothing is printed with its control characters.
+      private def self.log_first_contact(log : IO, server : String, path : String, fingerprint : String) : Nil
         log.puts "Warning: permanently added the host key for #{Sanitize.text(server, LOG_LIMIT)} " \
-                 "to #{Sanitize.text(path, LOG_LIMIT)}: #{Sanitize.text(key, LOG_LIMIT)}"
+                 "to #{Sanitize.text(path, LOG_LIMIT)}: #{Sanitize.text(fingerprint, LOG_LIMIT)}"
       end
 
-      # The pinned host key for this server, as raw X25519 bytes, or nil when the
-      # server has never been seen. A malformed entry is an error rather than a
-      # silent first contact, because ignoring it would drop the pin.
+      # The pinned host key for this server, as raw X-Wing public key bytes, or
+      # nil when the server has never been seen. A malformed entry is an error
+      # rather than a silent first contact, because ignoring it would drop the
+      # pin. So is a classical entry: the server now has a post-quantum key.
       private def self.pinned_key(known_hosts : KnownHosts, host : String, port : Int32) : Bytes?
         pinned = known_hosts.lookup(host, port)
         return unless pinned
         begin
-          _, bytes = Age::Bech32.decode(pinned)
-          unless bytes.size == Constants::KEY_SIZE
-            raise Error.new("known_hosts entry for #{host}:#{port} decodes to #{bytes.size} bytes, expected #{Constants::KEY_SIZE}")
-          end
-          bytes
-        rescue ex : Age::Error
-          raise Error.new("known_hosts entry for #{host}:#{port} is not a valid AGE key: #{ex.message}")
+          Crypto::PQKey.parse_public(pinned)
+        rescue ex : Error
+          label = Sanitize.text("#{host}:#{port}", LOG_LIMIT)
+          raise Error.new(
+            "the known_hosts entry for #{label} is not a post-quantum host key (#{Sanitize.text(ex.message || "invalid", LOG_LIMIT)}); " \
+            "the server now has a post-quantum host key, so remove that stale line from " \
+            "#{Sanitize.text(known_hosts.path, LOG_LIMIT)} and connect again")
         end
       end
     end
