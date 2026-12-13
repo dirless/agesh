@@ -25,7 +25,7 @@ module AgeSh
       Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, request))
 
       # Read auth challenge (or rejection if key is unauthorized)
-      encrypted_challenge = Framer.read_message(io)
+      encrypted_challenge = Framer.read_message(io, Messages::MAX_AUTH_CHALLENGE_FRAME)
       _, challenge_data = transport.recv_record(encrypted_challenge)
       first = challenge_data[0]?
       raise Error.new("Auth failed: empty auth payload") unless first
@@ -64,7 +64,7 @@ module AgeSh
       Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, response))
 
       # Read auth result and verify the server's key confirmation
-      encrypted_result = Framer.read_message(io)
+      encrypted_result = Framer.read_message(io, Messages::MAX_AUTH_RESULT_FRAME)
       _, result_data = transport.recv_record(encrypted_result)
       success, message, confirmation = Messages.read_auth_result(result_data)
       raise Error.new("Auth failed: #{Sanitize.text(message)}") unless success
@@ -95,7 +95,7 @@ module AgeSh
       peer : String = "unknown",
     ) : String
       # Read auth request
-      encrypted_request = Framer.read_message(io)
+      encrypted_request = Framer.read_message(io, Messages::MAX_AUTH_REQUEST_FRAME)
       _, request_data = transport.recv_record(encrypted_request)
       username, pubkey_str = begin
         Messages.read_auth_request(request_data)
@@ -139,7 +139,7 @@ module AgeSh
       Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, challenge_msg))
 
       # Read response
-      encrypted_response = Framer.read_message(io)
+      encrypted_response = Framer.read_message(io, Messages::MAX_AUTH_RESPONSE_FRAME)
       _, response_data = transport.recv_record(encrypted_response)
       response = Messages.read_auth_response(response_data)
 

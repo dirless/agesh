@@ -8,8 +8,11 @@ module AgeSh
     FRAME_HEADER_SIZE = 4
 
     # Reads a length-prefixed message from the IO.
-    # Raises Error on EOF or oversized frame.
-    def self.read_message(io : IO) : Bytes
+    # Raises Error on EOF or on a frame announcing more than `max` bytes; the
+    # check happens on the header, before any payload is allocated or read, so
+    # callers before authentication pass the exact bound of the message they
+    # expect.
+    def self.read_message(io : IO, max : Int32 = Constants::MAX_RECORD_SIZE) : Bytes
       buf = Bytes.new(FRAME_HEADER_SIZE)
       unless read_exact(io, buf)
         raise Error.new("Unexpected EOF reading frame header")
@@ -17,8 +20,8 @@ module AgeSh
       # Checked before narrowing: a hostile header of FF FF FF FF must be an
       # Error, never an OverflowError from a checked Int32 cast.
       length = IO::ByteFormat::BigEndian.decode(UInt32, buf)
-      if length > Constants::MAX_RECORD_SIZE.to_u32
-        raise Error.new("Frame too large: #{length} > #{Constants::MAX_RECORD_SIZE}")
+      if max < 0 || length > max.to_u32
+        raise Error.new("Frame too large: #{length} > #{max}")
       end
       size = length.to_i32
       payload = Bytes.new(size)

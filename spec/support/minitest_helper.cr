@@ -49,3 +49,27 @@ end
 def spec_classical_public_key : String
   Age.keygen.public_key.value
 end
+
+# A 4-byte big-endian frame header announcing `length` bytes and nothing more.
+def spec_frame_header(length : UInt32) : Bytes
+  header = Bytes.new(AgeSh::Framer::FRAME_HEADER_SIZE)
+  IO::ByteFormat::BigEndian.encode(length, header)
+  header
+end
+
+# One wire frame (header and payload) for `payload`.
+def spec_wire_frame(payload : Bytes) : Bytes
+  io = IO::Memory.new
+  AgeSh::Framer.write_message(io, payload)
+  io.to_slice.dup
+end
+
+# `prefix` followed by an oversized header and no payload, as a stream a reader
+# can consume. A reader that tried to take the announced payload would hit EOF.
+def spec_stream_with_header(prefix : Bytes, length : UInt32) : IO::Memory
+  io = IO::Memory.new
+  io.write(prefix)
+  io.write(spec_frame_header(length))
+  io.rewind
+  io
+end

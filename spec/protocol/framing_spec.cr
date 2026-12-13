@@ -122,6 +122,38 @@ describe AgeSh::Framer do
       end
     end
 
+    it "refuses a header above a per-call cap before reading or allocating the payload" do
+      [1, 2, 100, AgeSh::Constants::MAX_RECORD_SIZE].each do |max|
+        {max + 1, AgeSh::Constants::MAX_RECORD_SIZE + 1, UInt32::MAX}.each do |length|
+          next if length <= max
+          io = framing_header_only(length.to_u32)
+          assert_raises_message(AgeSh::Error, /Frame too large: #{length} > #{max}/) do
+            AgeSh::Framer.read_message(io, max)
+          end
+          # Only the header was consumed; the payload was never asked for.
+          assert_equal AgeSh::Framer::FRAME_HEADER_SIZE, io.pos
+        end
+      end
+    end
+
+    it "accepts a frame of exactly the per-call cap and of every smaller size" do
+      [0, 1, 99, 100].each do |size|
+        payload = Random::Secure.random_bytes(size)
+        io = IO::Memory.new(spec_wire_frame(payload))
+        assert_equal payload, AgeSh::Framer.read_message(io, 100)
+        assert_equal AgeSh::Framer::FRAME_HEADER_SIZE + size, io.pos
+      end
+    end
+
+    it "never reads more than the cap from a stream that keeps going" do
+      stream = IO::Memory.new
+      stream.write(spec_frame_header(100_u32))
+      stream.write(Bytes.new(1000, 7_u8))
+      stream.rewind
+      assert_equal 100, AgeSh::Framer.read_message(stream, 100).size
+      assert_equal 104, stream.pos
+    end
+
     it "accepts a length of exactly the record limit with a complete payload" do
       limit = AgeSh::Constants::MAX_RECORD_SIZE
       payload = Random::Secure.random_bytes(limit)
