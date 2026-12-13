@@ -31,8 +31,10 @@ Reports of the following kinds are especially welcome:
 Fixes are made on the latest release only. Please update to the newest
 version before reporting, and say which version you tested.
 
-Versions before 0.6.2 are not supported; do not run them. Many predate the
-security hardening, and their releases and tags have been removed.
+Versions before 0.7.0 are not supported; do not run them. 0.6.x uses
+classical X25519 keys and key exchange only, which a future quantum computer
+can break, including sessions recorded today. Versions before 0.6.2 also
+predate the security hardening, and their releases and tags have been removed.
 
 ## Scope
 
