@@ -13,7 +13,8 @@ module AgeSh
       # it can authenticate without touching a real ~/.age. `on_authenticated` is
       # called once the client has proved its key, and never if it does not.
       # `user_lookup` replaces the passwd lookup of the session's account, so a
-      # spec can give its own account another shell. `peer` is the client's
+      # spec can give its own account another shell. The default asks a helper
+      # thread, and gives up when the connection is closed. `peer` is the client's
       # address for the log lines; by default it is read here, while the socket
       # is still open.
       def initialize(
@@ -22,7 +23,7 @@ module AgeSh
         @host_key : HostKey::Key,
         @key_paths : Proc(String, {String, LibC::UidT}?)? = nil,
         @on_authenticated : Proc(Nil)? = nil,
-        @user_lookup : Proc(String, UserInfo?) = ->(name : String) { UserInfo.lookup(name) },
+        @user_lookup : Proc(String, UserInfo?)? = nil,
         peer : String? = nil,
       )
         @peer = Sanitize.text(peer || Connection.peer_of(@socket))
@@ -54,6 +55,11 @@ module AgeSh
         {File.join(home, Constants::AUTHORIZED_KEYS_DIR, Constants::AUTHORIZED_KEYS_FILE), account.uid}
       end
 
+      # The passwd lookup: a helper thread's, unless a spec supplied its own.
+      private def account_lookup : Proc(String, UserInfo?)
+        @user_lookup || ->(name : String) { UserInfo.lookup(name, -> { @socket.closed? }) }
+      end
+
       def run : Nil
         # Phase 1: Handshake, which also makes the server prove it holds its
         # long-term host key to the client.
@@ -67,8 +73,9 @@ module AgeSh
         # The account is looked up once, so the record whose key file authorized
         # the login is the very one the session runs as.
         account : UserInfo? = nil
+        lookup = account_lookup
         resolver = Proc(String, {String, LibC::UidT}?).new do |name|
-          account = @user_lookup.call(name)
+          account = lookup.call(name)
           (paths = @key_paths) ? paths.call(name) : key_file(account)
         end
         claimed = Authentication.server(transport, @socket, transcript, resolver, @peer)

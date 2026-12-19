@@ -40,7 +40,6 @@ lib LibC
   fun execvp(file : Char*, argv : Char**) : Int32
 
   # User/group functions
-  fun initgroups(user : Char*, group : GidT) : Int32
   fun getpwnam(name : Char*) : Passwd*
   fun execve(path : Char*, argv : Char**, envp : Char**) : Int32
 

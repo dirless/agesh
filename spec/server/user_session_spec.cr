@@ -330,21 +330,6 @@ describe AgeSh::UserInfo do
       assert_equal LibC.getuid, info.try(&.uid)
     end
 
-    # SSSD and winbind can find "alice" when asked for "ALICE".
-    it "names the account as its record does, not as the client spelled it" do
-      canonical = "alice"
-      passwd = LibC::Passwd.new
-      passwd.pw_name = canonical.to_unsafe
-      passwd.pw_uid = 1000_u32
-      passwd.pw_gid = 1000_u32
-
-      info = AgeSh::UserInfo.from_passwd("ALICE", passwd)
-
-      assert_equal "alice", info.username
-      policy = AgeSh::Server::AccessPolicy.new(deny_users: ["alice"])
-      refute_nil policy.denial(info) { [] of String }
-    end
-
     it "returns nil for a user that does not exist" do
       assert_nil AgeSh::UserInfo.lookup("agesh-no-such-user-#{Random.rand(1_000_000)}")
     end

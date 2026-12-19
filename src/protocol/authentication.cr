@@ -11,6 +11,12 @@ module AgeSh
   # public data, and both the sealed payload and the answer include H2, so a
   # relay that splices two handshakes together cannot pass.
   module Authentication
+    # A refusal after a verified proof is sent at a multiple of this after the
+    # proof, whichever of its causes it was: a missing user, a missing or refused
+    # key file and an unlisted key take different times to find out, and the
+    # difference would tell a peer with any throwaway key which accounts exist.
+    REFUSAL_STEP = 300.milliseconds
+
     # Client-side authentication. Proves possession of the identity's secret
     # key. `transcript` is H2. Raises Error on auth failure.
     def self.client(
@@ -86,13 +92,17 @@ module AgeSh
     # Every usable key is challenged, and authorization is only looked up once
     # the proof has verified. A peer without the secret key therefore sees the
     # same thing whether the key is listed, unlisted or the user does not exist,
-    # so it cannot test which public keys an account accepts.
+    # so it cannot test which public keys an account accepts. The refusals that
+    # follow a valid proof are also sent at the same moment (`refusal_step`), so
+    # the time they take does not tell them apart either. A lookup that fails or
+    # takes too long (`Server::Blocking::Failure`) is refused like any of them.
     def self.server(
       transport : Transport::Session,
       io : IO,
       transcript : Bytes,
       key_resolver : Proc(String, {String, LibC::UidT}?),
       peer : String = "unknown",
+      refusal_step : Time::Span = REFUSAL_STEP,
     ) : String
       # Read auth request
       encrypted_request = Framer.read_message(io, Messages::MAX_AUTH_REQUEST_FRAME)
@@ -152,22 +162,40 @@ module AgeSh
         raise Error.new("Challenge verification failed for #{Sanitize.text(username)}")
       end
 
-      # Check authorized_keys using the per-user path and uid from the resolver
-      target = key_resolver.call(username)
-      if target.nil?
-        send_auth_result(transport, io, false, "Authentication failed")
-        raise Error.new("No authorized_keys path for #{Sanitize.text(username)}")
+      # Check authorized_keys using the per-user path and uid from the resolver.
+      # The lookups behind it can block, so they run on helper threads and a
+      # failure of one is a refusal.
+      verified_at = Time.instant
+      closed = -> { io.closed? }
+      reason = begin
+        if target = key_resolver.call(username)
+          path, target_uid = target
+          "Unauthorized key for #{Sanitize.text(username)}" unless AuthorizedKeys.authorized?(path, pubkey_str, target_uid, closed)
+        else
+          "No authorized_keys path for #{Sanitize.text(username)}"
+        end
+      rescue ex : Server::Blocking::Failure
+        "Lookup for #{Sanitize.text(username)} failed: #{ex.message}"
       end
-      path, target_uid = target
-      unless AuthorizedKeys.authorized?(path, pubkey_str, target_uid)
+      if reason
+        # The wait is on this fiber and ends with the connection, so a deadline
+        # or an eviction that closes the socket still frees the slot.
+        Server::Blocking.nap(refusal_delay(Time.instant - verified_at, refusal_step), closed)
         send_auth_result(transport, io, false, "Authentication failed")
-        raise Error.new("Unauthorized key for #{Sanitize.text(username)}")
+        raise Error.new(reason)
       end
 
       confirmation = Crypto::Transcript.confirmation(transport.send, transcript)
       send_auth_result(transport, io, true, confirmation: confirmation)
       Logger.info("Auth success from #{Sanitize.text(peer)}: user=#{Sanitize.text(username)} key=#{fingerprint}")
       username
+    end
+
+    # How long after the proof the refusal goes out: the first multiple of
+    # `step` that the work has not already passed.
+    def self.refusal_delay(elapsed : Time::Span, step : Time::Span) : Time::Span
+      steps = (elapsed.total_nanoseconds / step.total_nanoseconds).ceil.to_i
+      step * {steps, 1}.max - elapsed
     end
 
     # A key is public, but it still ends up in a log line, so only a short
