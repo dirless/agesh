@@ -14,11 +14,11 @@ module AgeSh
       @ended = false
 
       def initialize(@transport : Transport::Session, @io : IO)
-        @mutex = Mutex.new
+        @lock = WriteLock.new
       end
 
       def send_frame(tag : UInt8, payload : Bytes) : Nil
-        @mutex.synchronize do
+        @lock.synchronize do
           ending(tag)
           Framer.write_frame(@io, @transport.send_frame(tag, payload))
         end
@@ -26,7 +26,7 @@ module AgeSh
 
       # A record of an interactive session: padded to a bucket size when it fits.
       def send_padded(tag : UInt8, payload : Bytes) : Nil
-        @mutex.synchronize do
+        @lock.synchronize do
           ending(tag)
           Framer.write_frame(@io, @transport.send_padded(tag, payload))
         end
@@ -35,7 +35,7 @@ module AgeSh
       # A record of a command session: padded to one of the larger buckets when
       # it fits.
       def send_exec(tag : UInt8, payload : Bytes) : Nil
-        @mutex.synchronize do
+        @lock.synchronize do
           ending(tag)
           Framer.write_frame(@io, @transport.send_padded(tag, payload, Constants::EXEC_PAD_BUCKETS))
         end
@@ -44,7 +44,7 @@ module AgeSh
       # The bulk path: `framed[0]` is already the tag and `framed[1, ..]` the
       # payload, so the transport can seal it without copying it first.
       def send_prefaced(framed : Bytes) : Nil
-        @mutex.synchronize do
+        @lock.synchronize do
           Framer.write_frame(@io, @transport.send_prefaced(framed))
         end
       end
@@ -52,7 +52,8 @@ module AgeSh
       # Writes a rekey record and runs the block (which switches the send key)
       # under the same lock, so that no other record is sealed in between: the
       # peer must be able to tell exactly which record is the last under the old
-      # key. The key is only switched once the record has been written.
+      # key. The key is only switched once the record has been written. Bulk
+      # senders make way for it (see `WriteLock`).
       #
       # Nothing is sent, and no key switched, after the session end: the server
       # stops reading there, and a record it has not read when it closes makes
@@ -61,7 +62,7 @@ module AgeSh
       # server's direction keeps the key it has, so the output of a command that
       # runs on after the end of its input gets no further exchange.
       def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Nil
-        @mutex.synchronize do
+        @lock.urgent do
           return if @ended
           Framer.write_frame(@io, @transport.send_padded(tag, payload))
           yield
@@ -71,7 +72,7 @@ module AgeSh
       # The bulk path of a command session: `send_prefaced`, except that a
       # record small enough for a bucket is padded.
       def send_bulk(framed : Bytes) : Nil
-        @mutex.synchronize do
+        @lock.synchronize do
           Framer.write_frame(@io, @transport.send_bulk(framed))
         end
       end

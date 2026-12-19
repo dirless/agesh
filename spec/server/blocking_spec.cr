@@ -250,6 +250,9 @@ describe AgeSh::Server::Blocking do
 
   it "frees every job once and leaks no descriptor when completion and timeout race" do
     pool = new_pool(max: 16)
+    # Descriptors that earlier specs left to the collector would otherwise be
+    # closed somewhere in here and change the count.
+    GC.collect
     before = open_descriptors
     refused = 0
     300.times do |index|
@@ -263,7 +266,9 @@ describe AgeSh::Server::Blocking do
     assert_equal pool.started, pool.freed
     assert pool.started > 100
     assert_equal 300 - refused, pool.started
-    assert_equal before, open_descriptors
+    # Fewer is fine: that is a collection closing some other spec's.
+    after = open_descriptors
+    assert after <= before, "#{after - before} descriptors leaked"
   end
 
   it "lets a collection finish while a helper is blocked" do

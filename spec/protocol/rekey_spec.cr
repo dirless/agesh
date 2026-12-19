@@ -503,11 +503,18 @@ private class SeenHandler
   end
 end
 
-# A loopback TCP connection, closed at the end of the block.
+# A loopback TCP connection, closed at the end of the block. Its buffers are
+# small: a rekey record waits behind everything already queued, and megabytes of
+# that take an unoptimized build many seconds to decrypt.
 private def rekey_tcp_pair(&block : (TCPSocket, TCPSocket ->)) : Nil
   listener = TCPServer.new("127.0.0.1", 0)
+  listener.recv_buffer_size = 64 * 1024
   client = TCPSocket.new("127.0.0.1", listener.local_address.port)
   server = listener.accept
+  {client, server}.each do |socket|
+    socket.send_buffer_size = 64 * 1024
+    socket.recv_buffer_size = 64 * 1024
+  end
   begin
     block.call(client, server)
   ensure
