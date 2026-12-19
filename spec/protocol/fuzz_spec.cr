@@ -164,7 +164,7 @@ private def fuzz_sized(rng : Random, type : UInt8, size : Int32) : Bytes
   data
 end
 
-# The type byte and exact size of every fixed-size v9 message.
+# The type byte and exact size of every fixed-size v10 message.
 private def fuzz_shapes : Array(Tuple(UInt8, Int32))
   [
     {AgeSh::Constants::MSG_KEY_EXCHANGE, AgeSh::Messages::KEY_EXCHANGE_SIZE},
@@ -287,7 +287,7 @@ private def fuzz_auth_client(rng : Random, identity : AgeSh::Client::Identity, v
 end
 
 describe "handshake and authentication hostile input" do
-  it "rejects v9 messages at, around and far from their exact sizes with AgeSh::Error only" do
+  it "rejects v10 messages at, around and far from their exact sizes with AgeSh::Error only" do
     rng = Random.new(FUZZ_SEED + 6)
     shapes = fuzz_shapes
     FUZZ_ITERATIONS.times do
@@ -296,7 +296,7 @@ describe "handshake and authentication hostile input" do
     end
   end
 
-  it "survives truncated and extended valid v9 messages" do
+  it "survives truncated and extended valid v10 messages" do
     rng = Random.new(FUZZ_SEED + 7)
     messages = fuzz_valid_messages
     FUZZ_ITERATIONS.times do
@@ -378,6 +378,85 @@ describe "wire parser hostile input" do
     valid = stream.to_slice
     FUZZ_ITERATIONS.times do
       expect_record_reader_clean(fuzz_mutate(rng, valid))
+    end
+  end
+end
+
+# A padded record's plaintext is attacker-controlled once the channel is open
+# (a client with a valid key can send anything), and RecordReader is the one
+# place that unwraps it. Whatever arrives must be accepted or raise
+# AgeSh::Error, and an accepted payload must lie inside the record.
+private def fuzz_padded_read(plaintext : Bytes) : {UInt8, Bytes}?
+  key = Random::Secure.random_bytes(32)
+  sender = AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Client)
+  receiver = AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Server)
+  io = IO::Memory.new
+  AgeSh::Framer.write_frame(io, sender.send_prefaced(plaintext))
+  io.rewind
+  dst = Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE)
+  result = AgeSh::RecordReader.new(receiver, io).next(dst)
+  if result
+    raise "payload escaped its record: #{fuzz_hex(plaintext)}" if result[1].size > plaintext.size - 1
+    raise "TAG_PADDED leaked to the caller: #{fuzz_hex(plaintext)}" if result[0] == AgeSh::Constants::TAG_PADDED
+  end
+  result
+rescue AgeSh::Error
+  nil
+end
+
+private def fuzz_padded_valid(rng : Random) : Bytes
+  bucket = AgeSh::Constants::PAD_BUCKETS[rng.rand(AgeSh::Constants::PAD_BUCKETS.size)]
+  length = rng.rand(bucket - AgeSh::Constants::PADDED_HEADER_SIZE + 1)
+  plain = Bytes.new(bucket, 0_u8)
+  plain[0] = AgeSh::Constants::TAG_PADDED
+  IO::ByteFormat::BigEndian.encode(length.to_u16, plain[1, 2])
+  plain[3] = rng.rand(4).to_u8
+  length.times { |i| plain[4 + i] = rng.rand(256).to_u8! }
+  plain
+end
+
+describe "padded record parser hostile input" do
+  it "accepts well-formed records of every bucket" do
+    rng = Random.new(FUZZ_SEED + 10)
+    FUZZ_ITERATIONS.times do
+      refute_nil fuzz_padded_read(fuzz_padded_valid(rng))
+    end
+  end
+
+  it "survives random bytes behind the padded tag with AgeSh::Error only" do
+    rng = Random.new(FUZZ_SEED + 11)
+    FUZZ_ITERATIONS.times do
+      plain = fuzz_bytes(rng, 5000)
+      plain = Bytes.new(1, 0_u8) if plain.empty?
+      plain[0] = AgeSh::Constants::TAG_PADDED
+      fuzz_padded_read(plain)
+    end
+  end
+
+  it "survives mutated well-formed records, wrong sizes and wrong lengths" do
+    rng = Random.new(FUZZ_SEED + 12)
+    FUZZ_ITERATIONS.times do
+      plain = fuzz_padded_valid(rng)
+      case rng.rand(4)
+      when 0 # flip one byte anywhere
+        plain[rng.rand(plain.size)] ^= (1 + rng.rand(255)).to_u8!
+      when 1 # a size next to a bucket
+        size = {plain.size - 1, plain.size + 1}[rng.rand(2)]
+        plain = size < 1 ? Bytes[plain[0]] : Bytes.new(size) { |i| i < plain.size ? plain[i] : 0_u8 }
+      when 2 # any length field
+        IO::ByteFormat::BigEndian.encode(rng.rand(0x10000).to_u16, plain[1, 2])
+      else # inner tag nested or chaff
+        plain[3] = {AgeSh::Constants::TAG_PADDED, AgeSh::Constants::TAG_CHAFF}[rng.rand(2)]
+      end
+      fuzz_padded_read(plain)
+    end
+  end
+
+  it "survives every record size from 1 to 4200 bytes" do
+    (1..4200).each do |size|
+      plain = Bytes.new(size, 0_u8)
+      plain[0] = AgeSh::Constants::TAG_PADDED
+      fuzz_padded_read(plain)
     end
   end
 end

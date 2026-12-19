@@ -209,12 +209,12 @@ describe AgeSh::Handshake do
     assert_equal "world", String.new(payload)
   end
 
-  it "speaks protocol version 9 only" do
-    assert_equal 9_u8, AgeSh::Constants::PROTOCOL_VERSION
+  it "speaks protocol version 10 only" do
+    assert_equal 10_u8, AgeSh::Constants::PROTOCOL_VERSION
   end
 
   it "refuses a server that announces another version" do
-    [8_u8, 10_u8].each do |other|
+    [8_u8, 9_u8].each do |other|
       reply = wire_message(AgeSh::Messages.write_version(other))
       io = DuplexIO.new(IO::Memory.new(reply), IO::Memory.new)
 
@@ -224,7 +224,7 @@ describe AgeSh::Handshake do
   end
 
   it "refuses a client that announces another version, without answering" do
-    [8_u8, 10_u8].each do |other|
+    [8_u8, 9_u8].each do |other|
       greeting = wire_message(AgeSh::Messages.write_version(other))
       output = IO::Memory.new
       io = DuplexIO.new(IO::Memory.new(greeting), output)

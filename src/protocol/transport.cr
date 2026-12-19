@@ -6,6 +6,8 @@ module AgeSh
   # Each direction (send/recv) uses a unique key derived via HKDF from the
   # transport key, with a 4-byte counter in the last 4 bytes of a 12-byte nonce.
   # This gives 2^32 - 1 records per direction (256 TiB at 64 KiB per record).
+  # After every RATCHET_INTERVAL records a direction replaces its key by a
+  # one-way function of it, in step on both ends; the counter is not reset.
   module Transport
     NONCE_SIZE = 12
     TAG_SIZE   = 16 # Poly1305 tag
@@ -22,6 +24,9 @@ module AgeSh
       @counter : UInt32
       @nonce_buf : Bytes
       @wiped = false
+      @mac_wiped = false
+      # Records handled with the current key.
+      @used = 0
 
       # `counter` is the first nonce counter to use. Sessions start at zero;
       # specs use it to start a direction at the end of the 32-bit range.
@@ -47,14 +52,42 @@ module AgeSh
         Age::Secure.zeroize(@key, @mac_key)
       end
 
+      # Called after each record that was sealed or opened. Both ends count the
+      # same records, so after RATCHET_INTERVAL of them both replace the key by
+      # a one-way function of it: a later leak of the key does not open the
+      # records before it. The nonce counter keeps counting.
+      private def record_done : Nil
+        @used += 1
+        return if @used < Constants::RATCHET_INTERVAL
+        @used = 0
+        # The confirmation key came from the first record key and has done its
+        # job by now; leaving it would keep a secret of the old key around.
+        unless @mac_wiped
+          Age::Secure.zeroize(@mac_key)
+          @mac_wiped = true
+        end
+        next_key = Age::HKDF.sha256(@key, Bytes.new(0), Constants::RATCHET_INFO.to_slice, 32)
+        next_key.copy_to(@key)
+        Age::Secure.zeroize(next_key)
+      end
+
+      # A record that does not open ends the direction for good: the stream is
+      # forged or out of step, and nothing after it may be trusted.
+      private def failed(message : String?) : NoReturn
+        wipe
+        raise Error.new(message)
+      end
+
       # Encrypt a payload. Returns ciphertext + tag.
       def encrypt(payload : Bytes) : Bytes
         nonce = next_nonce
         begin
-          Age::ChaCha20Poly1305.encrypt(@key, nonce, payload)
+          sealed = Age::ChaCha20Poly1305.encrypt(@key, nonce, payload)
         rescue ex : Age::Error
           raise Error.new(ex.message)
         end
+        record_done
+        sealed
       end
 
       # Encrypt `payload` into `dst`, which must hold payload.size + TAG_SIZE
@@ -63,6 +96,7 @@ module AgeSh
       def encrypt(payload : Bytes, dst : Bytes) : Bytes
         nonce = next_nonce
         Age::ChaCha20Poly1305.encrypt(@key, nonce, payload, dst)
+        record_done
         dst[0, payload.size + TAG_SIZE]
       end
 
@@ -73,31 +107,35 @@ module AgeSh
       # ends hold the same session keys. It does not consume a nonce.
       def mac(data : Bytes) : Bytes
         raise Error.new("Transport keys have been wiped") if @wiped
+        raise Error.new("Confirmation key has been wiped") if @mac_wiped
         Age::HMAC.digest(@mac_key, data)
       end
 
       # Decrypt a record (ciphertext + tag). Returns plaintext.
       def decrypt(record : Bytes) : Bytes
-        raise Error.new("Record too short for Poly1305 tag") if record.size < TAG_SIZE
+        failed("Record too short for Poly1305 tag") if record.size < TAG_SIZE
         nonce = next_nonce
         begin
-          Age::ChaCha20Poly1305.decrypt(@key, nonce, record)
+          plain = Age::ChaCha20Poly1305.decrypt(@key, nonce, record)
         rescue ex : Age::Error
-          raise Error.new(ex.message)
+          failed(ex.message)
         end
+        record_done
+        plain
       end
 
       # Decrypt `record` into `dst`, which must hold record.size - TAG_SIZE bytes,
       # and return the plaintext as a slice of it. Allocates nothing; `dst` must
       # not overlap `record`. `dst` is left untouched when the tag does not match.
       def decrypt(record : Bytes, dst : Bytes) : Bytes
-        raise Error.new("Record too short for Poly1305 tag") if record.size < TAG_SIZE
+        failed("Record too short for Poly1305 tag") if record.size < TAG_SIZE
         nonce = next_nonce
         begin
           Age::ChaCha20Poly1305.decrypt(@key, nonce, record, dst)
         rescue ex : Age::Error
-          raise Error.new(ex.message)
+          failed(ex.message)
         end
+        record_done
         dst[0, record.size - TAG_SIZE]
       end
     end
@@ -160,6 +198,25 @@ module AgeSh
         inner = @seal_inner[0, 1 + payload.size]
         inner[0] = tag
         payload.copy_to(inner[1, payload.size])
+        seal(inner)
+      end
+
+      # Seal a record of a PTY session padded to a bucket size, so that a
+      # keystroke and a short line look alike on the wire. A payload that fits
+      # no bucket goes out as a plain record, which is the bulk path and costs
+      # nothing extra. The same slice rule as `send_frame` applies.
+      def send_padded(tag : UInt8, payload : Bytes) : Bytes
+        raise Error.new("A padded record cannot wrap another") if tag == Constants::TAG_PADDED
+        needed = Constants::PADDED_HEADER_SIZE + payload.size
+        bucket = Constants::PAD_BUCKETS.find { |size| size >= needed }
+        return send_frame(tag, payload) unless bucket
+
+        inner = @seal_inner[0, bucket]
+        inner[0] = Constants::TAG_PADDED
+        IO::ByteFormat::BigEndian.encode(payload.size.to_u16, inner[1, 2])
+        inner[3] = tag
+        payload.copy_to(inner[Constants::PADDED_HEADER_SIZE, payload.size])
+        inner[needed, bucket - needed].fill(0_u8)
         seal(inner)
       end
 

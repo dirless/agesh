@@ -222,3 +222,121 @@ describe AgeSh::Transport do
     assert_raises(AgeSh::Error) { session.send.mac("x".to_slice) }
   end
 end
+
+private def ratchet_interval : Int32
+  AgeSh::Constants::RATCHET_INTERVAL
+end
+
+describe "Transport key ratchet" do
+  it "keeps both ends in step over thousands of records, mixing both overloads" do
+    key = Random::Secure.random_bytes(32)
+    sender = AgeSh::Transport::Direction.new(key.dup)
+    receiver = AgeSh::Transport::Direction.new(key.dup)
+    seal = Bytes.new(300 + AgeSh::Transport::TAG_SIZE)
+    open = Bytes.new(300)
+
+    3000.times do |i|
+      plain = Bytes.new(1 + i % 300) { |j| (i + j).to_u8! }
+      if i.even?
+        assert_equal plain, receiver.decrypt(sender.encrypt(plain))
+      else
+        sealed = sender.encrypt(plain, seal)
+        assert_equal plain, receiver.decrypt(sealed.dup, open)
+      end
+    end
+  end
+
+  it "replaces the key after the interval and only then" do
+    key = Random::Secure.random_bytes(32)
+    original = key.dup
+    sender = AgeSh::Transport::Direction.new(key)
+
+    (ratchet_interval - 1).times { sender.encrypt("x".to_slice) }
+    assert_equal original, key
+
+    sender.encrypt("x".to_slice)
+    refute_equal original, key
+    expected = Age::HKDF.sha256(original, Bytes.new(0), AgeSh::Constants::RATCHET_INFO.to_slice, 32)
+    assert_equal expected, key
+  end
+
+  it "does not open an earlier record with a key captured after a ratchet" do
+    key = Random::Secure.random_bytes(32)
+    sender = AgeSh::Transport::Direction.new(key)
+    first = sender.encrypt("before the ratchet".to_slice)
+    (ratchet_interval - 1).times { sender.encrypt("filler".to_slice) }
+    captured = key.dup
+
+    # The captured key is the current one: it opens what comes next...
+    later = sender.encrypt("after".to_slice)
+    assert_equal "after".to_slice, AgeSh::Transport::Direction.new(captured, ratchet_interval.to_u32).decrypt(later)
+    # ...but not record 0, under any counter, and the old key no longer opens
+    # the current stream either.
+    [0_u32, ratchet_interval.to_u32].each do |counter|
+      assert_raises(AgeSh::Error) { AgeSh::Transport::Direction.new(captured.dup, counter).decrypt(first) }
+    end
+    assert_raises(AgeSh::Error) do
+      AgeSh::Transport::Direction.new(Random::Secure.random_bytes(32), ratchet_interval.to_u32).decrypt(later)
+    end
+  end
+
+  it "keeps counting through a ratchet and still stops at the end of the counter" do
+    start = UInt32::MAX - (2 * ratchet_interval).to_u32
+    key = Random::Secure.random_bytes(32)
+    sender = AgeSh::Transport::Direction.new(key.dup, start)
+    receiver = AgeSh::Transport::Direction.new(key.dup, start)
+
+    (2 * ratchet_interval).times do |i|
+      plain = "record #{i}".to_slice
+      assert_equal plain, receiver.decrypt(sender.encrypt(plain))
+    end
+    assert_raises_message(AgeSh::Error, "Transport counter exhausted") { sender.encrypt("x".to_slice) }
+    assert_raises_message(AgeSh::Error, "Transport counter exhausted") { receiver.decrypt(Bytes.new(32)) }
+  end
+
+  it "wipes the confirmation key by the first ratchet" do
+    direction = AgeSh::Transport::Direction.new(Random::Secure.random_bytes(32))
+    direction.mac("confirm".to_slice)
+
+    ratchet_interval.times { direction.encrypt("x".to_slice) }
+
+    assert_raises_message(AgeSh::Error, /Confirmation key/) { direction.mac("confirm".to_slice) }
+    # The record key itself goes on working.
+    direction.encrypt("x".to_slice)
+  end
+
+  it "ends the direction when a record does not open" do
+    key = Random::Secure.random_bytes(32)
+    sender = AgeSh::Transport::Direction.new(key.dup)
+    receiver = AgeSh::Transport::Direction.new(key.dup)
+    bad = sender.encrypt("one".to_slice).dup
+    bad[0] ^= 1_u8
+    good = sender.encrypt("two".to_slice)
+
+    assert_raises(AgeSh::Error) { receiver.decrypt(bad) }
+    assert_raises_message(AgeSh::Error, /wiped/) { receiver.decrypt(good) }
+    assert_raises_message(AgeSh::Error, /wiped/) { receiver.decrypt(good, Bytes.new(good.size)) }
+  end
+
+  it "ends the direction when a record is too short to hold a tag" do
+    receiver = AgeSh::Transport::Direction.new(Random::Secure.random_bytes(32))
+
+    assert_raises(AgeSh::Error) { receiver.decrypt(Bytes.new(3)) }
+    assert_raises_message(AgeSh::Error, /wiped/) { receiver.decrypt(Bytes.new(40)) }
+  end
+
+  it "ratchets sessions end to end across both directions" do
+    key = Random::Secure.random_bytes(32)
+    client = AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Client)
+    server = AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Server)
+
+    500.times do |i|
+      frame = client.send_frame(AgeSh::Constants::TAG_DATA, "up #{i}".to_slice)
+      _, payload = server.recv_record(unframe(frame).dup)
+      assert_equal "up #{i}", String.new(payload)
+      frame = server.send_padded(AgeSh::Constants::TAG_DATA, "down #{i}".to_slice)
+      tag, _ = client.recv_record(unframe(frame).dup)
+      assert_equal AgeSh::Constants::TAG_PADDED, tag
+    end
+  end
+end

@@ -28,16 +28,24 @@ module AgeSh
       ) : Result
         done = Channel(End).new(2)
         writer = Writer.new(transport, socket)
+        pacer = Pacer.new(
+          ->(tag : UInt8, payload : Bytes) { writer.send_padded(tag, payload) },
+          -> { Pacer.client_linger },
+          activates_on_submit: true,
+        )
+        pacer.start
         failure = Failure.new
         status : Int32? = nil
 
         # Fiber 1: stdin -> socket
         spawn do
-          pump_input(stdin, writer)
+          pump_input(stdin, pacer)
         rescue ex
           failure.record(ex) unless ex.is_a?(IO::Error)
         ensure
-          writer.send_session_end
+          # Anything pending goes out first, then the end; nothing after it.
+          # Best effort, as a dead socket is not an error here.
+          pacer.submit_control(Constants::TAG_SESSION_END, Bytes.empty, final: true) rescue nil
           done.send(End::Input) rescue nil
         end
 
@@ -50,12 +58,13 @@ module AgeSh
           done.send(End::Output) rescue nil
         end
 
-        trap_resize(writer)
+        trap_resize(pacer)
 
         begin
           wait_for_end(done, end_timeout)
         ensure
           Signal::WINCH.reset
+          pacer.close
           socket.close rescue nil
         end
 
@@ -63,13 +72,12 @@ module AgeSh
         Result.new(status, failure.get)
       end
 
-      private def self.pump_input(stdin : IO, writer : Writer) : Nil
-        buf = Bytes.new(1 + Constants::MAX_PAYLOAD_SIZE)
-        buf[0] = Constants::TAG_DATA
+      private def self.pump_input(stdin : IO, pacer : Pacer) : Nil
+        buf = Bytes.new(Constants::MAX_PAYLOAD_SIZE)
         loop do
-          count = stdin.read(buf[1, buf.size - 1])
+          count = stdin.read(buf)
           break if count == 0
-          writer.send_prefaced(buf[0, 1 + count])
+          break unless pacer.submit_data(buf[0, count])
         end
       end
 
@@ -83,6 +91,8 @@ module AgeSh
           when Constants::TAG_DATA
             stdout.write(payload)
             stdout.flush
+          when Constants::TAG_CHAFF
+            # Cover traffic: nothing to show.
           when Constants::TAG_EXIT_CODE
             return payload[0]?.try(&.to_i32)
           when Constants::TAG_SESSION_END
@@ -108,24 +118,24 @@ module AgeSh
       end
 
       # SIGWINCH -> resize. Crystal runs a trap on a fiber of its own, so the
-      # handler can take the writer mutex like any other fiber. A failing resize
+      # handler can take the pacer's mutex like any other fiber. A failing resize
       # must not take the session down, but it is worth a line: a silent rescue
       # would hide a real handler bug.
-      private def self.trap_resize(writer : Writer) : Nil
+      private def self.trap_resize(pacer : Pacer) : Nil
         Signal::WINCH.trap do
           Terminal.update_winsize
           rows, cols = Terminal.winsize
-          send_resize(writer, rows, cols)
+          send_resize(pacer, rows, cols)
         rescue ex
           Logger.debug("SIGWINCH handler failed: #{ex.message}")
         end
       end
 
-      private def self.send_resize(writer : Writer, rows : UInt32, cols : UInt32) : Nil
+      private def self.send_resize(pacer : Pacer, rows : UInt32, cols : UInt32) : Nil
         payload = Bytes.new(8)
         IO::ByteFormat::BigEndian.encode(rows, payload[0, 4])
         IO::ByteFormat::BigEndian.encode(cols, payload[4, 4])
-        writer.send_frame(Constants::TAG_WINDOW_RESIZE, payload)
+        pacer.submit_control(Constants::TAG_WINDOW_RESIZE, payload)
       end
     end
   end

@@ -1,8 +1,8 @@
 module AgeSh
   module Constants
     VERSION          = "0.7.0"
-    PROTOCOL_VERSION = 9_u8
-    DEFAULT_PORT     = 2202
+    PROTOCOL_VERSION = 10_u8
+    DEFAULT_PORT     =  2202
 
     # Message types
     MSG_VERSION        = 0x01_u8
@@ -23,7 +23,11 @@ module AgeSh
     TAG_WINDOW_RESIZE = 0x01_u8
     TAG_STDERR        = 0x02_u8
     TAG_EXIT_CODE     = 0x03_u8
-    TAG_SESSION_END   = 0xFF_u8
+    # A padded record wraps one inner record of a PTY session; TAG_CHAFF is an
+    # inner tag only, carried by a padded record and dropped by the receiver.
+    TAG_PADDED      = 0x04_u8
+    TAG_CHAFF       = 0x05_u8
+    TAG_SESSION_END = 0xFF_u8
 
     # Transport
     # MAX_RECORD_SIZE is the max size of an *encrypted* wire frame. Encryption adds
@@ -36,6 +40,15 @@ module AgeSh
     MAX_PAYLOAD_SIZE = MAX_RECORD_SIZE - RECORD_OVERHEAD
     CHALLENGE_SIZE   = 32
 
+    # Padded records (PTY sessions): the whole plaintext is one of these sizes.
+    # The layout is [TAG_PADDED][u16 BE payload length][inner tag][payload][zeros],
+    # so a payload fits a bucket when payload.size + PADDED_HEADER_SIZE <= bucket.
+    PAD_BUCKETS        = {128, 256, 512, 1024, 2048, 4096}
+    PADDED_HEADER_SIZE = 4
+
+    # Each direction replaces its key after this many records.
+    RATCHET_INTERVAL = 32
+
     # The client nonce makes each host key challenge fresh; H1 binds it to the
     # ephemeral exchange and the host key, so a proof cannot be relayed onto
     # another handshake.
@@ -43,18 +56,19 @@ module AgeSh
 
     # Every label lives in one namespace, distinct from each other and from
     # age's "age-encryption.org/..." labels.
-    H1_INFO             = "age-terminal.org/v9/relay-binding"
-    H2_INFO             = "age-terminal.org/v9/transcript"
-    TRANSPORT_INFO      = "age-terminal.org/v9/transport"
-    HOST_WRAP_KEY_INFO  = "age-terminal.org/v9/host-wrap-key"
-    HOST_PROOF_KEY_INFO = "age-terminal.org/v9/host-proof-key"
-    AUTH_WRAP_KEY_INFO  = "age-terminal.org/v9/auth-wrap-key"
-    AUTH_PROOF_KEY_INFO = "age-terminal.org/v9/auth-proof-key"
-    AUTH_PROOF_INFO     = "age-terminal.org/v9/auth-proof"
-    KEY_CONFIRM_INFO    = "age-terminal.org/v9/key-confirm"
-    SEND_INFO           = "age-terminal.org/v9/send"
-    RECV_INFO           = "age-terminal.org/v9/recv"
-    CONFIRM_KEY_INFO    = "age-terminal.org/v9/confirm-key"
+    H1_INFO             = "age-terminal.org/v10/relay-binding"
+    H2_INFO             = "age-terminal.org/v10/transcript"
+    TRANSPORT_INFO      = "age-terminal.org/v10/transport"
+    HOST_WRAP_KEY_INFO  = "age-terminal.org/v10/host-wrap-key"
+    HOST_PROOF_KEY_INFO = "age-terminal.org/v10/host-proof-key"
+    AUTH_WRAP_KEY_INFO  = "age-terminal.org/v10/auth-wrap-key"
+    AUTH_PROOF_KEY_INFO = "age-terminal.org/v10/auth-proof-key"
+    AUTH_PROOF_INFO     = "age-terminal.org/v10/auth-proof"
+    KEY_CONFIRM_INFO    = "age-terminal.org/v10/key-confirm"
+    SEND_INFO           = "age-terminal.org/v10/send"
+    RECV_INFO           = "age-terminal.org/v10/recv"
+    CONFIRM_KEY_INFO    = "age-terminal.org/v10/confirm-key"
+    RATCHET_INFO        = "age-terminal.org/v10/ratchet"
 
     # Paths. "~/" is what File.expand_path(..., home: true) expands; a path
     # without it would resolve against the current directory instead of $HOME.

@@ -45,13 +45,13 @@ predate the security hardening, and their releases and tags have been removed.
 agesh is a remote shell that encrypts its transport with age's post-quantum
 primitives (X-Wing: ML-KEM-768 + X25519, HKDF-SHA256, ChaCha20-Poly1305)
 implemented by the `age-crystal` shard, plus SHA-256 and HMAC-SHA256 for the
-handshake hashes, proofs and key confirmation. Protocol version 9 is the only
+handshake hashes, proofs and key confirmation. Protocol version 10 is the only
 one spoken; there is no classical mode, no negotiation and no fallback. The
 threat model is an attacker who can observe and modify the network, not one who
 already controls the client or server host, the user's shell, or the
 `~/.age/authorized_keys` file.
 
-How a connection is protected in protocol 9:
+How a connection is protected in protocol 10:
 
 - **Key exchange.** The client sends an ephemeral X-Wing encapsulation key and
   a nonce, and the server returns the ciphertext. The ephemeral seed is wiped
@@ -78,7 +78,7 @@ How a connection is protected in protocol 9:
   client's `age1pq1` key; the challenge is never sent in the clear. The client
   answers with an HMAC under the proof key, so it needs the secret key. The
   server then returns a key confirmation over H2.
-- **Labels.** Every label is in the `age-terminal.org/v9/` namespace, distinct
+- **Labels.** Every label is in the `age-terminal.org/v10/` namespace, distinct
   from age's, so an age file stanza cannot be presented as a challenge, and the
   host and auth wraps do not open as each other.
 - **Exact sizes and caps.** Every handshake and auth message has an exact
@@ -117,13 +117,40 @@ the fingerprint when it pins) if first contact is not trusted, or connect with
 has no pin yet. The fingerprint is a short digest for display only; the pin is
 the full key and is the only thing compared.
 
-Known limitation: traffic analysis. Records are not padded and are sent as soon
-as there is data, so an observer sees the size and timing of each one, which for
-an interactive session includes every keystroke. The host key is sent in the
-clear, so an observer can also recognise a server.
+Forward secrecy of the transport. Each direction replaces its record key after
+every 32 records by HKDF-SHA256 of the old key (label
+`age-terminal.org/v10/ratchet`), in step on both ends, and overwrites the old
+one in place; the confirmation key is wiped by the first ratchet. Someone who
+obtains the keys of a running session can read the records from the current
+batch of at most 32 onward, and everything after it, because the ratchet is
+deterministic and the next keys follow from the leaked one. It protects earlier
+traffic, not later traffic, and it does not protect against a leak of the
+transport key itself before the first ratchet (the first 32 records, which hold
+the authentication). A record that fails to open ends its session. The
+handshake's own forward secrecy rests on the ephemeral X-Wing key, whose seed
+is wiped after decapsulation.
 
-Known limitation: one set of keys per session. There is no rekeying, so whoever
-obtains the keys of a session that is still running can read all of it.
+Traffic analysis, what is hidden and what is not. In a shell session every
+record is padded to a bucket size (128 to 4096 bytes) in both directions, and
+each end sends one smallest-bucket record per 20 ms while its window is open:
+the client's from input until a random 1 to 2 s after the last keystroke, the
+server's from any client record until 250 ms after the last. An observer then
+cannot read keystroke timing or tell an echo from no echo (a password prompt)
+from the answer to chaff, for input and output that fit the smallest bucket
+(124 bytes). Known limitations: output or input that does not fit it (a paste,
+command output) is sent at once, so its size, to the bucket, and its timing are
+visible, and a payload over 4092 bytes goes out unpadded. The start of a typing
+burst (the first keystroke is sent at once, and the first reply follows within
+a tick), the length of the window, and the session's start and total duration
+are visible. Command sessions (`age-cp`) are not
+padded and send no chaff, so their sizes and timing show the transfer. Chaff
+costs about 50 records of 148 bytes a second per direction while a window is
+open. The server's heartbeat of empty data records, sent only while a write to
+the child is stalled, is not padded. The host key is sent in the clear, so an
+observer can also recognise a server. A client that holds a valid key can send
+chaff and cause the server to answer at the same fixed rate for as long as it
+keeps sending, at no cost in memory or log lines; the answer stops 250 ms after
+it does.
 
 Known limitation: blocking lookups. The server handles every connection on one
 thread, and the passwd, group and shadow lookups block it. Any peer can cause a

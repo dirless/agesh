@@ -29,6 +29,8 @@ module AgeSh
           sink.write(payload)
         when Constants::TAG_WINDOW_RESIZE
           on_resize.call(payload)
+        when Constants::TAG_CHAFF
+          # Only a sign of life: the caller has already noted the record.
         when Constants::TAG_SESSION_END
           return false
         else

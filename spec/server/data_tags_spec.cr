@@ -63,6 +63,25 @@ describe AgeSh::Server::DataTags do
     assert_empty seen
   end
 
+  it "ignores chaff without a log line and without ending the session" do
+    sink = IO::Memory.new
+    recorder, seen = resize_recorder
+    log = IO::Memory.new
+    previous = AgeSh::Logger.io
+    AgeSh::Logger.io = log
+    begin
+      1000.times do
+        assert AgeSh::Server::DataTags.dispatch(AgeSh::Constants::TAG_CHAFF, Bytes.empty, sink, recorder)
+      end
+    ensure
+      AgeSh::Logger.io = previous
+    end
+
+    assert_equal "", sink.to_s
+    assert_empty seen
+    assert_equal "", log.to_s
+  end
+
   it "logs a flood of unknown tags once, not once per record" do
     log = IO::Memory.new
     previous = AgeSh::Logger.io

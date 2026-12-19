@@ -293,9 +293,16 @@ module AgeSh
       ) : Nil
         done = Channel(ProxyEnd).new(2)
         child = ShellChild.new(child_pid)
+        # Paces what goes to the client and keeps the order of its records.
+        pacer = Pacer.new(
+          ->(tag : UInt8, payload : Bytes) { channel.send_padded(tag, payload) },
+          -> { Pacer::SERVER_LINGER },
+          activates_on_submit: false,
+        )
+        pacer.start
 
         # Fiber 1: PTY -> Socket (shell output)
-        pump_pty_output(channel, pty_io, done)
+        pump_pty_output(pacer, pty_io, done)
 
         # A client that leaves while the shell is not reading is not seen by the
         # fiber below. Closing both ends stops both fibers.
@@ -305,18 +312,19 @@ module AgeSh
         end
 
         # Fiber 2: Socket -> PTY (client input)
-        pump_pty_input(RecordReader.new(transport, socket), pty_io, master_fd, watcher, done)
+        pump_pty_input(RecordReader.new(transport, socket), pty_io, master_fd, watcher, pacer, done)
 
         case done.receive
         in .output?
-          finish_shell_exit(channel, socket, pty_io, watcher, child, done)
+          finish_shell_exit(pacer, socket, pty_io, watcher, child, done)
         in .session_end?
-          finish_session_end(channel, pty_io, watcher, child, done)
+          finish_session_end(pacer, pty_io, watcher, child, done)
         in .disconnect?
           finish_disconnect(socket, pty_io, done)
         end
         Logger.debug("Proxy loop ended")
       ensure
+        pacer.try(&.close)
         watcher.try(&.stop)
         pty_io.try(&.close) rescue nil
         socket.try(&.close) rescue nil
@@ -325,7 +333,7 @@ module AgeSh
 
       # The shell's side ended: report its status, then let the client go.
       private def finish_shell_exit(
-        channel : DataChannel,
+        pacer : Pacer,
         socket : TCPSocket,
         pty_io : IO::FileDescriptor,
         watcher : HangupWatcher,
@@ -334,7 +342,7 @@ module AgeSh
       ) : Nil
         pty_io.close rescue nil
         watcher.stop
-        send_exit_code(channel, child.reap)
+        send_exit_code(pacer, child.reap)
         # Closing with the client's input still unread would reset the
         # connection and could lose the status, so let the client go first.
         socket.close_write rescue nil
@@ -344,7 +352,7 @@ module AgeSh
       # The client asked to end and still listens: give the shell a chance to
       # finish by itself, then hang it up and report how it went.
       private def finish_session_end(
-        channel : DataChannel,
+        pacer : Pacer,
         pty_io : IO::FileDescriptor,
         watcher : HangupWatcher,
         child : ShellChild,
@@ -355,7 +363,7 @@ module AgeSh
         # An output fiber still parked means the client is not reading.
         return unless drained || ExecTeardown.receive_within(done, TEARDOWN_GRACE)
         watcher.stop
-        send_exit_code(channel, child.reap)
+        send_exit_code(pacer, child.reap)
       end
 
       # Nobody is left to report to. Closing both ends is what unblocks the
@@ -377,17 +385,16 @@ module AgeSh
       # Reading the PTY raises EIO once the shell has exited, which ends this
       # like an EOF does.
       private def pump_pty_output(
-        channel : DataChannel,
+        pacer : Pacer,
         pty_io : IO::FileDescriptor,
         done : Channel(ProxyEnd),
       ) : Nil
         spawn do
-          buf = Bytes.new(1 + Constants::MAX_PAYLOAD_SIZE)
-          buf[0] = Constants::TAG_DATA
+          buf = Bytes.new(Constants::MAX_PAYLOAD_SIZE)
           loop do
-            count = pty_io.read(buf[1, buf.size - 1])
+            count = pty_io.read(buf)
             break if count == 0
-            channel.send_prefaced(buf[0, 1 + count])
+            break unless pacer.submit_data(buf[0, count])
           end
         rescue ex
           Logger.debug("PTY->Socket fiber error: #{ex.message}")
@@ -398,10 +405,11 @@ module AgeSh
 
       # Sends the shell's exit status, waiting a bounded time for a client that
       # is not reading.
-      private def send_exit_code(channel : DataChannel, status : Int32?) : Nil
+      private def send_exit_code(pacer : Pacer, status : Int32?) : Nil
         sent = Channel(Nil).new(1)
         spawn do
-          report_exit_code(status, ->(tag : UInt8, payload : Bytes) { channel.send_frame(tag, payload) })
+          # The last record of the session: anything pending goes out first.
+          report_exit_code(status, ->(tag : UInt8, payload : Bytes) { pacer.submit_control(tag, payload, final: true); nil })
           sent.send(nil)
         end
         ExecTeardown.receive_within(sent, TEARDOWN_GRACE)
@@ -412,6 +420,7 @@ module AgeSh
         pty_io : IO::FileDescriptor,
         master_fd : Int32,
         watcher : HangupWatcher,
+        pacer : Pacer,
         done : Channel(ProxyEnd),
       ) : Nil
         spawn do
@@ -419,6 +428,9 @@ module AgeSh
           dst = Bytes.new(Constants::MAX_RECORD_SIZE)
           while record = reader.next(dst)
             tag, payload = record
+            # Any record, chaff included, keeps the reply stream going, so that
+            # an echo, no echo and the answer to chaff look alike.
+            pacer.touch
             next if apply_socket_record(tag, payload, pty_io, master_fd, watcher)
             ending = ProxyEnd::SessionEnd
             break
@@ -612,6 +624,8 @@ module AgeSh
             return {payload, false}
           when Constants::TAG_SESSION_END
             return {nil, true}
+          when Constants::TAG_CHAFF
+            # Cover traffic from a client that pads its exec session: skipped.
           else
             DataTags.warn_unknown(tag)
           end
