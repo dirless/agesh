@@ -164,7 +164,7 @@ private def fuzz_sized(rng : Random, type : UInt8, size : Int32) : Bytes
   data
 end
 
-# The type byte and exact size of every fixed-size v10 message.
+# The type byte and exact size of every fixed-size v11 message.
 private def fuzz_shapes : Array(Tuple(UInt8, Int32))
   [
     {AgeSh::Constants::MSG_KEY_EXCHANGE, AgeSh::Messages::KEY_EXCHANGE_SIZE},
@@ -287,7 +287,7 @@ private def fuzz_auth_client(rng : Random, identity : AgeSh::Client::Identity, v
 end
 
 describe "handshake and authentication hostile input" do
-  it "rejects v10 messages at, around and far from their exact sizes with AgeSh::Error only" do
+  it "rejects v11 messages at, around and far from their exact sizes with AgeSh::Error only" do
     rng = Random.new(FUZZ_SEED + 6)
     shapes = fuzz_shapes
     FUZZ_ITERATIONS.times do
@@ -296,7 +296,7 @@ describe "handshake and authentication hostile input" do
     end
   end
 
-  it "survives truncated and extended valid v10 messages" do
+  it "survives truncated and extended valid v11 messages" do
     rng = Random.new(FUZZ_SEED + 7)
     messages = fuzz_valid_messages
     FUZZ_ITERATIONS.times do

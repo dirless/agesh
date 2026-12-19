@@ -372,7 +372,7 @@ module AgeSh
       forward = -> : Nil do
         Pipeline.run(stdin_io, prefix: 1) do |chunk|
           chunk[0] = Constants::TAG_DATA
-          writer.send_prefaced(chunk)
+          writer.send_bulk(chunk)
         end
         writer.send_session_end
       end
@@ -405,11 +405,13 @@ module AgeSh
     # Reads the server's records in tunnel mode, handing out one data payload at
     # a time. Control records (stderr, exit code, session end) are dealt with
     # here so they never reach the data stream: stderr goes to our stderr, the
-    # exit code is kept for the caller, and either one ends the stream.
+    # exit code is kept for the caller, and either one ends the stream. Chaff is
+    # a sign of life and is skipped.
     #
-    # The stream ends cleanly only at a frame boundary. A partial header, a
-    # partial record, a zero length and an oversize length are truncation or
-    # corruption and raise Error instead of passing for a clean end.
+    # `RecordReader` does the framing and unwraps padded records. The stream ends
+    # cleanly only at a frame boundary: a partial header, a partial record, a
+    # zero length and an oversize length are truncation or corruption and raise
+    # Error instead of passing for a clean end.
     class TunnelReader
       # Exit code reported when the server never sends TAG_EXIT_CODE. The server
       # always sends it for a session it started, so reaching the end of the
@@ -419,10 +421,10 @@ module AgeSh
 
       getter exit_code : Int32
 
-      def initialize(@transport : Transport::Session, @io : IO)
+      def initialize(transport : Transport::Session, io : IO)
+        @reader = RecordReader.new(transport, io)
         @exit_code = NO_EXIT_CODE
         @done = false
-        @ciphertext = Bytes.new(Constants::MAX_RECORD_SIZE)
       end
 
       # Whether the server told us how the command ended.
@@ -435,17 +437,16 @@ module AgeSh
       def next_payload(dst : Bytes) : Bytes?
         return if @done
 
-        loop do
-          record = read_record
-          break unless record
-
-          tag, payload = @transport.recv_record(record, dst)
+        while record = @reader.next(dst)
+          tag, payload = record
           case tag
           when Constants::TAG_DATA
             return payload
           when Constants::TAG_STDERR
             STDERR.write(payload)
             STDERR.flush
+          when Constants::TAG_CHAFF
+            # Cover traffic: nothing to show.
           when Constants::TAG_EXIT_CODE
             byte = payload[0]?
             raise Error.new("Exit code record is empty") unless byte
@@ -461,43 +462,6 @@ module AgeSh
 
         @done = true
         nil
-      end
-
-      # Reads the next wire record into this reader's ciphertext buffer. The
-      # first header byte is read on its own so that an empty stream (nil) is
-      # distinguishable from a header that stops after one byte.
-      private def read_record : Bytes?
-        header = @ciphertext[0, Framer::FRAME_HEADER_SIZE]
-        first = @io.read_byte
-        return if first.nil?
-        header[0] = first
-
-        read = 1 + read_into(header[1, Framer::FRAME_HEADER_SIZE - 1])
-        if read < Framer::FRAME_HEADER_SIZE
-          raise Error.new("Truncated record header: #{read} of #{Framer::FRAME_HEADER_SIZE} bytes")
-        end
-
-        length = IO::ByteFormat::BigEndian.decode(UInt32, header)
-        raise Error.new("Invalid record length: 0") if length == 0
-        if length > Constants::MAX_RECORD_SIZE
-          raise Error.new("Invalid record length: #{length} > #{Constants::MAX_RECORD_SIZE}")
-        end
-
-        record = @ciphertext[0, length]
-        read = read_into(record)
-        raise Error.new("Truncated record: #{read} of #{length} bytes") if read < length
-        record
-      end
-
-      # Fills `buf` and returns how many bytes arrived before the stream ended.
-      private def read_into(buf : Bytes) : Int32
-        offset = 0
-        while offset < buf.size
-          count = @io.read(buf[offset, buf.size - offset])
-          break if count == 0
-          offset += count
-        end
-        offset
       end
     end
 

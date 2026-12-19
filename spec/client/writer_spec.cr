@@ -75,6 +75,43 @@ describe AgeSh::Client::Writer do
     assert_equal "bulk payload", String.new(payload)
   end
 
+  it "pads command session records, so the session end and a short tail hide their size" do
+    client, server = writer_transports
+    io = IO::Memory.new
+    writer = AgeSh::Client::Writer.new(client, io)
+
+    tail = Bytes.new(1 + 5000, 'x'.ord.to_u8)
+    tail[0] = AgeSh::Constants::TAG_DATA
+    writer.send_bulk(tail)
+    writer.send_session_end
+
+    io.rewind
+    sizes = [] of Int32
+    reader = AgeSh::RecordReader.new(server, IO::Memory.new(io.to_slice))
+    while record = reader.next(writer_dst)
+      sizes << record[1].size
+    end
+    assert_equal [5000, 0], sizes
+
+    wire = io.to_slice
+    first = IO::ByteFormat::BigEndian.decode(UInt32, wire[0, 4]).to_i
+    assert_equal 8192 + AgeSh::Transport::TAG_SIZE, first
+    second = IO::ByteFormat::BigEndian.decode(UInt32, wire[4 + first, 4]).to_i
+    assert_equal 128 + AgeSh::Transport::TAG_SIZE, second
+  end
+
+  it "leaves a full bulk record unpadded" do
+    client, _server = writer_transports
+    io = IO::Memory.new
+    writer = AgeSh::Client::Writer.new(client, io)
+
+    full = Bytes.new(1 + AgeSh::Constants::MAX_PAYLOAD_SIZE, 1_u8)
+    full[0] = AgeSh::Constants::TAG_DATA
+    writer.send_bulk(full)
+
+    assert_equal AgeSh::Framer::FRAME_HEADER_SIZE + AgeSh::Constants::MAX_RECORD_SIZE, io.size
+  end
+
   it "ends the session with an empty session-end record" do
     client, server = writer_transports
     io = IO::Memory.new

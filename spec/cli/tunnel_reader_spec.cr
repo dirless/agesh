@@ -89,7 +89,7 @@ describe AgeSh::CopyCLI::TunnelReader do
     reader = AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new(wire[0, 2]))
     error = assert_raises(AgeSh::Error) { reader.next_payload(tunnel_reader_dst) }
 
-    assert_includes error.message.to_s, "Truncated record header"
+    assert_includes error.message.to_s, "Truncated frame header"
   end
 
   it "raises when a record stops short of its declared length" do
@@ -99,7 +99,7 @@ describe AgeSh::CopyCLI::TunnelReader do
     reader = AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new(wire[0, wire.size - 1]))
     error = assert_raises(AgeSh::Error) { reader.next_payload(tunnel_reader_dst) }
 
-    assert_includes error.message.to_s, "Truncated record"
+    assert_includes error.message.to_s, "Truncated frame"
   end
 
   it "raises on a zero length record" do
@@ -109,7 +109,7 @@ describe AgeSh::CopyCLI::TunnelReader do
     reader = AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new(header))
     error = assert_raises(AgeSh::Error) { reader.next_payload(tunnel_reader_dst) }
 
-    assert_includes error.message.to_s, "Invalid record length"
+    assert_includes error.message.to_s, "Invalid frame length"
   end
 
   it "raises on an oversize record length" do
@@ -120,6 +120,33 @@ describe AgeSh::CopyCLI::TunnelReader do
     reader = AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new(header))
     error = assert_raises(AgeSh::Error) { reader.next_payload(tunnel_reader_dst) }
 
-    assert_includes error.message.to_s, "Invalid record length"
+    assert_includes error.message.to_s, "Frame too large"
+  end
+
+  it "unwraps padded records and skips chaff" do
+    client, server = tunnel_transport_pair
+    io = IO::Memory.new
+    AgeSh::Framer.write_frame(io, server.send_padded(AgeSh::Constants::TAG_CHAFF, Bytes.empty, AgeSh::Constants::EXEC_PAD_BUCKETS))
+    AgeSh::Framer.write_frame(io, server.send_padded(AgeSh::Constants::TAG_DATA, Bytes.new(9000, 65_u8), AgeSh::Constants::EXEC_PAD_BUCKETS))
+    AgeSh::Framer.write_frame(io, server.send_padded(AgeSh::Constants::TAG_EXIT_CODE, Bytes[3], AgeSh::Constants::EXEC_PAD_BUCKETS))
+    io.rewind
+
+    reader = AgeSh::CopyCLI::TunnelReader.new(client, io)
+    dst = tunnel_reader_dst
+    payload = reader.next_payload(dst) || raise "expected a payload"
+
+    assert_equal Bytes.new(9000, 65_u8), payload
+    assert_nil reader.next_payload(dst)
+    assert_equal 3, reader.exit_code
+  end
+
+  it "raises when a padded record is cut short" do
+    client, server = tunnel_transport_pair
+    io = IO::Memory.new
+    AgeSh::Framer.write_frame(io, server.send_padded(AgeSh::Constants::TAG_DATA, "x".to_slice, AgeSh::Constants::EXEC_PAD_BUCKETS))
+    wire = io.to_slice
+
+    reader = AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new(wire[0, wire.size - 5]))
+    assert_raises(AgeSh::Error) { reader.next_payload(tunnel_reader_dst) }
   end
 end

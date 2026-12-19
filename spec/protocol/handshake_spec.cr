@@ -209,8 +209,8 @@ describe AgeSh::Handshake do
     assert_equal "world", String.new(payload)
   end
 
-  it "speaks protocol version 10 only" do
-    assert_equal 10_u8, AgeSh::Constants::PROTOCOL_VERSION
+  it "speaks protocol version 11 only" do
+    assert_equal 11_u8, AgeSh::Constants::PROTOCOL_VERSION
   end
 
   it "refuses a server that announces another version" do

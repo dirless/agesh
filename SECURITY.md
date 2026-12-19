@@ -45,13 +45,13 @@ predate the security hardening, and their releases and tags have been removed.
 agesh is a remote shell that encrypts its transport with age's post-quantum
 primitives (X-Wing: ML-KEM-768 + X25519, HKDF-SHA256, ChaCha20-Poly1305)
 implemented by the `age-crystal` shard, plus SHA-256 and HMAC-SHA256 for the
-handshake hashes, proofs and key confirmation. Protocol version 10 is the only
+handshake hashes, proofs and key confirmation. Protocol version 11 is the only
 one spoken; there is no classical mode, no negotiation and no fallback. The
 threat model is an attacker who can observe and modify the network, not one who
 already controls the client or server host, the user's shell, or the
 `~/.age/authorized_keys` file.
 
-How a connection is protected in protocol 10:
+How a connection is protected in protocol 11:
 
 - **Key exchange.** The client sends an ephemeral X-Wing encapsulation key and
   a nonce, and the server returns the ciphertext. The ephemeral seed is wiped
@@ -78,7 +78,7 @@ How a connection is protected in protocol 10:
   client's `age1pq1` key; the challenge is never sent in the clear. The client
   answers with an HMAC under the proof key, so it needs the secret key. The
   server then returns a key confirmation over H2.
-- **Labels.** Every label is in the `age-terminal.org/v10/` namespace, distinct
+- **Labels.** Every label is in the `age-terminal.org/v11/` namespace, distinct
   from age's, so an age file stanza cannot be presented as a challenge, and the
   host and auth wraps do not open as each other.
 - **Exact sizes and caps.** Every handshake and auth message has an exact
@@ -119,7 +119,7 @@ the full key and is the only thing compared.
 
 Forward secrecy of the transport. Each direction replaces its record key after
 every 32 records by HKDF-SHA256 of the old key (label
-`age-terminal.org/v10/ratchet`), in step on both ends, and overwrites the old
+`age-terminal.org/v11/ratchet`), in step on both ends, and overwrites the old
 one in place; the confirmation key is wiped by the first ratchet. Someone who
 obtains the keys of a running session can read the records from the current
 batch of at most 32 onward, and everything after it, because the ratchet is
@@ -142,11 +142,23 @@ command output) is sent at once, so its size, to the bucket, and its timing are
 visible, and a payload over 4092 bytes goes out unpadded. The start of a typing
 burst (the first keystroke is sent at once, and the first reply follows within
 a tick), the length of the window, and the session's start and total duration
-are visible. Command sessions (`age-cp`) are not
-padded and send no chaff, so their sizes and timing show the transfer. Chaff
-costs about 50 records of 148 bytes a second per direction while a window is
-open. The server's heartbeat of empty data records, sent only while a write to
-the child is stalled, is not padded. The host key is sent in the clear, so an
+are visible. Command sessions (`age-cp`) are padded but not paced: every
+record whose payload fits a bucket (128 bytes up to a whole 64 KiB record, in
+doubling steps) goes out padded, in both directions. That covers the short last
+record of a burst, stderr, the exit status, the end of the session and the
+heartbeat, so the exact size of a small file or of the last piece of a large
+one is not visible; a full read of 64 KiB stays an ordinary record and keeps
+the zero-copy path. A payload of the last 3 sizes below a full record
+(65517 to 65519 bytes) fits no bucket and goes out as it is. The padding of a
+record just above a bucket can come close to doubling its size, which is
+accepted. What an observer still sees of a copy: the approximate volume (to
+within the buckets and the number of full records), its timing and duration,
+which records follow each other quickly, and nothing is hidden by chaff, since
+a bulk copy cannot afford constant-rate traffic. The session setup and ready
+messages, which carry the command's argument list, are not padded, so the
+length of the command line (and with it the length of the paths) is visible. Shell session chaff costs about 50 records of
+148 bytes a second per direction while a window is open. The server's heartbeat of empty data records, sent only while a write to
+the child is stalled, is padded to the smallest bucket. The host key is sent in the clear, so an
 observer can also recognise a server. A client that holds a valid key can send
 chaff and cause the server to answer at the same fixed rate for as long as it
 keeps sending, at no cost in memory or log lines; the answer stops 250 ms after

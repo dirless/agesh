@@ -281,6 +281,70 @@ describe "Padded records" do
     assert_equal payload, received
   end
 
+  # Command sessions: the larger buckets, and the sizes that fit none.
+  it "pads a command session record to the smallest of the larger buckets" do
+    sender, receiver = transport_pair
+    max = AgeSh::Constants::MAX_PAYLOAD_SIZE
+    sizes = {4093 => 8192, 8188 => 8192, 8189 => 16384, 16380 => 16384, 16381 => 32768, 32764 => 32768,
+             32765 => max + 1, max - 3 => max + 1}
+    sizes.each do |size, bucket|
+      payload = Bytes.new(size, 7_u8)
+      frame = sender.send_padded(tag_data, payload, AgeSh::Constants::EXEC_PAD_BUCKETS)
+      assert_equal AgeSh::Framer::FRAME_HEADER_SIZE + bucket + AgeSh::Transport::TAG_SIZE, frame.size, "payload of #{size}"
+      io = IO::Memory.new
+      AgeSh::Framer.write_frame(io, frame)
+      io.rewind
+      assert_equal({tag_data, payload}, AgeSh::RecordReader.new(receiver, io).next(record_dst))
+    end
+  end
+
+  it "keeps every size inside MAX_RECORD_SIZE and sends the last 3 sizes below a full record plain" do
+    sender, receiver = transport_pair
+    max = AgeSh::Constants::MAX_PAYLOAD_SIZE
+    (max - 5..max).each do |size|
+      payload = Bytes.new(size, 3_u8)
+      frame = sender.send_padded(tag_data, payload, AgeSh::Constants::EXEC_PAD_BUCKETS)
+      assert frame.size - AgeSh::Framer::FRAME_HEADER_SIZE <= AgeSh::Constants::MAX_RECORD_SIZE, "payload of #{size}"
+      plain = size >= max - 2
+      expected = plain ? 1 + size : AgeSh::Constants::MAX_PAYLOAD_SIZE + 1
+      assert_equal AgeSh::Framer::FRAME_HEADER_SIZE + expected + AgeSh::Transport::TAG_SIZE, frame.size, "payload of #{size}"
+      io = IO::Memory.new
+      AgeSh::Framer.write_frame(io, frame)
+      io.rewind
+      assert_equal({tag_data, payload}, AgeSh::RecordReader.new(receiver, io).next(record_dst))
+    end
+  end
+
+  it "pads a bulk record that fits a bucket and seals one that does not as it is" do
+    sender, receiver = transport_pair
+    {10, 4093, 40_000, AgeSh::Constants::MAX_PAYLOAD_SIZE - 4}.each do |size|
+      framed = Bytes.new(1 + size, 5_u8)
+      framed[0] = tag_data
+      frame = sender.send_bulk(framed)
+      assert_equal AgeSh::Constants::EXEC_PAD_BUCKETS.find { |b| b >= size + 4 }, frame.size - AgeSh::Framer::FRAME_HEADER_SIZE - AgeSh::Transport::TAG_SIZE
+      io = IO::Memory.new
+      AgeSh::Framer.write_frame(io, frame)
+      io.rewind
+      assert_equal({tag_data, framed[1..]}, AgeSh::RecordReader.new(receiver, io).next(record_dst))
+    end
+    {AgeSh::Constants::MAX_PAYLOAD_SIZE - 2, AgeSh::Constants::MAX_PAYLOAD_SIZE}.each do |size|
+      framed = Bytes.new(1 + size, 5_u8)
+      framed[0] = tag_data
+      frame = sender.send_bulk(framed)
+      assert_equal 1 + size, frame.size - AgeSh::Framer::FRAME_HEADER_SIZE - AgeSh::Transport::TAG_SIZE
+      assert_equal AgeSh::Constants::MAX_RECORD_SIZE, frame.size - AgeSh::Framer::FRAME_HEADER_SIZE if size == AgeSh::Constants::MAX_PAYLOAD_SIZE
+      assert_equal({tag_data, framed[1..]}, receiver.recv_record(frame[AgeSh::Framer::FRAME_HEADER_SIZE..].dup))
+    end
+    assert_raises(AgeSh::Error) { sender.send_bulk(Bytes.new(AgeSh::Constants::MAX_PAYLOAD_SIZE + 2)) }
+  end
+
+  it "accepts every command bucket and exactly those" do
+    AgeSh::Constants::EXEC_PAD_BUCKETS.each do |size|
+      record = read_raw(padded_plaintext(size, 0, tag_data)) || raise "expected a record"
+      assert_equal 0, record[1].size
+    end
+  end
+
   it "refuses to wrap a padded record in a padded record when sending" do
     sender, _ = transport_pair
     assert_raises(AgeSh::Error) { sender.send_padded(AgeSh::Constants::TAG_PADDED, Bytes.empty) }
@@ -294,7 +358,7 @@ describe "Padded records" do
   end
 
   it "rejects a size that is not a bucket" do
-    [5, 100, 127, 129, 255, 300, 4095, 4097, 8192].each do |size|
+    [5, 100, 127, 129, 255, 300, 4095, 4097, 8191, 8193, 20000, 65519].each do |size|
       assert_raises_message(AgeSh::Error, /not a bucket size/) { read_raw(padded_plaintext(size, 0, tag_data)) }
     end
   end

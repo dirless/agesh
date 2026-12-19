@@ -205,10 +205,13 @@ module AgeSh
       # keystroke and a short line look alike on the wire. A payload that fits
       # no bucket goes out as a plain record, which is the bulk path and costs
       # nothing extra. The same slice rule as `send_frame` applies.
-      def send_padded(tag : UInt8, payload : Bytes) : Bytes
+      #
+      # `buckets` are the sizes to pad to: shell sessions use the default, command
+      # sessions pass Constants::EXEC_PAD_BUCKETS.
+      def send_padded(tag : UInt8, payload : Bytes, buckets = Constants::PAD_BUCKETS) : Bytes
         raise Error.new("A padded record cannot wrap another") if tag == Constants::TAG_PADDED
         needed = Constants::PADDED_HEADER_SIZE + payload.size
-        bucket = Constants::PAD_BUCKETS.find { |size| size >= needed }
+        bucket = buckets.find { |size| size >= needed }
         return send_frame(tag, payload) unless bucket
 
         inner = @seal_inner[0, bucket]
@@ -231,6 +234,23 @@ module AgeSh
           raise Error.new("Payload too large: #{framed.size - 1} > #{Constants::MAX_PAYLOAD_SIZE}")
         end
         seal(framed)
+      end
+
+      # The bulk path of a command session. Like `send_prefaced`, but a record
+      # whose payload fits one of the command session buckets is padded, so the
+      # short last record of a burst does not show its exact size. Only that
+      # tail pays the copy into the padded layout: a record too big for the last
+      # bucket (a full read, or one of the last 3 sizes below it) is sealed in
+      # place as it is.
+      def send_bulk(framed : Bytes) : Bytes
+        if framed.size < 1 || framed.size - 1 > Constants::MAX_PAYLOAD_SIZE
+          raise Error.new("Payload too large: #{framed.size - 1} > #{Constants::MAX_PAYLOAD_SIZE}")
+        end
+        if Constants::PADDED_HEADER_SIZE + framed.size - 1 <= Constants::EXEC_PAD_BUCKETS.last
+          send_padded(framed[0], framed[1, framed.size - 1], Constants::EXEC_PAD_BUCKETS)
+        else
+          seal(framed)
+        end
       end
 
       private def seal(inner : Bytes) : Bytes

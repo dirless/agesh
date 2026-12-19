@@ -475,8 +475,8 @@ module AgeSh
         # Multiple fibers (stdout, stderr, exit code) write to the socket, and
         # the channel serialises them so the transport counter order matches the
         # wire order — otherwise the client decrypts records with the wrong nonce.
-        send_locked = ->(tag : UInt8, payload : Bytes) { channel.send_frame(tag, payload) }
-        send_prefaced_locked = ->(framed : Bytes) { channel.send_prefaced(framed) }
+        send_locked = ->(tag : UInt8, payload : Bytes) { channel.send_exec(tag, payload) }
+        send_prefaced_locked = ->(framed : Bytes) { channel.send_bulk(framed) }
 
         # Fiber 1: child stdout -> Socket (binary protocol stream). Signals done on EOF.
         pump_output(stdout_io, Constants::TAG_DATA, done, send_prefaced_locked, "Exec stdout->Socket")
@@ -578,7 +578,8 @@ module AgeSh
       end
 
       private def hangup_watcher(channel : DataChannel, socket : TCPSocket, &on_hangup : -> Nil) : HangupWatcher
-        heartbeat = -> { channel.send_frame(Constants::TAG_DATA, Bytes.empty) }
+        # Padded like the rest of the session: an empty record fits the smallest bucket.
+        heartbeat = -> { channel.send_padded(Constants::TAG_DATA, Bytes.empty) }
         watcher = HangupWatcher.new(socket, heartbeat, on_hangup)
         watcher.start
         watcher

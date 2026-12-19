@@ -23,8 +23,8 @@ describe AgeSh::Crypto::Transcript do
     [0, 1215].each { |i| refute_equal h1, T.relay_binding(nonce, flip(ek, i), ct, host) }
     [0, 1119].each { |i| refute_equal h1, T.relay_binding(nonce, ek, flip(ct, i), host) }
     [0, 1215].each { |i| refute_equal h1, T.relay_binding(nonce, ek, ct, flip(host, i)) }
-    refute_equal h1, T.relay_binding(nonce, ek, ct, host, 9_u8)
-    assert_equal h1, T.relay_binding(nonce, ek, ct, host, 10_u8)
+    refute_equal h1, T.relay_binding(nonce, ek, ct, host, 10_u8)
+    assert_equal h1, T.relay_binding(nonce, ek, ct, host, 11_u8)
   end
 
   it "rejects wrong sizes for H1" do
@@ -87,11 +87,11 @@ describe AgeSh::Crypto::Transcript do
     assert_raises(AgeSh::Error) { T.confirmation(client.send, h2[0, 31]) }
   end
 
-  it "keeps every label distinct and in the v10 namespace" do
+  it "keeps every label distinct and in the v11 namespace" do
     labels = [C::H1_INFO, C::H2_INFO, C::TRANSPORT_INFO, C::HOST_WRAP_KEY_INFO, C::HOST_PROOF_KEY_INFO,
               C::AUTH_WRAP_KEY_INFO, C::AUTH_PROOF_KEY_INFO, C::AUTH_PROOF_INFO, C::KEY_CONFIRM_INFO,
               C::SEND_INFO, C::RECV_INFO, C::CONFIRM_KEY_INFO]
     assert_equal labels.size, labels.uniq.size
-    labels.each { |label| assert label.starts_with?("age-terminal.org/v10/") }
+    labels.each { |label| assert label.starts_with?("age-terminal.org/v11/") }
   end
 end

@@ -59,7 +59,7 @@ module AgeSh
     # read out of bounds. The session ends on any of them.
     private def unwrap(body : Bytes) : {UInt8, Bytes}
       total = body.size + 1
-      raise Error.new("Padded record of #{total} bytes is not a bucket size") unless Constants::PAD_BUCKETS.includes?(total)
+      raise Error.new("Padded record of #{total} bytes is not a bucket size") unless Constants::EXEC_PAD_BUCKETS.includes?(total)
       length = IO::ByteFormat::BigEndian.decode(UInt16, body[0, 2]).to_i
       if length > body.size - (Constants::PADDED_HEADER_SIZE - 1)
         raise Error.new("Padded record claims #{length} payload bytes in #{total}")

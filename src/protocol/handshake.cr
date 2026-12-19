@@ -3,7 +3,7 @@ require "age-crystal"
 module AgeSh
   # Establishes the encrypted channel and authenticates the server's end of it.
   #
-  # Protocol version 10 is post-quantum only. The client sends a fresh ephemeral
+  # Protocol version 11 is post-quantum only. The client sends a fresh ephemeral
   # X-Wing key, the server encapsulates to it and announces its long-term X-Wing
   # host key, and the client then seals H1 (a hash of everything exchanged so
   # far) to that host key. Only the holder of the host secret key can open it

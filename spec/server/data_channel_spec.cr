@@ -69,6 +69,41 @@ describe AgeSh::Server::DataChannel do
     end
   end
 
+  it "pads command session records to the larger buckets" do
+    server_transport, client_transport = data_channel_transports
+
+    with_tcp_pair do |server_socket, client_socket|
+      channel = AgeSh::Server::DataChannel.new(server_transport, server_socket)
+      framed = Bytes.new(1 + 20_000, 'o'.ord.to_u8)
+      framed[0] = AgeSh::Constants::TAG_DATA
+      channel.send_bulk(framed)
+      channel.send_exec(AgeSh::Constants::TAG_EXIT_CODE, Bytes[3])
+      channel.send_padded(AgeSh::Constants::TAG_DATA, Bytes.empty)
+
+      header = Bytes.new(4)
+      sizes = [] of Int32
+      peek = IO::Memory.new
+      3.times do
+        client_socket.read_fully(header)
+        length = IO::ByteFormat::BigEndian.decode(UInt32, header).to_i
+        sizes << length
+        peek.write(header)
+        body = Bytes.new(length)
+        client_socket.read_fully(body)
+        peek.write(body)
+      end
+      tag = AgeSh::Transport::TAG_SIZE
+      assert_equal [32768 + tag, 128 + tag, 128 + tag], sizes
+
+      peek.rewind
+      reader = AgeSh::RecordReader.new(client_transport, peek)
+      first = reader.next(data_channel_dst) || flunk "expected the data record"
+      assert_equal 20_000, first[1].size
+      assert_equal({AgeSh::Constants::TAG_EXIT_CODE, Bytes[3]}, reader.next(data_channel_dst))
+      assert_equal({AgeSh::Constants::TAG_DATA, Bytes.empty}, reader.next(data_channel_dst))
+    end
+  end
+
   it "keeps the records in the order they were sent" do
     server_transport, client_transport = data_channel_transports
 

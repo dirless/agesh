@@ -24,11 +24,27 @@ module AgeSh
         end
       end
 
+      # A record of a command session: padded to one of the larger buckets when
+      # it fits.
+      def send_exec(tag : UInt8, payload : Bytes) : Nil
+        @write_mutex.synchronize do
+          Framer.write_frame(@socket, @transport.send_padded(tag, payload, Constants::EXEC_PAD_BUCKETS))
+        end
+      end
+
       # The bulk path: `framed[0]` is already the tag and `framed[1, ..]` the
       # payload, so the transport can seal it without copying it first.
       def send_prefaced(framed : Bytes) : Nil
         @write_mutex.synchronize do
           Framer.write_frame(@socket, @transport.send_prefaced(framed))
+        end
+      end
+
+      # The bulk path of a command session: `send_prefaced`, except that a
+      # record small enough for a bucket is padded.
+      def send_bulk(framed : Bytes) : Nil
+        @write_mutex.synchronize do
+          Framer.write_frame(@socket, @transport.send_bulk(framed))
         end
       end
     end
