@@ -153,10 +153,36 @@ keeps sending, at no cost in memory or log lines; the answer stops 250 ms after
 it does.
 
 Known limitation: blocking lookups. The server handles every connection on one
-thread, and the passwd, group and shadow lookups block it. Any peer can cause a
-passwd lookup for a name of its choice. With the static release binaries these
-read local files; a server linked against glibc that uses a slow or unreachable
-directory service (LDAP, SSSD) stops serving everybody while a lookup waits.
+thread, and the lookups of the passwd, group and shadow databases and the read
+of `~/.age/authorized_keys` can block for as long as a directory service (glibc
+with LDAP or SSSD) or a hung mount (a home directory on FUSE or NFS, which a
+local user can make for themselves) likes. They therefore run on helper threads
+with a 5 second timeout, and a lookup that fails, times out or finds every
+helper busy refuses that login (and logs it, at most once a minute per kind);
+sessions that are already running are not touched. The helpers are plain
+detached pthreads that the garbage collector does not know, so one stuck in an
+uninterruptible wait cannot freeze a collection, and they hold no memory or
+descriptor the session child needs. At most 16 are alive at once, one user (or
+home owner) may have 4 at a time and has no new one while an earlier one of
+theirs is still stuck; further calls wait for a turn within the same 5 seconds. What remains: a stuck helper keeps its thread, its
+descriptor and a few KiB until the kernel lets it go, and while the directory
+service is down, a peer with any key (the lookup comes after the proof, which
+a throwaway key passes) can keep all 16 helpers busy, so that every new login
+is refused for as long as it keeps doing so. Sessions that are already open
+keep running and the server keeps accepting and refusing connections.
+The refusals that follow a valid proof (unknown user, no key
+file, refused key file, key not listed, failed lookup) are all sent at a multiple
+of 300 ms after the proof, so their timing does not tell a peer which accounts
+exist; a lookup that takes longer than that is answered at the next multiple.
+Success is not delayed. The wait ends if the connection is closed, so the
+pre-authentication deadline and the slot accounting still hold. The refusal
+cannot hide a difference that is larger than the timeout (a stuck lookup shows
+as a refusal after about 5 s); that only happens while something is broken.
+
+Known limitation: sessions die with the thread that forked them. `PR_SET_PDEATHSIG`
+fires when the forking thread ends, not the process. The server forks only from
+the main thread, and logs an error (at most once a minute) when it finds itself
+forking from another, but it does not refuse the session.
 
 ## Which accounts get a session
 
@@ -174,7 +200,9 @@ agesh sessions.
 Names are compared as the account's own record spells them, not as the client
 did, so a directory service that ignores case does not open a way around a deny
 list. When a deny-group list is set and the account's groups cannot be resolved,
-the login is refused.
+the login is refused. One case cannot be told: glibc's group listing leaves out,
+without an error, the groups of a directory service that is down. Where a deny
+group lives in a directory, deny the users by name as well or use an allow list.
 
 Unless the server runs with `--no-locked-logins`, locking a password (`passwd -l`,
 `usermod -L`) does not stop key logins. To shut one account out, expire it

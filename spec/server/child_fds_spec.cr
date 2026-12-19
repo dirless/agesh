@@ -77,6 +77,26 @@ require "../support/minitest_helper"
       end
     end
 
+    # As a server started with nohup, or with & in a script, would pass on.
+    it "gives the command no ignored or blocked signal" do
+      ignored = [Signal::HUP, Signal::INT, Signal::QUIT]
+      blocked = uninitialized LibC::SigsetT
+      previous = uninitialized LibC::SigsetT
+      LibC.sigemptyset(pointerof(blocked))
+      LibC.sigaddset(pointerof(blocked), LibC::SIGUSR2)
+      ignored.each(&.ignore)
+      LibC.pthread_sigmask(LibC::SIG_SETMASK, pointerof(blocked), pointerof(previous))
+      begin
+        stdout, _stderr, code = run_child(["/bin/cat", "/proc/self/status"]) { }
+        assert_equal 0, code
+        masks = stdout.lines.select(&.matches?(/\ASig(Ign|Blk):/)).map(&.split.last)
+        assert_equal ["0000000000000000"] * 2, masks
+      ensure
+        LibC.pthread_sigmask(LibC::SIG_SETMASK, pointerof(previous), Pointer(LibC::SigsetT).null)
+        ignored.each(&.reset)
+      end
+    end
+
     it "keeps the session's own pipes usable after the spawn" do
       marker = "agesh-child-fds-#{Random.rand(1_000_000)}"
       # Closing stdin is how the session tells the child its input is done, so

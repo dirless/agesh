@@ -1,5 +1,3 @@
-require "system/group"
-
 module AgeSh
   # Fork, set user credentials, and exec the target user's shell.
   # The child process must call execve immediately: no Crystal runtime after fork.
@@ -83,6 +81,7 @@ module AgeSh
       # may only make non-allocating calls.
       groups = root_groups(user_info)
       parent_pid = LibC.getpid
+      check_forking_thread
 
       # O_NOCTTY matters: the server usually runs without a controlling terminal
       # (daemon, systemd), and then a plain open() would make this pty the
@@ -142,9 +141,7 @@ module AgeSh
         LibC.umask(0o022)
         LibC._exit(1) if LibC.chdir(home_str) < 0
 
-        # Crystal's runtime ignores SIGPIPE and an ignored disposition survives
-        # execve, which turns `cmd | head` into EPIPE noise instead of a dead writer.
-        LibC.signal(LibC::SIGPIPE, LibC::SIG_DFL)
+        reset_signals
 
         LibC.execve(shell_str, c_argv.to_unsafe, envp)
         LibC._exit(127)
@@ -176,8 +173,35 @@ module AgeSh
     end
 
     # The gid of the tty group, nil on a system without one.
-    def self.tty_group_id : LibC::GidT?
-      System::Group.find_by?(name: "tty").try(&.id.to_u32)
+    # The name service may block, so this runs on a helper thread too; a lookup
+    # that fails or times out is nil, which only keeps the terminal group out of
+    # its access.
+    def self.tty_group_id(pool : Server::Blocking::Pool = Server::Blocking.pool) : LibC::GidT?
+      outcome = pool.call("group:tty", Server::Blocking::GROUP_ID, "tty".to_slice)
+      begin
+        Server::Blocking.require_done(outcome, "group lookup", "tty")
+      rescue Server::Blocking::Failure
+        return
+      end
+      return unless outcome.status == 0 && outcome.data.size == 4
+      LibC::GidT.new!(outcome.data.to_unsafe.as(UInt32*).value)
+    end
+
+    # Gives the child every signal at its default and none blocked. Both survive
+    # execve: Crystal's runtime ignores SIGPIPE, which turns `cmd | head` into
+    # EPIPE noise instead of a dead writer, and a server started in the
+    # background by a script, or with nohup, has inherited an ignored SIGINT,
+    # SIGQUIT or SIGHUP, with which Ctrl-C would do nothing in any session.
+    # Child side: raw libc calls only. Numbers that cannot be set just fail.
+    def self.reset_signals : Nil
+      number = 1
+      while number <= 64
+        LibC.signal(number, LibC::SIG_DFL)
+        number &+= 1
+      end
+      none = uninitialized LibC::SigsetT
+      LibC.sigemptyset(pointerof(none))
+      LibC.pthread_sigmask(LibC::SIG_SETMASK, pointerof(none), Pointer(LibC::SigsetT).null)
     end
 
     # Have the kernel SIGKILL this child when the server dies. Linux clears the
@@ -223,9 +247,38 @@ module AgeSh
     # need to install any: only a server with effective root drops to another
     # user. Effective, not real: a setuid/setgid launch can hold root
     # effective privileges while its real ids name somebody else.
+    #
+    # A list that cannot be resolved raises, and the session is refused: the
+    # child must not fall back to initgroups, which allocates and calls the name
+    # service in a process forked from one that has other threads inside it.
     def self.root_groups(user_info : UserInfo) : GroupList?
       return unless LibC.geteuid == 0
-      GroupList.resolve(user_info)
+      GroupList.resolve(user_info) || raise Error.new("cannot resolve the groups of #{Sanitize.text(user_info.username)}")
+    end
+
+    # Session children ask the kernel to be killed when the server dies
+    # (PR_SET_PDEATHSIG), and Linux counts that as the death of the thread that
+    # forked them, not of the process. A fork from any thread but the main one
+    # would end its sessions when that thread does.
+    PDEATHSIG_LOG = Server::LogThrottle.new(60.seconds)
+
+    # Whether the calling thread is the main one. Where that cannot be told, it
+    # is taken to be.
+    def self.main_thread? : Bool
+      {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) %}
+        {% number = flag?(:x86_64) ? 186 : 178 %}
+        LibC.syscall(LibC::Long.new({{ number }})) == LibC.getpid
+      {% else %}
+        true
+      {% end %}
+    end
+
+    # Called in the parent before a fork. Only logs: the session is not worth
+    # refusing for a risk the server's own threading would have to create.
+    def self.check_forking_thread(log : Server::LogThrottle = PDEATHSIG_LOG) : Nil
+      return if main_thread?
+      return unless line = log.line("fork", "Forking a session from a thread other than the main one: it will be killed when that thread ends")
+      Logger.error(line)
     end
 
     # Drop to the target user's uid/gid. With effective root this is setgid,
@@ -248,13 +301,13 @@ module AgeSh
       end
 
       LibC._exit(1) if LibC.setgid(user_info.gid) < 0
-      # The list was resolved in the parent; initgroups is the fallback for the
-      # rare layout getgrouplist cannot answer, and then the child accepts the
-      # fork-safety hazard rather than run with the wrong groups.
+      # The list was resolved in the parent, because initgroups would allocate
+      # and call the name service here, in a process forked while helper threads
+      # may hold locks in both. Without a list the child gives up.
       if group_list = groups
         LibC._exit(1) if LibC.setgroups(group_list.count, group_list.pointer) < 0
       else
-        LibC._exit(1) if LibC.initgroups(user_info.username, user_info.gid) < 0
+        LibC._exit(1)
       end
 
       # As root this sets the real, effective and saved uid together, so no
@@ -373,23 +426,25 @@ module AgeSh
         @groups.dup
       end
 
-      # nil when the list cannot be resolved; the caller then falls back to the
-      # child's initgroups call.
-      def self.resolve(user_info : UserInfo) : GroupList?
-        size = INITIAL_GROUPS
-        while size <= MAX_GROUPS
-          buffer = Array(LibC::GidT).new(size, user_info.gid)
-          count = size
-          if LibC.getgrouplist(user_info.username, user_info.gid, buffer.to_unsafe, pointerof(count)) >= 0
-            count = size if count > size
-            return new(buffer[0, count])
-          end
-          # A short buffer reports the size it needs; no growth means some other
-          # failure, and guessing further would only loop.
-          return if count <= size
-          size = count
+      # nil when the list cannot be resolved; the caller then refuses.
+      #
+      # getgrouplist can block on the name service, so it runs on a helper
+      # thread (`Server::Blocking`) with the same growth rule as before:
+      # INITIAL_GROUPS to MAX_GROUPS. A call that times out or cannot be started
+      # is nil too, and logged.
+      def self.resolve(user_info : UserInfo, closed : Proc(Bool) = Server::Blocking::NEVER_CLOSED,
+                       pool : Server::Blocking::Pool = Server::Blocking.pool) : GroupList?
+        outcome = pool.call("uid:#{user_info.uid}", Server::Blocking::GROUPS, user_info.username.to_slice,
+          user_info.gid.to_i64, MAX_GROUPS.to_i64, closed)
+        begin
+          Server::Blocking.require_done(outcome, "group list", user_info.username)
+        rescue Server::Blocking::Failure
+          return
         end
-        nil
+        return unless outcome.status == 0
+
+        ids = outcome.data.to_unsafe.as(UInt32*)
+        new(Array(LibC::GidT).new(outcome.data.size // 4) { |index| LibC::GidT.new!(ids[index]) })
       end
     end
 
@@ -447,32 +502,33 @@ module AgeSh
     # racing in the same process can return each other's uid, home and shell.
     # The strings are copied out because the buffer they point into is gone when
     # this frame returns.
-    def self.lookup(username : String) : UserInfo?
-      passwd = uninitialized LibC::Passwd
-      result = Pointer(LibC::Passwd).null
-      buffer = Bytes.new(PASSWD_BUFFER_SIZE)
-      error = LibC.getpwnam_r(username, pointerof(passwd), buffer.to_unsafe, buffer.size, pointerof(result))
-      return if error != 0 || result.null?
-
-      from_passwd(username, passwd)
-    end
-
+    #
+    # A name service can take as long as it likes, so the call runs on a helper
+    # thread (`Server::Blocking`). nil is an unknown user. A lookup that fails or
+    # does not finish raises `Server::Blocking::Failure`; `closed` ends the wait
+    # early.
+    #
     # The account is named by its own record, not by what was asked for. A name
     # service that ignores case or accepts aliases (SSSD, winbind) finds "alice"
     # for "ALICE"; keeping the client's spelling would let it step around a
     # DenyUsers entry and the shadow expiry lookup, which compare exactly.
-    def self.from_passwd(requested : String, passwd : LibC::Passwd) : UserInfo
-      name = passwd_string(passwd.pw_name) || requested
-      new(name, passwd.pw_uid, passwd.pw_gid, passwd_string(passwd.pw_dir), passwd_string(passwd.pw_shell))
-    end
+    def self.lookup(username : String, closed : Proc(Bool) = Server::Blocking::NEVER_CLOSED,
+                    pool : Server::Blocking::Pool = Server::Blocking.pool,
+                    work : LibBlocking::Work = Server::Blocking::PASSWD) : UserInfo?
+      outcome = pool.call("name:#{username}", work, username.to_slice, closed: closed)
+      # Nobody has a name this long.
+      return if outcome.result.too_long?
+      Server::Blocking.require_done(outcome, "passwd lookup", username)
+      return if outcome.status == -1
+      unless outcome.status == 0 && outcome.data.size > 8
+        raise Server::Blocking::Failure.new("passwd lookup failed (#{outcome.status})")
+      end
 
-    # A passwd string field, nil when it is absent or empty: an empty home or
-    # shell is not a directory or a program, and treating it as one would run
-    # the session somewhere the user never chose.
-    private def self.passwd_string(field : Pointer(UInt8)) : String?
-      return if field.null?
-      value = String.new(field)
-      value.empty? ? nil : value
+      numbers = outcome.data.to_unsafe.as(UInt32*)
+      fields = String.new(outcome.data[8, outcome.data.size - 8]).split('\0')
+      name = fields[0]?.try { |text| text.empty? ? nil : text } || username
+      new(name, LibC::UidT.new!(numbers[0]), LibC::GidT.new!(numbers[1]),
+        fields[1]?.try { |text| text.empty? ? nil : text }, fields[2]?.try { |text| text.empty? ? nil : text })
     end
   end
 end

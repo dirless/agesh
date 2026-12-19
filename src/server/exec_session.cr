@@ -54,6 +54,7 @@ module AgeSh
       # make non-allocating calls.
       groups = UserSession.root_groups(user_info)
       parent_pid = LibC.getpid
+      UserSession.check_forking_thread
 
       # Create pipe pairs
       stdin_fds = uninitialized LibC::Int[2]
@@ -109,9 +110,7 @@ module AgeSh
         # against the server's cwd, in the wrong place with the wrong permissions.
         LibC._exit(1) if LibC.chdir(home_str) < 0
 
-        # Crystal's runtime ignores SIGPIPE and an ignored disposition survives
-        # execve, which turns `cmd | head` into EPIPE noise instead of a dead writer.
-        LibC.signal(LibC::SIGPIPE, LibC::SIG_DFL)
+        UserSession.reset_signals
 
         # Returns only on failure, so the next PATH entry is tried. Relative
         # paths start from the home directory entered above.
