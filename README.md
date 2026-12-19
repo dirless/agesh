@@ -17,7 +17,7 @@ Requires Crystal >= 1.20.0 and the `age-crystal` shard (see `shard.yml`). `just 
 
 [Releases](https://github.com/dirless/agesh/releases) carry a source tarball, static Linux binaries for x86_64 and aarch64, and a `SHA256SUMS` file to check them against (`sha256sum -c SHA256SUMS --ignore-missing`). `SHA256SUMS` alone only catches a damaged download: it comes from the same place as the files, so it proves nothing about who built them.
 
-Releases made after 0.7.0 also carry build provenance attestations for the tarball, the `.deb` packages and `SHA256SUMS`. Check a download with the GitHub CLI:
+Releases from 0.8.0 on also carry build provenance attestations for the tarball, the `.deb` packages and `SHA256SUMS`. Check a download with the GitHub CLI:
 
 ```sh
 gh attestation verify agesh_<version>_amd64.deb --repo dirless/agesh
@@ -107,7 +107,7 @@ Data-channel records carry a tag: stdin/stdout, a window resize, a separate stde
 
 ## Upgrading
 
-Releases after 0.7.0 speak protocol 10. It is a deliberate wire break: it changes the record layout and every HKDF label, and a protocol 9 peer is refused at the version exchange with no fallback. Upgrade the client and the server together; a new client cannot talk to an old server or the other way round. Keys, pins and `authorized_keys` carry over unchanged.
+Releases from 0.8.0 on speak protocol 10. It is a deliberate wire break: it changes the record layout and every HKDF label, and a protocol 9 peer is refused at the version exchange with no fallback. Upgrade the client and the server together; a new client cannot talk to an old server or the other way round. Keys, pins and `authorized_keys` carry over unchanged.
 
 ## Upgrading from 0.6
 
