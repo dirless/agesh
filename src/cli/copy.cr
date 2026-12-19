@@ -3,6 +3,9 @@ require "socket"
 
 module AgeSh
   module CopyCLI
+    # age-cp's own options that take a value.
+    VALUE_OPTIONS = {"-l", "--login", "-p", "--port", "-i", "--identity"}
+
     # How long to wait for the TCP connect, and for one read while the
     # pre-session protocol runs. The read deadline is cleared before the data
     # stream starts, so a slow transfer is never cut off.
@@ -178,6 +181,8 @@ module AgeSh
       rsync_argv = ["rsync", "-az", "--protect-args"]
       rsync_argv.concat(rsync_flags)
       rsync_argv << "--rsh=#{rsh_words.map { |word| rsh_quote(word) }.join(' ')}"
+      # A user name or a source that starts with "-" must stay an operand.
+      rsync_argv << "--"
       rsync_argv << source
       rsync_argv << "#{username}@#{formatted_host(host)}:#{remote_path}"
 
@@ -226,6 +231,7 @@ module AgeSh
 
     # Public so specs can exercise argument parsing without spawning rsync.
     def self.parse_direct_args(args : Array(String)) : DirectOptions
+      args = split_long_values(args)
       username = ENV["USER"]? || begin
         STDERR.puts "Error: cannot determine username (USER not set); specify user@host explicitly"
         LibC.exit(1)
@@ -244,13 +250,13 @@ module AgeSh
     private def self.consume_direct_arg(args : Array(String), index : Int32, options : DirectOptions) : Int32
       arg = args[index]
       case arg
-      when "-l"
+      when "-l", "--login"
         index += 1
         options.username = Args.require_value(arg, args[index]?)
-      when "-p"
+      when "-p", "--port"
         index += 1
         options.port = Args.require_port(arg, args[index]?)
-      when "-i"
+      when "-i", "--identity"
         index += 1
         options.identity = Args.require_value(arg, args[index]?)
       when "--strict-host-keys"
@@ -497,6 +503,7 @@ module AgeSh
     # Parse tunnel-mode arguments: -l user, -p port, -i identity, host.
     # Public so specs can exercise argument parsing without connecting.
     def self.parse_tunnel_args(args : Array(String)) : {String, Int32, String, String}
+      args = split_long_values(args)
       options = TunnelOptions.new(ENV["USER"]? || "", Constants::DEFAULT_PORT,
         File.expand_path(Constants::DEFAULT_IDENTITY_FILE, home: true))
 
@@ -514,6 +521,17 @@ module AgeSh
       end
 
       {options.host, options.port, options.user, options.identity}
+    end
+
+    # Writes age-cp's own "--port=22" as "--port 22". Left alone it would be one
+    # unknown word, which direct mode hands to rsync, and the copy would go to
+    # the default port or use the default identity.
+    private def self.split_long_values(args : Array(String)) : Array(String)
+      args.flat_map do |arg|
+        name, separator, value = arg.partition('=')
+        own = !separator.empty? && name.starts_with?("--") && VALUE_OPTIONS.includes?(name)
+        own ? [name, value] : [arg]
+      end
     end
 
     # Whether the flags or the environment ask for strict host key checking.
@@ -536,19 +554,23 @@ module AgeSh
     private def self.consume_tunnel_arg(args : Array(String), index : Int32, options : TunnelOptions) : Int32
       arg = args[index]
       case arg
-      when "-l"
+      when "-l", "--login"
         index += 1
         options.user = Args.require_value(arg, args[index]?)
-      when "-p"
+      when "-p", "--port"
         index += 1
         options.port = Args.require_port(arg, args[index]?)
-      when "-i"
+      when "-i", "--identity"
         index += 1
         options.identity = Args.require_value(arg, args[index]?)
+      when "--strict-host-keys"
+        # Read by `strict_host_keys?`.
       else
-        unless arg.starts_with?("-")
-          set_tunnel_host(arg, options)
-        end
+        # There is no rsync here to hand an unknown option to. Ignoring one
+        # would connect without what it asked for: a misspelt
+        # --strict-host-keys would pin an unknown server without a word.
+        raise UsageError.new("unknown option: #{arg}") if arg.starts_with?("-")
+        set_tunnel_host(arg, options)
       end
       index
     end
@@ -574,7 +596,7 @@ module AgeSh
     end
 
     # Parse SSH-style args: [flags] host [command...].
-    # Only -l/-p/-i (with their values) are consumed as age-cp flags.
+    # Only `VALUE_OPTIONS` (with their values) are consumed as age-cp flags.
     # Parsing STOPS at the first non-flag argument (the host).
     # Everything after the host is the remote command (and may start with '-').
     private def self.parse_rsh_args(args : Array(String)) : {Array(String), String, Array(String)}
@@ -585,7 +607,7 @@ module AgeSh
       while i < args.size
         arg = args[i]
         if host.empty?
-          if arg == "-l" || arg == "-p" || arg == "-i"
+          if VALUE_OPTIONS.includes?(arg)
             flags << arg
             i += 1
             flags << args[i] if i < args.size
@@ -616,7 +638,8 @@ module AgeSh
         Options:
           -l, --login USER   Remote username (default: $USER)
           -p, --port PORT    Server port (default: #{Constants::DEFAULT_PORT})
-          -i, --identity     Post-quantum identity file (default: ~/.age/identity)
+          -i, --identity FILE
+                             Post-quantum identity file (default: ~/.age/identity)
           --progress         Show a transfer progress bar
           --strict-host-keys Refuse a server whose host key is not pinned yet
                              (also AGESH_STRICT_HOST_KEYS=1)

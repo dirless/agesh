@@ -9,10 +9,15 @@ module AgeSh
 
       STRICT_ENV = "AGESH_STRICT_HOST_KEYS"
 
-      # Whether the environment asks for strict host keys: "1", "true" or "yes".
-      # The variable is how age-cp's tunnel, started by rsync, hears of it.
+      # The values that leave strict checking off, besides an unset variable.
+      STRICT_OFF = {"", "0", "false", "no", "off"}
+
+      # Whether the environment asks for strict host keys. Anything set that does
+      # not plainly say "off" turns it on, so "on" or a typo fails safe. The
+      # variable is how age-cp's tunnel, started by rsync, hears of it.
       def self.strict_from_env? : Bool
-        {"1", "true", "yes"}.includes?(ENV[STRICT_ENV]?.try(&.downcase))
+        value = ENV[STRICT_ENV]?
+        !value.nil? && !STRICT_OFF.includes?(value.strip.downcase)
       end
 
       # Runs the handshake, refuses a host key that does not match the pin, and

@@ -185,4 +185,17 @@ describe "agesh strict host keys" do
       ENV.delete("AGESH_STRICT_HOST_KEYS")
     end
   end
+
+  it "only takes a plain off value in the environment as off" do
+    ["on", "y", "enabled", "TRUE", "2"].each do |value|
+      ENV["AGESH_STRICT_HOST_KEYS"] = value
+      assert AgeSh::Client::Connect.strict_from_env?, value
+    end
+    ["", "0", "false", "No", "OFF"].each do |value|
+      ENV["AGESH_STRICT_HOST_KEYS"] = value
+      refute AgeSh::Client::Connect.strict_from_env?, value
+    end
+  ensure
+    ENV.delete("AGESH_STRICT_HOST_KEYS")
+  end
 end

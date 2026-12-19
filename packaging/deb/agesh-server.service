@@ -12,6 +12,10 @@ ExecStartPre=/usr/sbin/agesh-server -c /etc/agesh/agesh-server.toml --check-conf
 ExecStart=/usr/sbin/agesh-server -c /etc/agesh/agesh-server.toml
 Restart=on-failure
 RestartSec=2
+# Every login session is a process of this unit. With the default policy (stop)
+# the kernel killing one user's program for lack of memory would make systemd
+# stop the server and everybody's sessions.
+OOMPolicy=continue
 
 # The server runs as root: it forks a session for the account that logs in and
 # drops to that account's uid, gid and groups itself.

@@ -168,7 +168,12 @@ module AgeSh
       # pins, so a readable copy is a forgery tool, not just a tidiness issue.
       private def self.tighten(io : IO::FileDescriptor, info : File::Info, path : String) : Nil
         return if (info.permissions.value.to_i32 & 0o077) == 0
-        return if LibC.fchmod(io.fd, FILE_MODE) == 0
+        if LibC.fchmod(io.fd, FILE_MODE) == 0
+          # The mode is fixed, but whoever read the key before still has it.
+          Logger.warn("host key #{path} was accessible to other users (mode 0#{info.permissions.value.to_s(8)}) and is now 0600; " \
+                      "if another account may have read it, replace the key and pin the new one on the clients")
+          return
+        end
         raise Error.new("host key #{path} is readable by other users and cannot be tightened: #{Errno.value.message}")
       end
 

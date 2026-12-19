@@ -130,6 +130,10 @@ module AgeSh
 
         drop_privileges(user_info, groups)
         die_with_parent(parent_pid)
+        # The change of uid set the dumpable flag to fs.suid_dumpable. Where that
+        # is 1, the user could ptrace this process before the execve and read the
+        # server's keys out of it. execve gives the shell a normal flag again.
+        Dumpable.disable
         apply_rlimits
 
         # A home directory the user cannot enter is fatal: the shell would
@@ -352,9 +356,10 @@ module AgeSh
     # held by another scheduler thread at fork time would deadlock the child.
     class GroupList
       # One call hands back a whole user's groups; a broken NSS backend must not
-      # make the buffer unbounded, so growth stops well above any sane list.
-      INITIAL_GROUPS =  32
-      MAX_GROUPS     = 256
+      # make the buffer unbounded, so growth stops at the kernel's own limit
+      # (NGROUPS_MAX), above which setgroups(2) would fail anyway.
+      INITIAL_GROUPS =     32
+      MAX_GROUPS     = 65_536
 
       getter count : LibC::SizeT
       getter pointer : Pointer(LibC::GidT)
@@ -449,7 +454,16 @@ module AgeSh
       error = LibC.getpwnam_r(username, pointerof(passwd), buffer.to_unsafe, buffer.size, pointerof(result))
       return if error != 0 || result.null?
 
-      new(username, passwd.pw_uid, passwd.pw_gid, passwd_string(passwd.pw_dir), passwd_string(passwd.pw_shell))
+      from_passwd(username, passwd)
+    end
+
+    # The account is named by its own record, not by what was asked for. A name
+    # service that ignores case or accepts aliases (SSSD, winbind) finds "alice"
+    # for "ALICE"; keeping the client's spelling would let it step around a
+    # DenyUsers entry and the shadow expiry lookup, which compare exactly.
+    def self.from_passwd(requested : String, passwd : LibC::Passwd) : UserInfo
+      name = passwd_string(passwd.pw_name) || requested
+      new(name, passwd.pw_uid, passwd.pw_gid, passwd_string(passwd.pw_dir), passwd_string(passwd.pw_shell))
     end
 
     # A passwd string field, nil when it is absent or empty: an empty home or

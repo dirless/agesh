@@ -117,7 +117,14 @@ module AgeSh
     end
 
     private def self.run_keygen(args : Array(String)) : Nil
-      force = args.includes?("-f") || args.includes?("--force")
+      # A word it does not know is refused: `keygen -f -i other` would otherwise
+      # replace the default identity, which is not what was asked for.
+      if unknown = args.find { |arg| !{"-f", "--force"}.includes?(arg) }
+        STDERR.puts "Error: unexpected argument for keygen: #{unknown}"
+        STDERR.puts "Usage: agesh keygen [-f]"
+        LibC.exit(1)
+      end
+      force = !args.empty?
       identity_dir = File.expand_path(Constants::IDENTITY_DIR, home: true)
       identity_file = File.join(identity_dir, "identity")
       pubkey_file = File.join(identity_dir, "identity.pub")

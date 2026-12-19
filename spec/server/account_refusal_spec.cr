@@ -316,4 +316,18 @@ describe AgeSh::Server::AccessPolicy do
     info = AgeSh::UserInfo.new(System::User.find_by(id: LibC.getuid.to_s).username, LibC.getuid, LibC.getgid, "/", "/bin/sh")
     refute_empty AgeSh::Server::AccessPolicy.group_names(info)
   end
+
+  # A deny list that cannot be checked must not let the account through.
+  it "refuses when the groups cannot be resolved and a deny list needs them" do
+    denied = AgeSh::Server::AccessPolicy.new(deny_groups: ["contractors"])
+    refute_nil denied.denial(alice) { nil }
+    allowed = AgeSh::Server::AccessPolicy.new(allow_groups: ["staff"])
+    refute_nil allowed.denial(alice) { nil }
+    by_name = AgeSh::Server::AccessPolicy.new(allow_users: ["alice"], allow_groups: ["staff"])
+    assert_nil by_name.denial(alice) { nil }
+  end
+
+  it "resolves as many groups as the kernel allows" do
+    assert_equal 65_536, AgeSh::UserSession::GroupList::MAX_GROUPS
+  end
 end

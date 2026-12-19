@@ -98,6 +98,8 @@ module AgeSh
 
         UserSession.drop_privileges(user_info, groups)
         UserSession.die_with_parent(parent_pid)
+        # See `UserSession.spawn_with_master`.
+        Dumpable.disable
         UserSession.apply_rlimits
         # The umask is inherited verbatim from the server, which may be loose:
         # set the same one a shell session gets.

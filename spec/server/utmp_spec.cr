@@ -1,6 +1,20 @@
 require "file_utils"
 require "../support/minitest_helper"
 
+private def with_utmp_files(&)
+  dir = File.tempname("agesh-utmp")
+  Dir.mkdir_p(dir)
+  begin
+    utmp = File.join(dir, "utmp")
+    wtmp = File.join(dir, "wtmp")
+    File.write(utmp, "")
+    File.write(wtmp, "")
+    yield utmp, wtmp
+  ensure
+    FileUtils.rm_rf(dir)
+  end
+end
+
 describe AgeSh::Server::Utmp do
   it "derives the line, id and host" do
     assert_equal "pts/3", AgeSh::Server::Utmp.line_of("/dev/pts/3")
@@ -57,8 +71,54 @@ describe AgeSh::Server::Utmp do
         assert_equal "pts/9", String.new(bytes[8, 32].to_unsafe)
         assert_equal "::1", String.new(bytes[76, 256].to_unsafe)
       ensure
-        LibC.utmpxname("/var/run/utmp")
         FileUtils.rm_rf(dir)
+      end
+    end
+
+    it "replaces the record of the same line and appends another" do
+      with_utmp_files do |utmp, wtmp|
+        first = AgeSh::Server::Utmp.session_start("/dev/pts/8", 80, "alice", "h:1", utmp, wtmp, force: true)
+        AgeSh::Server::Utmp.session_start("/dev/pts/9", 90, "bob", "h:1", utmp, wtmp, force: true)
+        AgeSh::Server::Utmp.session_end(first, utmp, wtmp)
+
+        bytes = File.read(utmp).to_slice
+        assert_equal 768, bytes.size
+        assert_equal 8, IO::ByteFormat::LittleEndian.decode(Int16, bytes[0, 2])
+        assert_equal 7, IO::ByteFormat::LittleEndian.decode(Int16, bytes[384, 2])
+        assert_equal 1152, File.size(wtmp)
+      end
+    end
+
+    # Any user who can read utmp can hold a lock on it. glibc waits ten seconds
+    # for that, with every other session stopped.
+    it "neither waits long nor loses the wtmp record when the files are locked" do
+      with_utmp_files do |utmp, wtmp|
+        File.open(utmp) do |utmp_io|
+          File.open(wtmp) do |wtmp_io|
+            [utmp_io, wtmp_io].each do |io|
+              request = LibC::UtmpFlock.new(l_type: 0_i16) # F_RDLCK
+              assert_equal 0, LibC.fcntl(io.fd, LibC::F_OFD_SETLK, pointerof(request))
+            end
+            ticks = 0
+            done = false
+            spawn do
+              until done
+                ticks += 1
+                sleep 5.milliseconds
+              end
+            end
+
+            started = Time.instant
+            AgeSh::Server::Utmp.session_start("/dev/pts/9", 99, "alice", "h:1", utmp, wtmp, force: true)
+            elapsed = Time.instant - started
+            done = true
+
+            assert elapsed < 2.seconds
+            assert ticks > 5, "other fibers were blocked"
+            assert_equal 0, File.size(utmp)
+            assert_equal 384, File.size(wtmp)
+          end
+        end
       end
     end
   {% end %}

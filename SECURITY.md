@@ -89,9 +89,11 @@ How a connection is protected in protocol 9:
   without a backtrace, and a failing connection counts towards the penalty box.
 
 Caveats on the post-quantum code. `age-crystal` has had no independent audit and
-does not guarantee constant-time behaviour. Version 0.7.1 fixed the known
-secret-dependent branches in ML-KEM and has a ctgrind-style CI check
-(GHSA-h93f-hjfg-343f), which is not a proof. Keeping X25519 in the hybrid
+does not guarantee constant-time behaviour. agesh pins version 0.9.0, which has
+the 0.7.1 fix for the known secret-dependent branches in ML-KEM
+(GHSA-h93f-hjfg-343f), wipes more intermediate secrets, checks the hash inside an
+ML-KEM decapsulation key, and is tested against the Project Wycheproof vectors
+and with ctgrind-style CI checks. None of that is a proof. Keeping X25519 in the hybrid
 protects against an ML-KEM flaw only against a classical attacker; against a
 quantum attacker everything rests on ML-KEM and its implementation. agesh itself
 has not had an independent audit either.
@@ -111,6 +113,20 @@ the fingerprint when it pins) if first contact is not trusted, or connect with
 has no pin yet. The fingerprint is a short digest for display only; the pin is
 the full key and is the only thing compared.
 
+Known limitation: traffic analysis. Records are not padded and are sent as soon
+as there is data, so an observer sees the size and timing of each one, which for
+an interactive session includes every keystroke. The host key is sent in the
+clear, so an observer can also recognise a server.
+
+Known limitation: one set of keys per session. There is no rekeying, so whoever
+obtains the keys of a session that is still running can read all of it.
+
+Known limitation: blocking lookups. The server handles every connection on one
+thread, and the passwd, group and shadow lookups block it. Any peer can cause a
+passwd lookup for a name of its choice. With the static release binaries these
+read local files; a server linked against glibc that uses a slow or unreachable
+directory service (LDAP, SSSD) stops serving everybody while a lookup waits.
+
 ## Which accounts get a session
 
 The operator can restrict logins with `--allow-users`, `--allow-groups`,
@@ -119,6 +135,15 @@ Without them, any account with a usable key file may log in, root included.
 There is no PAM: PAM account and session modules (`pam_access`,
 `pam_faillock`, `pam_limits`, `pam_systemd` and the like) do not apply to
 agesh sessions.
+
+Names are compared as the account's own record spells them, not as the client
+did, so a directory service that ignores case does not open a way around a deny
+list. When a deny-group list is set and the account's groups cannot be resolved,
+the login is refused.
+
+Locking a password (`passwd -l`, `usermod -L`) does not stop key logins. To shut
+an account out, expire it (`chage -E 0`), give it the shell `nologin`, or remove
+its `authorized_keys`.
 
 A key in `~/.age/authorized_keys` is not enough when the account's shell is
 `nologin` or `false`, or its shadow expiry date has passed: shell and command

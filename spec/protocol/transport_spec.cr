@@ -208,4 +208,17 @@ describe AgeSh::Transport do
       assert_equal payload, received
     end
   end
+
+  # An all-zero key is known to everybody, so a wiped session must not seal.
+  it "refuses to seal, open or confirm once its keys are wiped" do
+    session = AgeSh::Transport::Session.new(Random::Secure.random_bytes(32), AgeSh::Transport::Role::Server)
+    record = unframe(session.send_frame(AgeSh::Constants::TAG_DATA, "secret".to_slice)).dup
+
+    session.wipe
+    session.wipe
+
+    assert_raises(AgeSh::Error) { session.send_frame(AgeSh::Constants::TAG_DATA, "secret".to_slice) }
+    assert_raises(AgeSh::Error) { session.recv_record(record) }
+    assert_raises(AgeSh::Error) { session.send.mac("x".to_slice) }
+  end
 end

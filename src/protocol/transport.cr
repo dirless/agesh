@@ -21,6 +21,7 @@ module AgeSh
       @mac_key : Bytes
       @counter : UInt32
       @nonce_buf : Bytes
+      @wiped = false
 
       # `counter` is the first nonce counter to use. Sessions start at zero;
       # specs use it to start a direction at the end of the 32-bit range.
@@ -32,10 +33,18 @@ module AgeSh
 
       # Build the next nonce: [8 zero bytes][4-byte BE counter]
       private def next_nonce : Bytes
+        # A wiped key is all zeros, which is a key everybody knows.
+        raise Error.new("Transport keys have been wiped") if @wiped
         raise Error.new("Transport counter exhausted") if @counter == UInt32::MAX
         IO::ByteFormat::BigEndian.encode(@counter, @nonce_buf[8, 4])
         @counter += 1
         @nonce_buf
+      end
+
+      # Overwrites the keys. Every later use raises. Idempotent.
+      def wipe : Nil
+        @wiped = true
+        Age::Secure.zeroize(@key, @mac_key)
       end
 
       # Encrypt a payload. Returns ciphertext + tag.
@@ -63,6 +72,7 @@ module AgeSh
       # peer verifies it under its own opposite-direction key, which proves both
       # ends hold the same session keys. It does not consume a nonce.
       def mac(data : Bytes) : Bytes
+        raise Error.new("Transport keys have been wiped") if @wiped
         Age::HMAC.digest(@mac_key, data)
       end
 
@@ -125,6 +135,14 @@ module AgeSh
 
         @seal_inner = Bytes.new(Constants::MAX_PAYLOAD_SIZE + 1)
         @seal_out = Bytes.new(Framer::FRAME_HEADER_SIZE + Constants::MAX_RECORD_SIZE)
+      end
+
+      # Overwrites both directions' keys and the last plaintext sealed. Call it
+      # when the session is over; every later use raises.
+      def wipe : Nil
+        @send.wipe
+        @recv.wipe
+        Age::Secure.zeroize(@seal_inner)
       end
 
       # Seal a record and frame it, ready for `Framer.write_frame`.

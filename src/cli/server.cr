@@ -4,6 +4,10 @@ require "socket"
 module AgeSh
   module ServerCLI
     def self.run(args : Array(String)) : Nil
+      # The standard library ends the process when the reader of a stderr pipe is
+      # gone. That suits a command, not a server: the next log line, which any
+      # peer can cause by connecting, would end every session.
+      STDERR.exit_on_broken_pipe = false if STDERR.responds_to?(:exit_on_broken_pipe=)
       Dumpable.disable || Logger.warn("could not make the process non-dumpable")
       # Only a leading flag belongs to this program: later ones are operands.
       case args[0]?

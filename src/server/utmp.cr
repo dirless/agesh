@@ -21,21 +21,41 @@
       reserved : StaticArray(UInt8, 20)
     end
 
-    fun setutxent
-    fun endutxent
-    fun pututxline(entry : Utmpx*) : Utmpx*
-    fun utmpxname(file : Char*) : Int
-    fun updwtmpx(file : Char*, entry : Utmpx*)
+    # struct flock from <bits/fcntl.h> (x86_64, 64-bit offsets).
+    struct UtmpFlock
+      l_type : Short
+      l_whence : Short
+      l_start : Int64
+      l_len : Int64
+      l_pid : Int
+    end
+
+    # A lock that belongs to the open file, so closing another descriptor of the
+    # same file does not drop it. It conflicts with glibc's own utmp locks.
+    F_OFD_SETLK =    37
+    F_WRLCK     = 1_i16
+
+    fun pread(fd : Int, buf : Void*, count : SizeT, offset : Int64) : SSizeT
+    fun pwrite(fd : Int, buf : Void*, count : SizeT, offset : Int64) : SSizeT
   end
 {% end %}
 
 module AgeSh
   module Server
+    # The files are written here rather than through pututxline and updwtmpx.
+    # Those wait up to ten seconds for a lock that any user who can read the
+    # file can hold, and they block the thread meanwhile: one local user could
+    # freeze every session at each login. Here the lock is only ever tried, and
+    # the wait between tries is the waiting session's own.
     module Utmp
       USER_PROCESS = 7_i16
       DEAD_PROCESS = 8_i16
 
+      DEFAULT_UTMP = "/var/run/utmp"
       DEFAULT_WTMP = "/var/log/wtmp"
+
+      LOCK_TRIES = 10
+      LOCK_WAIT  = 20.milliseconds
 
       SUPPORTED = {{ flag?(:linux) && flag?(:gnu) && flag?(:x86_64) }}
 
@@ -44,9 +64,9 @@ module AgeSh
 
       # Records a PTY session if the server is root, the only user who may write
       # utmp. Never raises: accounting is not worth a session. `utmp_path` and
-      # `wtmp_path` are for specs; nil means the system's own.
+      # `wtmp_path` are for specs.
       def self.session_start(slave_path : String, pid : Int32, user : String, peer : String,
-                             utmp_path : String? = nil, wtmp_path : String = DEFAULT_WTMP,
+                             utmp_path : String = DEFAULT_UTMP, wtmp_path : String = DEFAULT_WTMP,
                              force : Bool = false) : Accounting?
         return unless SUPPORTED && (force || LibC.geteuid == 0)
         accounting = Accounting.new(line_of(slave_path), id_of(slave_path), pid, user, host_of(peer))
@@ -57,7 +77,7 @@ module AgeSh
         nil
       end
 
-      def self.session_end(accounting : Accounting?, utmp_path : String? = nil,
+      def self.session_end(accounting : Accounting?, utmp_path : String = DEFAULT_UTMP,
                            wtmp_path : String = DEFAULT_WTMP) : Nil
         return unless accounting
         write(accounting, DEAD_PROCESS, utmp_path, wtmp_path)
@@ -107,21 +127,74 @@ module AgeSh
           bytes[0, count].copy_to(target, count)
         end
 
-        private def self.write(accounting : Accounting, type : Int16, utmp_path : String?, wtmp_path : String) : Nil
+        private RECORD_SIZE = sizeof(LibC::Utmpx)
+
+        # The record types that describe a terminal line, INIT_PROCESS to
+        # DEAD_PROCESS: the ones a new record for the same id replaces.
+        private LINE_TYPES = 5_i16..8_i16
+
+        private def self.write(accounting : Accounting, type : Int16, utmp_path : String, wtmp_path : String) : Nil
           entry = build_record(accounting, type)
-          if utmp_path
-            LibC.utmpxname(utmp_path)
+          bytes = Bytes.new(pointerof(entry).as(UInt8*), RECORD_SIZE)
+
+          # utmp is updated in place, so without the lock it is left alone.
+          with_file(utmp_path, LibC::O_RDWR) do |fd|
+            if lock(fd)
+              store(fd, bytes, slot_for(fd, entry.ut_id))
+            else
+              Logger.warn("utmp: #{utmp_path} is locked by another process; session not recorded in it")
+            end
           end
-          LibC.setutxent
+
+          # wtmp only grows and O_APPEND places the record, so a lock somebody
+          # holds on to does not keep a login out of it.
+          with_file(wtmp_path, LibC::O_WRONLY | LibC::O_APPEND) do |fd|
+            lock(fd)
+            store(fd, bytes, nil)
+          end
+        end
+
+        # Raw descriptors: opening through File may move the running fiber to
+        # another thread, and session children die with the thread that forked
+        # them (PR_SET_PDEATHSIG). A file that is not there is not created,
+        # which is how accounting is turned off.
+        private def self.with_file(path : String, flags : Int32, & : Int32 ->) : Nil
+          fd = LibC.open(path, flags | LibC::O_NOFOLLOW | LibC::O_NONBLOCK | LibC::O_NOCTTY | LibC::O_CLOEXEC)
+          return if fd < 0
           begin
-            raise "pututxline failed" if LibC.pututxline(pointerof(entry)).null?
+            yield fd
           ensure
-            LibC.endutxent
+            LibC.close(fd)
           end
-          LibC.updwtmpx(wtmp_path, pointerof(entry))
+        end
+
+        private def self.lock(fd : Int32) : Bool
+          LOCK_TRIES.times do |attempt|
+            sleep LOCK_WAIT if attempt > 0
+            request = LibC::UtmpFlock.new(l_type: LibC::F_WRLCK)
+            return true if LibC.fcntl(fd, LibC::F_OFD_SETLK, pointerof(request)) == 0
+          end
+          false
+        end
+
+        # The offset of the record for `id`, or of the end of the file.
+        private def self.slot_for(fd : Int32, id : StaticArray(UInt8, 4)) : Int64
+          offset = 0_i64
+          record = uninitialized LibC::Utmpx
+          while LibC.pread(fd, pointerof(record), RECORD_SIZE, offset) == RECORD_SIZE
+            break if LINE_TYPES.includes?(record.ut_type) && record.ut_id == id
+            offset += RECORD_SIZE
+          end
+          offset
+        end
+
+        # Writes at `offset`, or where O_APPEND puts it.
+        private def self.store(fd : Int32, bytes : Bytes, offset : Int64?) : Nil
+          written = offset ? LibC.pwrite(fd, bytes, bytes.size, offset) : LibC.write(fd, bytes, bytes.size)
+          raise "short write: #{Errno.value}" unless written == bytes.size
         end
       {% else %}
-        private def self.write(accounting : Accounting, type : Int16, utmp_path : String?, wtmp_path : String) : Nil
+        private def self.write(accounting : Accounting, type : Int16, utmp_path : String, wtmp_path : String) : Nil
         end
       {% end %}
     end

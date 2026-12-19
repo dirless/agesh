@@ -4,6 +4,16 @@ module AgeSh
     # `Connection` so the tag mapping can be exercised without a socket, a
     # reader or a forked child; the resize work itself stays there.
     module DataTags
+      # A client can send unknown tags as fast as it likes, so the warning is
+      # rate-limited: one line each would let it fill the server's log.
+      UNKNOWN_TAG_LOG = LogThrottle.new(60.seconds)
+
+      def self.warn_unknown(tag : UInt8, throttle : LogThrottle = UNKNOWN_TAG_LOG) : Nil
+        if line = throttle.line("tag", "Unknown data channel tag: #{tag}")
+          Logger.warn(line)
+        end
+      end
+
       # Applies one decrypted record to `sink`, the PTY side of the session.
       # `on_resize` is called for a resize record only, with the record's
       # payload. Returns false when the record ends the session. Any other tag
@@ -22,7 +32,7 @@ module AgeSh
         when Constants::TAG_SESSION_END
           return false
         else
-          Logger.warn("Unknown data channel tag: #{tag}")
+          warn_unknown(tag)
         end
         true
       end

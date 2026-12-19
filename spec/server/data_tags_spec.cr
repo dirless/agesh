@@ -62,4 +62,18 @@ describe AgeSh::Server::DataTags do
     assert_equal "", sink.to_s
     assert_empty seen
   end
+
+  it "logs a flood of unknown tags once, not once per record" do
+    log = IO::Memory.new
+    previous = AgeSh::Logger.io
+    AgeSh::Logger.io = log
+    throttle = AgeSh::Server::LogThrottle.new(60.seconds)
+    begin
+      1000.times { AgeSh::Server::DataTags.warn_unknown(0x7F_u8, throttle) }
+    ensure
+      AgeSh::Logger.io = previous
+    end
+
+    assert_equal 1, log.to_s.lines.size
+  end
 end
