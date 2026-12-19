@@ -28,21 +28,29 @@ module AgeSh
 
     def self.debug(msg : String)
       return if @@level > DEBUG
-      @@io.puts "[DEBUG] #{msg}"
+      write "[DEBUG] #{msg}"
     end
 
     def self.info(msg : String)
       return if @@level > INFO
-      @@io.puts "[INFO] #{msg}"
+      write "[INFO] #{msg}"
     end
 
     def self.warn(msg : String)
       return if @@level > WARN
-      @@io.puts "[WARN] #{msg}"
+      write "[WARN] #{msg}"
     end
 
     def self.error(msg : String)
-      @@io.puts "[ERROR] #{msg}"
+      write "[ERROR] #{msg}"
+    end
+
+    # A line that cannot be written is lost, never raised: a full disk or a log
+    # reader that went away must not end the accept loop, and every session
+    # with it, at the next connection.
+    private def self.write(line : String) : Nil
+      @@io.puts line
+    rescue IO::Error
     end
   end
 end

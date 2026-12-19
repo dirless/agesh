@@ -9,7 +9,15 @@ module AgeSh
 
     def self.text(value : String, limit : Int32 = MAX_LENGTH) : String
       clipped = value.size > limit ? "#{value[0, limit]}..." : value
-      clipped.each_char.map { |char| char.control? && char != '\t' ? '?' : char }.join
+      clipped.each_char.map { |char| unsafe?(char) ? '?' : char }.join
+    end
+
+    # `control?` covers the Unicode format characters too (bidirectional
+    # overrides, zero-width characters), but not the two separators that some
+    # log viewers show as a new line.
+    private def self.unsafe?(char : Char) : Bool
+      return false if char == '\t'
+      char.control? || char == '\u2028' || char == '\u2029'
     end
   end
 end

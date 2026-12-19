@@ -51,13 +51,19 @@ module AgeSh
       end
 
       # The reason for the server's log when `user_info` may not log in, or nil.
-      # `groups` is resolved lazily, and only when a group list needs it.
-      def denial(user_info : UserInfo, & : -> Array(String)) : String?
+      # The block resolves the account's groups, and is only called when a group
+      # list needs them. It returns nil when it could not: then a deny list
+      # cannot be checked, so the login is refused rather than let through.
+      def denial(user_info : UserInfo, & : -> Array(String)?) : String?
         name = user_info.username
         return "root login is disabled" if !@permit_root && user_info.uid == 0
         return "user is in DenyUsers" if @deny_users.includes?(name)
 
         groups = (@deny_groups.empty? && @allow_groups.empty?) ? [] of String : yield
+        if groups.nil?
+          return "the account's groups could not be resolved, so DenyGroups cannot be checked" unless @deny_groups.empty?
+          groups = [] of String
+        end
         if group = groups.find { |candidate| @deny_groups.includes?(candidate) }
           return "group #{group} is in DenyGroups"
         end
@@ -71,9 +77,10 @@ module AgeSh
       end
 
       # The names of the account's primary and supplementary groups. A group id
-      # without a name is skipped; an unresolvable list gives only the primary.
-      def self.group_names(user_info : UserInfo) : Array(String)
-        ids = UserSession::GroupList.resolve(user_info).try(&.to_a) || [user_info.gid]
+      # without a name is skipped. nil when the list cannot be resolved.
+      def self.group_names(user_info : UserInfo) : Array(String)?
+        ids = UserSession::GroupList.resolve(user_info).try(&.to_a)
+        return unless ids
         ids << user_info.gid unless ids.includes?(user_info.gid)
         ids.compact_map { |id| System::Group.find_by?(id: id.to_s).try(&.name) }
       end

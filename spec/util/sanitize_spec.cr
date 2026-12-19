@@ -22,6 +22,11 @@ describe AgeSh::Sanitize do
       assert_equal "a?b", AgeSh::Sanitize.text("a\u0000b")
     end
 
+    it "replaces Unicode line separators and bidirectional overrides" do
+      assert_equal "a?b?c", AgeSh::Sanitize.text("a\u2028b\u2029c")
+      assert_equal "a?b", AgeSh::Sanitize.text("a\u202Eb")
+    end
+
     it "leaves ordinary UTF-8 text untouched" do
       text = "hello wörld ünïcode 日本語"
 

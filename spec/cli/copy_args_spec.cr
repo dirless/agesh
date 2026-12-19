@@ -249,4 +249,30 @@ describe "age-cp strict host keys" do
       ENV.delete("AGESH_STRICT_HOST_KEYS")
     end
   end
+
+  it "refuses an unknown option in tunnel mode, such as a misspelt strict flag" do
+    ["--strict-host-key", "--identify=/tmp/key", "-x"].each do |option|
+      err = assert_raises(AgeSh::UsageError) { AgeSh::CopyCLI.parse_tunnel_args([option, "host"]) }
+      assert_includes err.message.to_s, option
+    end
+    assert_equal "host", AgeSh::CopyCLI.parse_tunnel_args(["--strict-host-keys", "host"])[0]
+  end
+
+  it "takes the long options in both spellings and both modes" do
+    expected = {"host", 2222, "bob", "/tmp/key"}
+    assert_equal expected, AgeSh::CopyCLI.parse_tunnel_args(["--login=bob", "--port=2222", "--identity=/tmp/key", "host"])
+    assert_equal expected, AgeSh::CopyCLI.parse_tunnel_args(["--login", "bob", "--port", "2222", "--identity", "/tmp/key", "host"])
+
+    options = AgeSh::CopyCLI.parse_direct_args(["--port=2222", "--identity=/tmp/key", "--bwlimit=1M", "a", "b"])
+    assert_equal 2222, options.port
+    assert_equal "/tmp/key", options.identity
+    assert_equal ["--bwlimit=1M"], options.rsync_flags
+    assert_raises(AgeSh::UsageError) { AgeSh::CopyCLI.parse_direct_args(["--port=nope", "a", "b"]) }
+  end
+
+  it "finds the host after a long option in an rsync invocation" do
+    invocation = AgeSh::CopyCLI.tunnel_invocation(["--port", "2222", "host", "rsync", "--server"], nil)
+    refute_nil invocation
+    assert_equal ["--port", "2222", "host"], invocation.try(&.flags)
+  end
 end

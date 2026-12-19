@@ -216,6 +216,26 @@ describe AgeSh::Server::HostKey do
     end
   end
 
+  it "says so when a host key was readable by other users" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "host_key")
+      AgeSh::Server::HostKey.load_or_generate(path)
+      File.chmod(path, 0o644)
+      log = IO::Memory.new
+      previous = AgeSh::Logger.io
+      AgeSh::Logger.io = log
+      begin
+        AgeSh::Server::HostKey.load(path)
+        assert_includes log.to_s, "was accessible to other users"
+        log.clear
+        AgeSh::Server::HostKey.load(path)
+        assert_equal "", log.to_s
+      ensure
+        AgeSh::Logger.io = previous
+      end
+    end
+  end
+
   it "tightens an existing host key when load_or_generate is called again" do
     with_temp_dir do |dir|
       path = File.join(dir, "host_key")

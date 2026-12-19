@@ -46,15 +46,12 @@ module AgeSh
         @session_started.set(1)
       end
 
-      # The authorized_keys file and owning uid of the account a session would
-      # run as, or nil for an account with no home directory.
-      private def default_key_paths : Proc(String, {String, LibC::UidT}?)
-        Proc(String, {String, LibC::UidT}?).new do |uname|
-          info = UserInfo.lookup(uname)
-          home = info.try(&.home)
-          next unless info && home
-          {File.join(home, Constants::AUTHORIZED_KEYS_DIR, Constants::AUTHORIZED_KEYS_FILE), info.uid}
-        end
+      # The authorized_keys file and owning uid of `account`, or nil for an
+      # account with no home directory.
+      private def key_file(account : UserInfo?) : {String, LibC::UidT}?
+        home = account.try(&.home)
+        return unless account && home
+        {File.join(home, Constants::AUTHORIZED_KEYS_DIR, Constants::AUTHORIZED_KEYS_FILE), account.uid}
       end
 
       def run : Nil
@@ -67,13 +64,19 @@ module AgeSh
         # Phase 2: Authentication. The resolver hands back the key file and the
         # uid of the account it belongs to, so authorization binds to the
         # account the session would run as rather than to whoever owns the home.
-        key_paths = @key_paths || default_key_paths
-        username = Authentication.server(transport, @socket, transcript, key_paths, @peer)
+        # The account is looked up once, so the record whose key file authorized
+        # the login is the very one the session runs as.
+        account : UserInfo? = nil
+        resolver = Proc(String, {String, LibC::UidT}?).new do |name|
+          account = @user_lookup.call(name)
+          (paths = @key_paths) ? paths.call(name) : key_file(account)
+        end
+        claimed = Authentication.server(transport, @socket, transcript, resolver, @peer)
         @on_authenticated.try(&.call)
 
-        # Look up the user
-        user_info = @user_lookup.call(username)
-        raise Error.new("User #{Sanitize.text(username)} not found") unless user_info
+        user_info = account
+        raise Error.new("User #{Sanitize.text(claimed)} not found") unless user_info
+        username = user_info.username
 
         # Phase 3: Read next message to determine session type
         encrypted_setup = Framer.read_message(@socket)
@@ -113,6 +116,9 @@ module AgeSh
         Logger.error("Connection error from #{@peer}: #{Sanitize.text(ex.message || "")}")
       ensure
         @socket.close rescue nil
+        # The session keys go with the session, so that a later compromise of
+        # this long-lived process does not open traffic recorded earlier.
+        transport.try(&.wipe)
       end
 
       # Interactive shell session: PTY + forked shell.
@@ -607,7 +613,7 @@ module AgeSh
           when Constants::TAG_SESSION_END
             return {nil, true}
           else
-            Logger.warn("Unknown data channel tag in exec mode: #{tag}")
+            DataTags.warn_unknown(tag)
           end
         end
       end
