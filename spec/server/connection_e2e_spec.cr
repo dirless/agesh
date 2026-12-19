@@ -441,6 +441,42 @@ describe "rekeying over a real connection" do
     end
   end
 
+  # The server stops reading at the session end. Anything sent after it would
+  # still be unread when the server closes, and the kernel then resets the
+  # connection and drops the output that is still on its way.
+  it "does not lose the output of a command that outlives the client's input" do
+    size = 12 * 1024 * 1024
+    with_e2e_session(["sh", "-c", "sleep 0.5; head -c #{size} /dev/zero; exit 4"], rekey_gap: 10.milliseconds) do |session|
+      writer = AgeSh::Client::Writer.new(session.transport, session.socket)
+      rekey = AgeSh::Rekey::Client.new(session.transport, writer, ->(_ex : Exception) { nil }, quick_rekeys)
+      stop = Channel(Nil).new
+      writer.send_session_end
+      rekey.start(stop)
+      reader = AgeSh::RecordReader.new(session.transport, session.socket, rekey)
+
+      dst = Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE)
+      received = 0
+      exit_code = nil
+      begin
+        while record = reader.next(dst)
+          tag, payload = record
+          received += payload.size if tag == AgeSh::Constants::TAG_DATA
+          # Read slowly at first, so the server closes with output still queued.
+          sleep 5.milliseconds
+          next unless tag == AgeSh::Constants::TAG_EXIT_CODE
+          exit_code = payload[0]?.try(&.to_i32)
+          break
+        end
+      ensure
+        stop.close
+        rekey.wipe
+      end
+
+      assert_equal size, received
+      assert_equal 4, exit_code
+    end
+  end
+
   it "ends a session whose client asks for a second exchange too soon" do
     with_e2e_session(["sleep", "30"], rekey_gap: 5.seconds) do |session|
       writer = AgeSh::Client::Writer.new(session.transport, session.socket)

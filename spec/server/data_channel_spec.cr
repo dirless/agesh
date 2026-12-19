@@ -93,7 +93,7 @@ describe AgeSh::Server::DataChannel do
         peek.write(body)
       end
       tag = AgeSh::Transport::TAG_SIZE
-      assert_equal [32768 + tag, 128 + tag, 128 + tag], sizes
+      assert_equal [20484 + tag, 128 + tag, 128 + tag], sizes
 
       peek.rewind
       reader = AgeSh::RecordReader.new(client_transport, peek)

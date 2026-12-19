@@ -7,7 +7,7 @@ module AgeSh
   # session once can follow it to its end. A rekey mixes in the secret of a new
   # X-Wing exchange that runs inside the encrypted channel, which locks such an
   # attacker out again. It does not help against one who stays in the process or
-  # takes over the connection with the keys he has: the exchange is only
+  # takes over the connection with the keys they have: the exchange is only
   # authenticated by the current keys.
   #
   # Three records, always inner records of padded ones, only on the data channel:

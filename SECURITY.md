@@ -132,20 +132,23 @@ defined record so that records in flight open with the right key. The client
 starts one after an hour or 4 GiB of records sent and received, whichever comes
 first, and not sooner than 10 s after the last; the server refuses a request
 that comes within 5 s of the previous one or while one is in flight, and ends
-the session on a malformed or unexpected rekey record. So someone who read the
-keys once and did not stay is locked out again at the next rekey. It does not
-help against an attacker who stays in the process's memory or who takes over
-the connection with the keys he has: the exchange is authenticated only by the
-current keys, and the client's ephemeral seed is in its memory during an
-exchange (it is wiped right after decapsulation). The rekey records are padded
-(2048 and 128 bytes), so an observer sees an exchange about every hour (or
-sooner under heavy traffic); they do not follow keystrokes, bypass the pacer
-and do not open its window. It protects earlier traffic, not later traffic
-until the next rekey, and it does not protect against a leak of the
-transport key itself before the first ratchet (the first 32 records, which hold
-the authentication). A record that fails to open ends its session. The
-handshake's own forward secrecy rests on the ephemeral X-Wing key, whose seed
-is wiped after decapsulation.
+the session on a malformed or unexpected rekey record. Once the client's input
+has ended the server reads nothing more, so the output of a command that keeps
+running after that (`age-cp host -- command < /dev/null`) gets no further
+rekey; an `age-cp` copy through rsync keeps its input open until the end.
+Otherwise someone who read the keys once and did not stay is locked out again
+at the next rekey. It does not help against an attacker who stays in the
+process's memory or who takes over the connection with the keys they have: the
+exchange is authenticated only by the current keys, and the client's ephemeral
+seed is in its memory during an exchange (it is wiped right after
+decapsulation). The rekey records are padded (2048 and 128 bytes), so an
+observer sees an exchange about every hour (or sooner under heavy traffic);
+they do not follow keystrokes, bypass the pacer and do not open its window. It
+protects earlier traffic, not later traffic until the next rekey, and it does
+not protect against a leak of the transport key itself before the first ratchet
+(the first 32 records, which hold the authentication). A record that fails to
+open ends its session. The handshake's own forward secrecy rests on the
+ephemeral X-Wing key, whose seed is wiped after decapsulation.
 
 Traffic analysis, what is hidden and what is not. In a shell session every
 record is padded to a bucket size (128 to 4096 bytes) in both directions, and
@@ -159,27 +162,28 @@ command output) is sent at once, so its size, to the bucket, and its timing are
 visible, and a payload over 4092 bytes goes out unpadded. The start of a typing
 burst (the first keystroke is sent at once, and the first reply follows within
 a tick), the length of the window, and the session's start and total duration
-are visible. Command sessions (`age-cp`) are padded but not paced: every
-record whose payload fits a bucket (128 bytes up to a whole 64 KiB record, in
-doubling steps) goes out padded, in both directions. That covers the short last
-record of a burst, stderr, the exit status, the end of the session and the
-heartbeat, so the exact size of a small file or of the last piece of a large
-one is not visible; a full read of 64 KiB stays an ordinary record and keeps
-the zero-copy path. A payload of the last 3 sizes below a full record
-(65517 to 65519 bytes) fits no bucket and goes out as it is. The padding of a
-record just above a bucket can come close to doubling its size, which is
-accepted. What an observer still sees of a copy: the approximate volume (to
-within the buckets and the number of full records), its timing and duration,
-which records follow each other quickly, and nothing is hidden by chaff, since
-a bulk copy cannot afford constant-rate traffic. The session setup and ready
-messages, which carry the command's argument list, are not padded, so the
-length of the command line (and with it the length of the paths) is visible. Shell session chaff costs about 50 records of
-148 bytes a second per direction while a window is open. The server's heartbeat of empty data records, sent only while a write to
-the child is stalled, is padded to the smallest bucket. The host key is sent in the clear, so an
-observer can also recognise a server. A client that holds a valid key can send
-chaff and cause the server to answer at the same fixed rate for as long as it
-keeps sending, at no cost in memory or log lines; the answer stops 250 ms after
-it does.
+are visible. Command sessions (`age-cp`) are padded but not paced: every record
+whose payload fits a bucket (128 to 4096 bytes in doubling steps, then steps of
+4 KiB up to a whole 64 KiB record) goes out padded, in both directions. That
+covers the short last record of a burst, stderr, the exit status, the end of
+the session and the heartbeat, so the exact size of a small file or of the last
+piece of a large one is not visible; a full read of 64 KiB stays an ordinary
+record and keeps the zero-copy path. The three largest payload sizes (65517 to
+65519 bytes, a full read being the last) fit no bucket and go out as they are.
+Padding adds less than 4 KiB to a record. What an observer still sees of a
+copy: the approximate volume (to within the buckets and the number of full
+records), its timing and duration, which records follow each other quickly, and
+nothing is hidden by chaff, since a bulk copy cannot afford constant-rate
+traffic. The session setup and ready messages, which carry the command's
+argument list, are not padded, so the length of the command line (and with it
+the length of the paths) is visible. Shell session chaff costs about 50 records
+of 148 bytes a second per direction while a window is open. The server's
+heartbeat of empty data records, sent only while a write to the child is
+stalled, is padded to the smallest bucket. The host key is sent in the clear,
+so an observer can also recognise a server. A client that holds a valid key can
+send chaff and cause the server to answer at the same fixed rate for as long as
+it keeps sending, at no cost in memory or log lines; the answer stops 250 ms
+after it does.
 
 Known limitation: blocking lookups. The server handles every connection on one
 thread, and the lookups of the passwd, group and shadow databases and the read
@@ -195,43 +199,43 @@ descriptor the session child needs. At most 16 are alive at once, one user (or
 home owner) may have 4 at a time and has no new one while an earlier one of
 theirs is still stuck; further calls wait for a turn within the same 5 seconds.
 Four of the 16 are reserved: only a call for an account that has an entry in
-`/etc/passwd` (the server reads that file itself, matching the name exactly and,
-for the calls made once the account is known, the uid; the parsed table is kept
-until the file changes) may take them, and only when no general helper is free;
-one user (or home owner) may hold at most 2 of them. The file only picks the
-lane: the account still comes from the name service call, so who may log in is
-decided as before. While the directory service is down, a peer with any key
+`/etc/passwd` (the server reads that file itself, matching the name exactly
+and, for the calls made once the account is known, the uid; the parsed table is
+kept until the file changes) may take them, and only when no general helper is
+free; one user (or home owner) may hold at most 2 of them. The file only picks
+the lane: the account still comes from the name service call, so who may log in
+is decided as before. While the directory service is down, a peer with any key
 (the lookup comes after the proof, which a throwaway key passes) can keep the
 12 general helpers busy by asking for different unknown names, but local
-accounts, root among them, still log in. The group list of a session is the
-one lookup a local account can still hang on, because glibc asks every
-configured source for it: it never takes a reserved helper and has a key of its
-own, so a stuck one does not block that account's key file or shadow lookup.
-When it fails to finish for a local account (the name, uid and gid all match the
-local entry), the session gets the groups that `/etc/group` names (the primary
-group and every group that lists the account as a member) and a warning is
-logged, at most once a minute; that can only be fewer groups than the directory
-would give. If `/etc/group` cannot be read, or the call finished with an error,
-the session is refused as before. What remains: a stuck helper keeps its thread,
+accounts, root among them, still log in. The group list of a session is the one
+lookup a local account can still hang on, because glibc asks every configured
+source for it: it never takes a reserved helper and has a key of its own, so a
+stuck one does not block that account's key file or shadow lookup. When it
+fails to finish for a local account (the name, uid and gid all match the local
+entry), the session gets the groups that `/etc/group` names (the primary group
+and every group that lists the account as a member) and a warning is logged, at
+most once a minute; that can only be fewer groups than the directory would
+give. If `/etc/group` cannot be read, or the call finished with an error, the
+session is refused as before. What remains: a stuck helper keeps its thread,
 its descriptor and a few KiB until the kernel lets it go; accounts that only
 the directory knows are still refused for as long as a peer keeps the general
 helpers busy; a local user who hangs their own home (a FUSE or NFS mount) can
 use the reserved helpers within the caps (2 for the key file, and others for
 the shell and similar lookups), which takes them from the other local accounts
 for as long as the mount hangs; with `--allow-groups` or `--deny-groups` a
-hanging directory still refuses the login, because a group check against a
-list that may be short cannot be trusted, so the group fallback is never used by
-the access policy; and a session started during an outage has fewer groups than
+hanging directory still refuses the login, because a group check against a list
+that may be short cannot be trusted, so the group fallback is never used by the
+access policy; and a session started during an outage has fewer groups than
 usual. Sessions that are already open keep running and the server keeps
-accepting and refusing connections.
-The refusals that follow a valid proof (unknown user, no key
-file, refused key file, key not listed, failed lookup) are all sent at a multiple
-of 300 ms after the proof, so their timing does not tell a peer which accounts
-exist; a lookup that takes longer than that is answered at the next multiple.
-Success is not delayed. The wait ends if the connection is closed, so the
-pre-authentication deadline and the slot accounting still hold. The refusal
-cannot hide a difference that is larger than the timeout (a stuck lookup shows
-as a refusal after about 5 s); that only happens while something is broken.
+accepting and refusing connections. The refusals that follow a valid proof
+(unknown user, no key file, refused key file, key not listed, failed lookup)
+are all sent at a multiple of 300 ms after the proof, so their timing does not
+tell a peer which accounts exist; a lookup that takes longer than that is
+answered at the next multiple. Success is not delayed. The wait ends if the
+connection is closed, so the pre-authentication deadline and the slot
+accounting still hold. The refusal cannot hide a difference that is larger than
+the timeout (a stuck lookup shows as a refusal after about 5 s); that only
+happens while something is broken.
 
 Known limitation: sessions die with the thread that forked them. `PR_SET_PDEATHSIG`
 fires when the forking thread ends, not the process. The server forks only from

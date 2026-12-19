@@ -95,7 +95,7 @@ describe AgeSh::Client::Writer do
 
     wire = io.to_slice
     first = IO::ByteFormat::BigEndian.decode(UInt32, wire[0, 4]).to_i
-    assert_equal 8192 + AgeSh::Transport::TAG_SIZE, first
+    assert_equal 8196 + AgeSh::Transport::TAG_SIZE, first
     second = IO::ByteFormat::BigEndian.decode(UInt32, wire[4 + first, 4]).to_i
     assert_equal 128 + AgeSh::Transport::TAG_SIZE, second
   end
@@ -110,6 +110,34 @@ describe AgeSh::Client::Writer do
     writer.send_bulk(full)
 
     assert_equal AgeSh::Framer::FRAME_HEADER_SIZE + AgeSh::Constants::MAX_RECORD_SIZE, io.size
+  end
+
+  it "sends no rekey record and switches no key after the session end" do
+    client, server = writer_transports
+    io = IO::Memory.new
+    writer = AgeSh::Client::Writer.new(client, io)
+    switched = 0
+
+    writer.send_rekey(AgeSh::Constants::TAG_REKEY_REQUEST, Bytes.empty) { switched += 1 }
+    assert_equal 1, switched
+    before = io.size
+    assert before > 0
+
+    writer.send_session_end
+    ended = io.size
+    assert ended > before
+    writer.send_rekey(AgeSh::Constants::TAG_REKEY_DONE, Bytes.empty) { switched += 1 }
+    assert_equal ended, io.size
+    assert_equal 1, switched
+
+    # The shell proxy ends its session through the pacer, with a padded record.
+    io = IO::Memory.new
+    writer = AgeSh::Client::Writer.new(server, io)
+    writer.send_padded(AgeSh::Constants::TAG_SESSION_END, Bytes.empty)
+    ended = io.size
+    writer.send_rekey(AgeSh::Constants::TAG_REKEY_DONE, Bytes.empty) { switched += 1 }
+    assert_equal ended, io.size
+    assert_equal 1, switched
   end
 
   it "ends the session with an empty session-end record" do

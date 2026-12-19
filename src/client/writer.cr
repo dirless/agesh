@@ -10,12 +10,16 @@ module AgeSh
     class Writer
       include Rekey::Sink
 
+      # Whether the session end has been sent; set and read under the lock.
+      @ended = false
+
       def initialize(@transport : Transport::Session, @io : IO)
         @mutex = Mutex.new
       end
 
       def send_frame(tag : UInt8, payload : Bytes) : Nil
         @mutex.synchronize do
+          ending(tag)
           Framer.write_frame(@io, @transport.send_frame(tag, payload))
         end
       end
@@ -23,6 +27,7 @@ module AgeSh
       # A record of an interactive session: padded to a bucket size when it fits.
       def send_padded(tag : UInt8, payload : Bytes) : Nil
         @mutex.synchronize do
+          ending(tag)
           Framer.write_frame(@io, @transport.send_padded(tag, payload))
         end
       end
@@ -31,6 +36,7 @@ module AgeSh
       # it fits.
       def send_exec(tag : UInt8, payload : Bytes) : Nil
         @mutex.synchronize do
+          ending(tag)
           Framer.write_frame(@io, @transport.send_padded(tag, payload, Constants::EXEC_PAD_BUCKETS))
         end
       end
@@ -47,8 +53,16 @@ module AgeSh
       # under the same lock, so that no other record is sealed in between: the
       # peer must be able to tell exactly which record is the last under the old
       # key. The key is only switched once the record has been written.
+      #
+      # Nothing is sent, and no key switched, after the session end: the server
+      # stops reading there, and a record it has not read when it closes makes
+      # the kernel reset the connection and drop the output still on its way.
+      # This direction carries nothing more that a new key could protect. The
+      # server's direction keeps the key it has, so the output of a command that
+      # runs on after the end of its input gets no further exchange.
       def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Nil
         @mutex.synchronize do
+          return if @ended
           Framer.write_frame(@io, @transport.send_padded(tag, payload))
           yield
         end
@@ -67,6 +81,11 @@ module AgeSh
       def send_session_end : Nil
         send_exec(Constants::TAG_SESSION_END, Bytes.new(0))
       rescue
+      end
+
+      # Callers hold the lock.
+      private def ending(tag : UInt8) : Nil
+        @ended = true if tag == Constants::TAG_SESSION_END
       end
     end
   end

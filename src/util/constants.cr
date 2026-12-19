@@ -50,13 +50,19 @@ module AgeSh
     # payload fits a bucket when payload.size + PADDED_HEADER_SIZE <= bucket.
     # PAD_BUCKETS is what shell sessions send. Command sessions (age-cp) move
     # bulk data, so their last, short record of a burst can be larger than 4 KiB
-    # and gets buckets up to a whole record: EXEC_PAD_BUCKETS. The receiver
-    # accepts the union, which is EXEC_PAD_BUCKETS because it contains the
-    # others. The last bucket is the largest plaintext that seals into a
-    # MAX_RECORD_SIZE frame. A payload of more than that bucket minus the header
-    # (the last 3 sizes below a full record) fits no bucket and goes out plain.
-    PAD_BUCKETS        = {128, 256, 512, 1024, 2048, 4096}
-    EXEC_PAD_BUCKETS   = {128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, MAX_PAYLOAD_SIZE + 1}
+    # and gets buckets up to a whole record: EXEC_PAD_BUCKETS. Above 4 KiB they
+    # go in steps of 4 KiB rather than doubling, because many records of a bulk
+    # copy are not full either: doubling made a large rsync upload a third
+    # bigger. Each is a multiple of 4096 plus the header, so that a write of a
+    # whole number of pages, the most common size, costs nothing.
+    #
+    # The receiver accepts the union, which is EXEC_PAD_BUCKETS because it
+    # contains the others. The last bucket is the largest plaintext that seals
+    # into a MAX_RECORD_SIZE frame. A payload of more than that bucket minus the
+    # header (the 3 largest sizes) fits no bucket and goes out plain.
+    PAD_BUCKETS      = {128, 256, 512, 1024, 2048, 4096}
+    EXEC_PAD_BUCKETS = {128, 256, 512, 1024, 2048, 4096, 4100, 8196, 12292, 16388, 20484, 24580, 28676, 32772,
+                        36868, 40964, 45060, 49156, 53252, 57348, 61444, MAX_PAYLOAD_SIZE + 1}
     PADDED_HEADER_SIZE = 4
 
     # Each direction replaces its key after this many records.

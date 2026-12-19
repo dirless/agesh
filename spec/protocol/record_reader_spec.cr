@@ -285,8 +285,8 @@ describe "Padded records" do
   it "pads a command session record to the smallest of the larger buckets" do
     sender, receiver = transport_pair
     max = AgeSh::Constants::MAX_PAYLOAD_SIZE
-    sizes = {4093 => 8192, 8188 => 8192, 8189 => 16384, 16380 => 16384, 16381 => 32768, 32764 => 32768,
-             32765 => max + 1, max - 3 => max + 1}
+    sizes = {4093 => 4100, 4096 => 4100, 4097 => 8196, 8192 => 8196, 8193 => 12292, 32768 => 32772,
+             32769 => 36868, 61440 => 61444, 61441 => max + 1, max - 3 => max + 1}
     sizes.each do |size, bucket|
       payload = Bytes.new(size, 7_u8)
       frame = sender.send_padded(tag_data, payload, AgeSh::Constants::EXEC_PAD_BUCKETS)
@@ -338,6 +338,20 @@ describe "Padded records" do
     assert_raises(AgeSh::Error) { sender.send_bulk(Bytes.new(AgeSh::Constants::MAX_PAYLOAD_SIZE + 2)) }
   end
 
+  it "adds at most 4 KiB to a command session record, and nothing but the header to whole pages" do
+    sender, _ = transport_pair
+    max = AgeSh::Constants::MAX_PAYLOAD_SIZE
+    overhead = AgeSh::Framer::FRAME_HEADER_SIZE + AgeSh::Transport::TAG_SIZE + AgeSh::Constants::PADDED_HEADER_SIZE
+    (4096..max).step(509) do |size|
+      added = sender.send_padded(tag_data, Bytes.new(size), AgeSh::Constants::EXEC_PAD_BUCKETS).size - size - overhead
+      assert added < 4096, "payload of #{size} grew by #{added}"
+    end
+    (1..15).each do |pages|
+      size = pages * 4096
+      assert_equal size + overhead, sender.send_padded(tag_data, Bytes.new(size), AgeSh::Constants::EXEC_PAD_BUCKETS).size
+    end
+  end
+
   it "accepts every command bucket and exactly those" do
     AgeSh::Constants::EXEC_PAD_BUCKETS.each do |size|
       record = read_raw(padded_plaintext(size, 0, tag_data)) || raise "expected a record"
@@ -358,7 +372,7 @@ describe "Padded records" do
   end
 
   it "rejects a size that is not a bucket" do
-    [5, 100, 127, 129, 255, 300, 4095, 4097, 8191, 8193, 20000, 65519].each do |size|
+    [5, 100, 127, 129, 255, 300, 4095, 4097, 8192, 8195, 8197, 16384, 20000, 32768, 65519].each do |size|
       assert_raises_message(AgeSh::Error, /not a bucket size/) { read_raw(padded_plaintext(size, 0, tag_data)) }
     end
   end
