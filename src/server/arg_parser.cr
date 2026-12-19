@@ -17,9 +17,9 @@ module AgeSh
       # are merged: a flag overrides the file's value for the same setting. A
       # list flag replaces the file's list rather than adding to it, so the
       # command line says exactly who is allowed or denied; repeats of the same
-      # flag still add up. `--ipv6` and `--no-root-login` can only turn a
-      # setting on, so a file that sets `ipv6` or denies root cannot be undone
-      # from the command line.
+      # flag still add up. `--ipv6`, `--no-root-login` and `--no-locked-logins`
+      # can only turn a setting on, so a file that sets `ipv6` or denies root or
+      # locked accounts cannot be undone from the command line.
       #
       # `on_override` gets each override note as soon as it is known, before
       # the merged settings are checked, so the notes are not lost when that
@@ -65,6 +65,7 @@ module AgeSh
         property? ipv6 = false
         property? check_only = false
         property? permit_root = true
+        property? permit_locked = true
         @lists = {} of String => Array(String)
 
         # The list the flag gave, or nil when the flag was not given.
@@ -95,6 +96,7 @@ module AgeSh
           when "-t", "--check-config" then @check_only = true
           when "--ipv6"               then @ipv6 = true
           when "--no-root-login"      then @permit_root = false
+          when "--no-locked-logins"   then @permit_locked = false
           else
             raise UsageError.new("Unknown option: #{option}")
           end
@@ -119,6 +121,7 @@ module AgeSh
           {"--host-key #{flags.host_key}", "host_key", flags.host_key.try(&.inspect), file.host_key.try(&.inspect)},
           {"--ipv6", "ipv6", flags.ipv6? ? "true" : nil, file.ipv6.try(&.to_s)},
           {"--no-root-login", "root_login", flags.permit_root? ? nil : "false", file.root_login.try(&.to_s)},
+          {"--no-locked-logins", "locked_logins", flags.permit_locked? ? nil : "false", file.locked_logins.try(&.to_s)},
         ]
         {
           {"--allow-users", "allow_users", file.allow_users},
@@ -135,12 +138,24 @@ module AgeSh
       private def self.merge(flags : Flags, file : ConfigFile::Settings) : Config
         ipv6 = flags.ipv6? || file.ipv6 || false
         permit_root = flags.permit_root? && file.root_login != false
+        permit_locked = flags.permit_locked? && file.locked_logins != false
+        check_shadow_support(permit_locked, !flags.permit_locked?, file)
         access = AccessPolicy.new(
           flags.list("--allow-users", file.allow_users), flags.list("--allow-groups", file.allow_groups),
           flags.list("--deny-users", file.deny_users), flags.list("--deny-groups", file.deny_groups),
-          permit_root)
+          permit_root, permit_locked)
         Config.new(bind_address(flags.bind, file, ipv6), flags.port || file.port || Constants::DEFAULT_PORT,
           host_key_path: flags.host_key || file.host_key || HostKey.default_path, ipv6: ipv6, access: access)
+      end
+
+      # Refusing locked accounts needs shadow(5). Where there is none the option
+      # is an error at startup, so it cannot silently let everyone in.
+      def self.check_shadow_support(permit_locked : Bool, from_flag : Bool, file : ConfigFile::Settings,
+                                    supported : Bool = AccountPolicy::SHADOW_SUPPORTED) : Nil
+        return if permit_locked || supported
+        message = "refusing locked accounts needs shadow(5), which this system does not have"
+        raise UsageError.new("--no-locked-logins: #{message}") if from_flag
+        raise ConfigError.new("#{file.locate("locked_logins")}: #{message}")
       end
 
       # A comma-separated list of names. The option may be repeated, and the

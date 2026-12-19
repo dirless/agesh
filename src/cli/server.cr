@@ -100,18 +100,23 @@ module AgeSh
               --deny-groups LIST
                                Members of these groups may not log in
               --no-root-login  Refuse uid 0 (default: root may log in with a key)
+              --no-locked-logins
+                               Refuse accounts whose shadow password starts
+                               with "!" (default: locked accounts may log in
+                               with a key); needs shadow(5), so Linux only
           -v, --version        Show version
           -h, --help           Show this help
 
         Configuration:
           With -c, the keys bind, ipv6, port, host_key, allow_users,
-          allow_groups, deny_users, deny_groups and root_login (false is the
-          same as --no-root-login) are read from a TOML file; see
+          allow_groups, deny_users, deny_groups, root_login (false is the
+          same as --no-root-login) and locked_logins (false is the same as
+          --no-locked-logins) are read from a TOML file; see
           agesh-server.toml.example. A command-line option overrides the file's
           value for the same setting, and a list option replaces the file's
-          list rather than adding to it. --ipv6 and --no-root-login can only
-          turn a setting on. Each override of a value the file sets is logged
-          as a warning. An unknown key, a value of the wrong type or an
+          list rather than adding to it. --ipv6, --no-root-login and
+          --no-locked-logins can only turn a setting on. Each override of a
+          value the file sets is logged as a warning. An unknown key, a value of the wrong type or an
           invalid value is an error (all of them are reported in one run), and
           so is a file that is a link, is not owned by root or the server's
           user, is writable by group or others, is in a directory that is, or

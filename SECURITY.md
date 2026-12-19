@@ -28,6 +28,10 @@ Reports of the following kinds are especially welcome:
 
 ## Supported versions
 
+Releases made after 0.7.0 carry build provenance attestations; the README
+shows how to check one with `gh attestation verify`. `SHA256SUMS` alone only
+catches corruption.
+
 Fixes are made on the latest release only. Please update to the newest
 version before reporting, and say which version you tested.
 
@@ -130,8 +134,12 @@ directory service (LDAP, SSSD) stops serving everybody while a lookup waits.
 ## Which accounts get a session
 
 The operator can restrict logins with `--allow-users`, `--allow-groups`,
-`--deny-users`, `--deny-groups` and `--no-root-login` (see the README).
-Without them, any account with a usable key file may log in, root included.
+`--deny-users`, `--deny-groups`, `--no-root-login` and `--no-locked-logins`
+(see the README). Without them, any account with a usable key file may log in,
+root included, and so may an account locked with `passwd -l` (a shadow
+password starting with `!`): that is allowed by default because `useradd`
+creates key-only accounts that way. `--no-locked-logins` refuses them, and
+refuses when the shadow entry cannot be read; it is Linux only.
 There is no PAM: PAM account and session modules (`pam_access`,
 `pam_faillock`, `pam_limits`, `pam_systemd` and the like) do not apply to
 agesh sessions.
@@ -141,9 +149,9 @@ did, so a directory service that ignores case does not open a way around a deny
 list. When a deny-group list is set and the account's groups cannot be resolved,
 the login is refused.
 
-Locking a password (`passwd -l`, `usermod -L`) does not stop key logins. To shut
-an account out, expire it (`chage -E 0`), give it the shell `nologin`, or remove
-its `authorized_keys`.
+Unless the server runs with `--no-locked-logins`, locking a password (`passwd -l`,
+`usermod -L`) does not stop key logins. To shut one account out, expire it
+(`chage -E 0`), give it the shell `nologin`, or remove its `authorized_keys`.
 
 A key in `~/.age/authorized_keys` is not enough when the account's shell is
 `nologin` or `false`, or its shadow expiry date has passed: shell and command

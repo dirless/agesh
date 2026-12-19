@@ -95,6 +95,27 @@ describe AgeSh::Server::ConfigFile do
       end
     end
 
+    it "refuses locked accounts with locked_logins = false" do
+      with_config("locked_logins = false\n") do |path|
+        refute AgeSh::Server::ArgParser.parse(["-c", path]).access.permit_locked?
+      end
+      with_config("locked_logins = true\n") do |path|
+        assert AgeSh::Server::ArgParser.parse(["-c", path]).access.permit_locked?
+      end
+    end
+
+    it "does not let a flag undo locked_logins = false, and notes the override" do
+      with_config("locked_logins = false\n") do |path|
+        refute AgeSh::Server::ArgParser.parse(["-c", path, "--no-locked-logins"]).access.permit_locked?
+        assert_empty parse_command("-c", path, "--no-locked-logins").overrides
+      end
+      with_config("locked_logins = true\n") do |path|
+        command = parse_command("-c", path, "--no-locked-logins")
+        refute command.config.access.permit_locked?
+        assert_equal ["--no-locked-logins overrides locked_logins = true from #{path}"], command.overrides
+      end
+    end
+
     it "accepts every key together, comments and tabs" do
       with_config(<<-TOML) do |path|
         # a comment
@@ -110,12 +131,14 @@ describe AgeSh::Server::ConfigFile do
         deny_users = []
         deny_groups = []
         root_login = false
+        locked_logins = false
         TOML
         config = AgeSh::Server::ArgParser.parse(["-c", path])
         assert_equal "::1", config.bind_address
         assert_equal 2300, config.port
         assert_equal ["a", "b"], config.access.allow_users
         refute config.access.permit_root?
+        refute config.access.permit_locked?
       end
     end
 
@@ -272,6 +295,7 @@ describe AgeSh::Server::ConfigFile do
         %(host_key = true),
         %(ipv6 = "yes"),
         %(root_login = 1),
+        %(locked_logins = 1),
         %(allow_users = "alice"),
         %(deny_groups = [1, 2]),
         %(deny_users = {a = 1}),
@@ -515,6 +539,7 @@ describe AgeSh::Server::ConfigFile do
         assert_equal none.access.deny_users, file.access.deny_users
         assert_equal none.access.deny_groups, file.access.deny_groups
         assert_equal none.access.permit_root?, file.access.permit_root?
+        assert_equal none.access.permit_locked?, file.access.permit_locked?
       end
     end
   end

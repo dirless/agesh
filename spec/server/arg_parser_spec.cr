@@ -82,6 +82,28 @@ describe "agesh-server access options" do
   it "allows everyone by default" do
     refute AgeSh::Server::ArgParser.parse([] of String).access.restricts?
     assert AgeSh::Server::ArgParser.parse([] of String).access.permit_root?
+    assert AgeSh::Server::ArgParser.parse([] of String).access.permit_locked?
+  end
+
+  it "refuses locked accounts only with --no-locked-logins" do
+    access = parse("--no-locked-logins").access
+    refute access.permit_locked?
+    assert access.permit_root?
+    assert access.restricts?
+  end
+
+  it "makes --no-locked-logins an error where shadow(5) is missing" do
+    file = AgeSh::Server::ConfigFile::Settings.new(path: "/etc/x.toml", lines: {"locked_logins" => 3})
+    flag_error = assert_raises(AgeSh::UsageError) do
+      AgeSh::Server::ArgParser.check_shadow_support(false, true, file, supported: false)
+    end
+    assert_includes flag_error.message.to_s, "shadow(5)"
+    file_error = assert_raises(AgeSh::Server::ConfigError) do
+      AgeSh::Server::ArgParser.check_shadow_support(false, false, file, supported: false)
+    end
+    assert_includes file_error.message.to_s, %(/etc/x.toml:3: key "locked_logins")
+    AgeSh::Server::ArgParser.check_shadow_support(true, false, file, supported: false)
+    AgeSh::Server::ArgParser.check_shadow_support(false, true, file, supported: true)
   end
 
   it "takes comma-separated and repeated lists" do
