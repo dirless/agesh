@@ -199,3 +199,18 @@ describe "agesh strict host keys" do
     ENV.delete("AGESH_STRICT_HOST_KEYS")
   end
 end
+
+describe "the remote user without USER in the environment" do
+  it "is taken from user@host, and is an error when that names none" do
+    previous = ENV["USER"]?
+    ENV.delete("USER")
+    begin
+      assert_equal "alice", AgeSh::Client::ArgParser.parse(["alice@example.com"]).username
+      error = assert_raises(AgeSh::UsageError) { AgeSh::Client::ArgParser.parse(["example.com"]) }
+      assert_includes error.message.to_s, "cannot determine username"
+      assert_raises(AgeSh::UsageError) { AgeSh::Client::ArgParser.parse(["@example.com"]) }
+    ensure
+      ENV["USER"] = previous if previous
+    end
+  end
+end
