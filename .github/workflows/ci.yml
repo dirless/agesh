@@ -14,10 +14,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
         with:
           crystal: latest
-      - run: shards install
+      - run: shards install --frozen
       - run: crystal tool format --check src/ spec/
       - run: crystal run lib/ameba/bin/ameba.cr
       - name: Type check with warnings as errors
@@ -53,10 +55,12 @@ jobs:
         crystal: [latest, nightly]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
         with:
           crystal: ${{ matrix.crystal }}
-      - run: shards install
+      - run: shards install --frozen
       - run: crystal spec
 
   # Builds the .deb from the static binaries, as the release does, and installs
@@ -66,6 +70,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y just lintian shellcheck
       - run: shellcheck packaging/deb/*.sh packaging/deb/postinst packaging/deb/prerm packaging/deb/postrm
       - run: just build-static-with-docker
