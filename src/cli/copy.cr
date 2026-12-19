@@ -357,9 +357,25 @@ module AgeSh
     private def self.tunnel_proxy(
       transport : Transport::Session,
       socket : TCPSocket,
+      rekey_policy : Rekey::Policy = Rekey::Policy.new,
     ) : Int32
       writer = Client::Writer.new(transport, socket)
-      reader = TunnelReader.new(transport, socket)
+
+      # Fresh key material from time to time, written through the writer's lock.
+      # A failure that is not the socket closing means the keys may be out of
+      # step: it ends the copy like a failed pump does.
+      rekey_failure = nil
+      rekey = Rekey::Client.new(transport, writer, ->(ex : Exception) do
+        if ex.is_a?(IO::Error)
+          Logger.debug("Rekey stopped: #{ex.message}")
+        else
+          rekey_failure ||= ex
+          socket.close rescue nil
+        end
+      end, rekey_policy)
+      stop_rekey = Channel(Nil).new
+      rekey.start(stop_rekey)
+      reader = TunnelReader.new(transport, socket, rekey)
 
       # close_on_finalize: false - these wrap the process's own stdio; a
       # finalizer closing them would hand fd 0/1 back to the OS.
@@ -392,6 +408,9 @@ module AgeSh
       end
 
       failure = Pipeline.run_copy(forward, deliver, cancel)
+      stop_rekey.close
+      rekey.wipe
+      failure ||= rekey_failure
 
       if failure
         STDERR.puts "Error: #{failure.message}"
@@ -421,8 +440,8 @@ module AgeSh
 
       getter exit_code : Int32
 
-      def initialize(transport : Transport::Session, io : IO)
-        @reader = RecordReader.new(transport, io)
+      def initialize(transport : Transport::Session, io : IO, rekey : Rekey::Handler? = nil)
+        @reader = RecordReader.new(transport, io, rekey)
         @exit_code = NO_EXIT_CODE
         @done = false
       end

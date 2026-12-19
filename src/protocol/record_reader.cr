@@ -3,7 +3,10 @@ module AgeSh
   # owns, so a receive loop neither allocates buffers per record nor keeps a
   # payload alive beyond the next call.
   class RecordReader
-    def initialize(@transport : Transport::Session, @io : IO)
+    # `rekey` is the handler of the rekey records of a running session. The
+    # reader consumes them, so no caller sees one; without a handler (before the
+    # session has started) they are an error.
+    def initialize(@transport : Transport::Session, @io : IO, @rekey : Rekey::Handler? = nil)
       # Holds one whole wire record; the header is read from its first bytes.
       @ciphertext = Bytes.new(Constants::MAX_RECORD_SIZE)
     end
@@ -15,12 +18,25 @@ module AgeSh
     # TAG_PADDED. TAG_CHAFF is handed on (with an empty payload) because it is
     # still a sign of life; the caller ignores it.
     #
+    # A rekey record is passed to the handler and never returned: the next
+    # record is read after it, with whatever key the handler switched to.
+    #
     # Returns nil only for a clean EOF: the stream ends before any byte of a
     # new frame header arrives. A partially read header, a partially read
     # record, a zero length and a length above MAX_RECORD_SIZE all raise
     # `Error`, so a truncated or desynchronized stream is never mistaken for a
     # clean end of the session.
     def next(dst : Bytes) : {UInt8, Bytes}?
+      loop do
+        record = read_record(dst)
+        return unless record
+        tag, payload = record
+        return record unless Rekey.rekey_tag?(tag)
+        (@rekey || raise Error.new("Rekey record outside a running session")).handle(tag, payload)
+      end
+    end
+
+    private def read_record(dst : Bytes) : {UInt8, Bytes}?
       header = @ciphertext[0, Framer::FRAME_HEADER_SIZE]
       header_size = Framer.read_upto(@io, header)
       return if header_size == 0
@@ -49,6 +65,8 @@ module AgeSh
       when Constants::TAG_CHAFF
         # Chaff is only ever sent inside a padded record.
         raise Error.new("Chaff outside a padded record")
+      when Constants::TAG_REKEY_REQUEST, Constants::TAG_REKEY_REPLY, Constants::TAG_REKEY_DONE
+        raise Error.new("Rekey record outside a padded record")
       else
         {tag, payload}
       end

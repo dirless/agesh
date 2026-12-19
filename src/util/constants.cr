@@ -25,9 +25,14 @@ module AgeSh
     TAG_EXIT_CODE     = 0x03_u8
     # A padded record wraps one inner record of a PTY session; TAG_CHAFF is an
     # inner tag only, carried by a padded record and dropped by the receiver.
-    TAG_PADDED      = 0x04_u8
-    TAG_CHAFF       = 0x05_u8
-    TAG_SESSION_END = 0xFF_u8
+    TAG_PADDED = 0x04_u8
+    TAG_CHAFF  = 0x05_u8
+    # Fresh key material inside a running session (see Rekey). Always inner tags
+    # of a padded record, and legal only on the data channel.
+    TAG_REKEY_REQUEST = 0x06_u8
+    TAG_REKEY_REPLY   = 0x07_u8
+    TAG_REKEY_DONE    = 0x08_u8
+    TAG_SESSION_END   = 0xFF_u8
 
     # Transport
     # MAX_RECORD_SIZE is the max size of an *encrypted* wire frame. Encryption adds
@@ -77,6 +82,7 @@ module AgeSh
     RECV_INFO           = "age-terminal.org/v11/recv"
     CONFIRM_KEY_INFO    = "age-terminal.org/v11/confirm-key"
     RATCHET_INFO        = "age-terminal.org/v11/ratchet"
+    REKEY_INFO          = "age-terminal.org/v11/rekey"
 
     # Paths. "~/" is what File.expand_path(..., home: true) expands; a path
     # without it would resolve against the current directory instead of $HOME.

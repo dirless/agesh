@@ -47,7 +47,7 @@ private record E2ESession,
 # Runs the real client phases (handshake, authentication, exec setup) against a
 # `Connection` serving the other end of a loopback TCP pair, and yields once the
 # session is ready. `command` is the argv the server executes.
-private def with_e2e_session(command : Array(String)?, shell : String? = nil, &block : E2ESession ->) : Nil
+private def with_e2e_session(command : Array(String)?, shell : String? = nil, rekey_gap : Time::Span = AgeSh::Rekey::SERVER_MIN_GAP, &block : E2ESession ->) : Nil
   host_key = e2e_host_key
   username = e2e_username
   identity = spec_identity
@@ -63,7 +63,7 @@ private def with_e2e_session(command : Array(String)?, shell : String? = nil, &b
       AgeSh::UserInfo.new(name, info.uid, info.gid, info.home, shell)
     end
     connection = AgeSh::Server::Connection.new(
-      server_socket, AgeSh::Server::Config.new(nologin_path: nologin_path), host_key, resolver, user_lookup: lookup)
+      server_socket, AgeSh::Server::Config.new(nologin_path: nologin_path, rekey_min_gap: rekey_gap), host_key, resolver, user_lookup: lookup)
 
     finished = Channel(Nil).new(1)
     spawn do
@@ -363,6 +363,96 @@ describe "the exit status of a shell session" do
         AgeSh::Framer.write_frame(
           session.socket, session.transport.send_frame(AgeSh::Constants::TAG_SESSION_END, Bytes.empty))
         assert_equal 129, reported_status(session)
+      end
+    end
+  end
+end
+
+# A client policy that rekeys over and over within a second or two.
+private def quick_rekeys : AgeSh::Rekey::Policy
+  AgeSh::Rekey::Policy.new(interval: 60.milliseconds, bytes: UInt64::MAX, min_gap: 30.milliseconds, check: 10.milliseconds)
+end
+
+describe "rekeying over a real connection" do
+  it "keeps an exec session going across exchanges and reports the exit status" do
+    script = "i=0; while [ $i -lt 40 ]; do echo line$i; i=$((i+1)); sleep 0.05; done; exit 3"
+    with_e2e_session(["sh", "-c", script], rekey_gap: 10.milliseconds) do |session|
+      writer = AgeSh::Client::Writer.new(session.transport, session.socket)
+      failures = [] of Exception
+      rekey = AgeSh::Rekey::Client.new(session.transport, writer, ->(ex : Exception) { failures << ex; nil }, quick_rekeys)
+      stop = Channel(Nil).new
+      rekey.start(stop)
+      reader = AgeSh::RecordReader.new(session.transport, session.socket, rekey)
+
+      dst = Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE)
+      output = IO::Memory.new
+      exit_code = nil
+      begin
+        while record = reader.next(dst)
+          tag, payload = record
+          output.write(payload) if tag == AgeSh::Constants::TAG_DATA
+          next unless tag == AgeSh::Constants::TAG_EXIT_CODE
+          exit_code = payload[0]?.try(&.to_i32)
+          break
+        end
+      ensure
+        stop.close
+        rekey.wipe
+      end
+
+      assert_equal (0...40).map { |i| "line#{i}" }, output.to_s.lines.map(&.strip)
+      assert_equal 3, exit_code
+      assert rekey.exchanges >= 3, "only #{rekey.exchanges} exchanges"
+      assert_empty failures
+
+      select
+      when session.finished.receive
+      when timeout(10.seconds)
+        flunk "the connection stayed allocated after the session ended"
+      end
+    end
+  end
+
+  it "keeps a shell session going across exchanges and reports the exit status" do
+    script = "i=0; while [ $i -lt 30 ]; do echo line$i; i=$((i+1)); sleep 0.05; done; exit 5"
+    with_shell_script(script) do |shell|
+      with_e2e_session(nil, shell: shell, rekey_gap: 10.milliseconds) do |session|
+        stdin_read, stdin_write = IO.pipe
+        stdout = IO::Memory.new
+        begin
+          result = AgeSh::Client::SessionProxy.run(
+            session.transport, session.socket, stdin_read, stdout, 5.seconds, quick_rekeys)
+
+          assert_equal 5, result.status
+          assert_nil result.error
+          lines = stdout.to_s.gsub("\r", "").lines.map(&.strip).reject(&.empty?)
+          assert_equal (0...30).map { |i| "line#{i}" }, lines
+        ensure
+          stdin_write.close
+          stdin_read.close
+        end
+
+        select
+        when session.finished.receive
+        when timeout(10.seconds)
+          flunk "the connection stayed allocated after the session ended"
+        end
+      end
+    end
+  end
+
+  it "ends a session whose client asks for a second exchange too soon" do
+    with_e2e_session(["sleep", "30"], rekey_gap: 5.seconds) do |session|
+      writer = AgeSh::Client::Writer.new(session.transport, session.socket)
+      ek = AgeSh::Crypto::PQKey.expand(Random::Secure.random_bytes(32)).public_key
+      writer.send_padded(AgeSh::Constants::TAG_REKEY_REQUEST, ek)
+      # A second request while the first is in flight: a protocol violation.
+      writer.send_padded(AgeSh::Constants::TAG_REKEY_REQUEST, ek)
+
+      select
+      when session.finished.receive
+      when timeout(10.seconds)
+        flunk "the server kept a session that broke the rekey rules"
       end
     end
   end

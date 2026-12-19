@@ -73,6 +73,9 @@ module AgeSh
       getter nologin_path : String
       # Which accounts may log in at all (--allow-users and the like).
       getter access : AccessPolicy
+      # The shortest time between two rekey requests of a session. There is no
+      # option for it; specs shorten it.
+      getter rekey_min_gap : Time::Span
 
       def initialize(
         @bind_address : String = "0.0.0.0",
@@ -96,6 +99,7 @@ module AgeSh
         @access : AccessPolicy = AccessPolicy.new,
         @preauth_timeout : Time::Span = PREAUTH_TIMEOUT,
         @preauth_deadline : Time::Span = PREAUTH_DEADLINE,
+        @rekey_min_gap : Time::Span = Rekey::SERVER_MIN_GAP,
       )
       end
     end

@@ -7,7 +7,8 @@ module AgeSh
   # transport key, with a 4-byte counter in the last 4 bytes of a 12-byte nonce.
   # This gives 2^32 - 1 records per direction (256 TiB at 64 KiB per record).
   # After every RATCHET_INTERVAL records a direction replaces its key by a
-  # one-way function of it, in step on both ends; the counter is not reset.
+  # one-way function of it, in step on both ends; the counter is not reset. A
+  # rekey (see Rekey) mixes fresh key material into a direction's key.
   module Transport
     NONCE_SIZE = 12
     TAG_SIZE   = 16 # Poly1305 tag
@@ -27,6 +28,9 @@ module AgeSh
       @mac_wiped = false
       # Records handled with the current key.
       @used = 0
+      # Ciphertext bytes sealed or opened so far, for the rekey trigger. It is
+      # read from another fiber, where a stale value only moves a trigger.
+      getter bytes : UInt64 = 0_u64
 
       # `counter` is the first nonce counter to use. Sessions start at zero;
       # specs use it to start a direction at the end of the 32-bit range.
@@ -71,6 +75,31 @@ module AgeSh
         Age::Secure.zeroize(next_key)
       end
 
+      # Mixes the shared secret of a fresh X-Wing exchange into the key:
+      #
+      #   key = HKDF-SHA256(ikm = secret, salt = key, info = REKEY_INFO || binding)
+      #
+      # `binding` is the hash of the exchange (Rekey.binding). The old key is the
+      # salt, so the new one depends on both: whoever saw only the old key and
+      # the wire cannot derive it. Both ends call this at the same record of the
+      # stream, after the ratchet step of that record, so they agree even when
+      # it falls on a ratchet boundary. The nonce counter keeps counting. Like
+      # the ratchet it restarts the batch and wipes the confirmation key.
+      def rekey(secret : Bytes, binding : Bytes) : Nil
+        raise Error.new("Transport keys have been wiped") if @wiped
+        info = Bytes.new(Constants::REKEY_INFO.bytesize + binding.size)
+        Constants::REKEY_INFO.to_slice.copy_to(info)
+        binding.copy_to(info + Constants::REKEY_INFO.bytesize)
+        next_key = Age::HKDF.sha256(secret, @key, info, 32)
+        next_key.copy_to(@key)
+        Age::Secure.zeroize(next_key)
+        unless @mac_wiped
+          Age::Secure.zeroize(@mac_key)
+          @mac_wiped = true
+        end
+        @used = 0
+      end
+
       # A record that does not open ends the direction for good: the stream is
       # forged or out of step, and nothing after it may be trusted.
       private def failed(message : String?) : NoReturn
@@ -86,6 +115,7 @@ module AgeSh
         rescue ex : Age::Error
           raise Error.new(ex.message)
         end
+        @bytes &+= sealed.size
         record_done
         sealed
       end
@@ -96,6 +126,7 @@ module AgeSh
       def encrypt(payload : Bytes, dst : Bytes) : Bytes
         nonce = next_nonce
         Age::ChaCha20Poly1305.encrypt(@key, nonce, payload, dst)
+        @bytes &+= payload.size + TAG_SIZE
         record_done
         dst[0, payload.size + TAG_SIZE]
       end
@@ -120,6 +151,7 @@ module AgeSh
         rescue ex : Age::Error
           failed(ex.message)
         end
+        @bytes &+= record.size
         record_done
         plain
       end
@@ -135,6 +167,7 @@ module AgeSh
         rescue ex : Age::Error
           failed(ex.message)
         end
+        @bytes &+= record.size
         record_done
         dst[0, record.size - TAG_SIZE]
       end
@@ -173,6 +206,11 @@ module AgeSh
 
         @seal_inner = Bytes.new(Constants::MAX_PAYLOAD_SIZE + 1)
         @seal_out = Bytes.new(Framer::FRAME_HEADER_SIZE + Constants::MAX_RECORD_SIZE)
+      end
+
+      # Ciphertext bytes of every record sent and received so far.
+      def traffic : UInt64
+        @send.bytes &+ @recv.bytes
       end
 
       # Overwrites both directions' keys and the last plaintext sealed. Call it

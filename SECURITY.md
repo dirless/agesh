@@ -122,9 +122,26 @@ every 32 records by HKDF-SHA256 of the old key (label
 `age-terminal.org/v11/ratchet`), in step on both ends, and overwrites the old
 one in place; the confirmation key is wiped by the first ratchet. Someone who
 obtains the keys of a running session can read the records from the current
-batch of at most 32 onward, and everything after it, because the ratchet is
-deterministic and the next keys follow from the leaked one. It protects earlier
-traffic, not later traffic, and it does not protect against a leak of the
+batch of at most 32 onward, and everything after it until the next rekey,
+because the ratchet is deterministic. A rekey mixes in fresh key material: the
+client sends a new ephemeral X-Wing encapsulation key, the server answers with
+the ciphertext, and each direction replaces its key by HKDF-SHA256 with the
+exchange's shared secret as input, its old key as salt and a hash of the
+exchange (label `age-terminal.org/v11/rekey`) as context, switching at a
+defined record so that records in flight open with the right key. The client
+starts one after an hour or 4 GiB of records sent and received, whichever comes
+first, and not sooner than 10 s after the last; the server refuses a request
+that comes within 5 s of the previous one or while one is in flight, and ends
+the session on a malformed or unexpected rekey record. So someone who read the
+keys once and did not stay is locked out again at the next rekey. It does not
+help against an attacker who stays in the process's memory or who takes over
+the connection with the keys he has: the exchange is authenticated only by the
+current keys, and the client's ephemeral seed is in its memory during an
+exchange (it is wiped right after decapsulation). The rekey records are padded
+(2048 and 128 bytes), so an observer sees an exchange about every hour (or
+sooner under heavy traffic); they do not follow keystrokes, bypass the pacer
+and do not open its window. It protects earlier traffic, not later traffic
+until the next rekey, and it does not protect against a leak of the
 transport key itself before the first ratchet (the first 32 records, which hold
 the authentication). A record that fails to open ends its session. The
 handshake's own forward secrecy rests on the ephemeral X-Wing key, whose seed

@@ -8,6 +8,8 @@ module AgeSh
     # resize trap, the session-end send) goes through here, which keeps that
     # rule in one place instead of in each proxy.
     class Writer
+      include Rekey::Sink
+
       def initialize(@transport : Transport::Session, @io : IO)
         @mutex = Mutex.new
       end
@@ -38,6 +40,17 @@ module AgeSh
       def send_prefaced(framed : Bytes) : Nil
         @mutex.synchronize do
           Framer.write_frame(@io, @transport.send_prefaced(framed))
+        end
+      end
+
+      # Writes a rekey record and runs the block (which switches the send key)
+      # under the same lock, so that no other record is sealed in between: the
+      # peer must be able to tell exactly which record is the last under the old
+      # key. The key is only switched once the record has been written.
+      def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Nil
+        @mutex.synchronize do
+          Framer.write_frame(@io, @transport.send_padded(tag, payload))
+          yield
         end
       end
 

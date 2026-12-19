@@ -307,6 +307,13 @@ module AgeSh
           activates_on_submit: false,
         )
         pacer.start
+        # Rekey records bypass the pacer: they are not input or output, and the
+        # channel's lock orders them with everything the pacer writes. They need
+        # no `pacer.touch` either; the reader consumes them before the pump sees
+        # them, so they neither open the pacer's window nor depend on it. One
+        # after the session's last record (the exit status) finds the socket
+        # closed for writing and ends quietly.
+        rekey = server_rekey(channel, transport, socket)
 
         # Fiber 1: PTY -> Socket (shell output)
         pump_pty_output(pacer, pty_io, done)
@@ -319,7 +326,7 @@ module AgeSh
         end
 
         # Fiber 2: Socket -> PTY (client input)
-        pump_pty_input(RecordReader.new(transport, socket), pty_io, master_fd, watcher, pacer, done)
+        pump_pty_input(RecordReader.new(transport, socket, rekey), pty_io, master_fd, watcher, pacer, done)
 
         case done.receive
         in .output?
@@ -332,6 +339,7 @@ module AgeSh
         Logger.debug("Proxy loop ended")
       ensure
         pacer.try(&.close)
+        rekey.try(&.wipe)
         watcher.try(&.stop)
         pty_io.try(&.close) rescue nil
         socket.try(&.close) rescue nil
@@ -495,7 +503,8 @@ module AgeSh
         # happens while the child is not reading, or after the session end.
         disconnected = Channel(Nil).new(2)
         watcher = hangup_watcher(channel, socket) { disconnected.send(nil) }
-        pump_input(transport, socket, stdin_io, disconnected, watcher)
+        rekey = server_rekey(channel, transport, socket)
+        pump_input(transport, socket, stdin_io, disconnected, watcher, rekey)
 
         # Reap the child on its own fiber so its exit can end the teardown even
         # while a pump is still parked on a pipe that a grandchild inherited.
@@ -514,6 +523,7 @@ module AgeSh
         Logger.debug("Exec proxy loop ended")
       ensure
         watcher.try(&.stop)
+        rekey.try(&.wipe)
         # Closing a pump's IO is what stops one that had to be abandoned: the
         # read wakes with IO::Error, so no pump can keep using an fd number the
         # next connection may have been given.
@@ -549,9 +559,10 @@ module AgeSh
         stdin_io : IO::FileDescriptor,
         disconnected : Channel(Nil),
         watcher : HangupWatcher,
+        rekey : Rekey::Server,
       ) : Nil
         spawn do
-          reader = RecordReader.new(transport, socket)
+          reader = RecordReader.new(transport, socket, rekey)
           clean_end = true
           fill = ->(buffer : Bytes) do
             payload, clean = read_exec_socket_payload(reader, buffer)
@@ -575,6 +586,19 @@ module AgeSh
             disconnected.send(nil) rescue nil
           end
         end
+      end
+
+      # The server end of the session's rekeys. A failed reply is no reason to
+      # cut the session: the write fails for a socket that is closing, which the
+      # session's own end handles, and nothing was switched. Only an error that
+      # is not the socket's closes it, since the session cannot go on.
+      private def server_rekey(channel : DataChannel, transport : Transport::Session, socket : TCPSocket) : Rekey::Server
+        on_failure = ->(ex : Exception) do
+          Logger.debug("Rekey reply failed: #{ex.message}")
+          socket.close rescue nil unless ex.is_a?(IO::Error)
+          nil
+        end
+        Rekey::Server.new(transport, channel, on_failure, @config.rekey_min_gap)
       end
 
       private def hangup_watcher(channel : DataChannel, socket : TCPSocket, &on_hangup : -> Nil) : HangupWatcher

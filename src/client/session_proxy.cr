@@ -25,6 +25,7 @@ module AgeSh
         stdin : IO,
         stdout : IO,
         end_timeout : Time::Span = END_TIMEOUT,
+        rekey_policy : Rekey::Policy = Rekey::Policy.new,
       ) : Result
         done = Channel(End).new(2)
         writer = Writer.new(transport, socket)
@@ -36,6 +37,13 @@ module AgeSh
         pacer.start
         failure = Failure.new
         status : Int32? = nil
+
+        # Fresh key material from time to time. Its records go through the
+        # writer's lock like the pacer's, and are not paced themselves. The
+        # timer stops when the session does.
+        rekey = Rekey::Client.new(transport, writer, ->(ex : Exception) { rekey_failed(ex, failure, socket) }, rekey_policy)
+        stop_rekey = Channel(Nil).new
+        rekey.start(stop_rekey)
 
         # Fiber 1: stdin -> socket
         spawn do
@@ -51,7 +59,7 @@ module AgeSh
 
         # Fiber 2: socket -> stdout
         spawn do
-          status = pump_output(RecordReader.new(transport, socket), stdout)
+          status = pump_output(RecordReader.new(transport, socket, rekey), stdout)
         rescue ex
           failure.record(ex) unless ex.is_a?(IO::Error)
         ensure
@@ -64,12 +72,23 @@ module AgeSh
           wait_for_end(done, end_timeout)
         ensure
           Signal::WINCH.reset
+          stop_rekey.close
+          rekey.wipe
           pacer.close
           socket.close rescue nil
         end
 
         Logger.debug("Proxy ended")
         Result.new(status, failure.get)
+      end
+
+      # A rekey fiber that failed. A closed socket is the session ending and
+      # not an error of its own; anything else means the keys may be out of step,
+      # so the session is ended and the failure reported.
+      private def self.rekey_failed(ex : Exception, failure : Failure, socket : Socket) : Nil
+        return Logger.debug("Rekey stopped: #{ex.message}") if ex.is_a?(IO::Error)
+        failure.record(ex)
+        socket.close rescue nil
       end
 
       private def self.pump_input(stdin : IO, pacer : Pacer) : Nil

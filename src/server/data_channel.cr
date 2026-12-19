@@ -7,6 +7,8 @@ module AgeSh
     # break every record after them. Both the PTY and the exec proxy write
     # through here, which keeps that rule in one place instead of in each proxy.
     class DataChannel
+      include Rekey::Sink
+
       def initialize(@transport : Transport::Session, @socket : TCPSocket)
         @write_mutex = Mutex.new
       end
@@ -37,6 +39,17 @@ module AgeSh
       def send_prefaced(framed : Bytes) : Nil
         @write_mutex.synchronize do
           Framer.write_frame(@socket, @transport.send_prefaced(framed))
+        end
+      end
+
+      # Writes a rekey record and runs the block (which switches the send key)
+      # under the same lock, so that no other record is sealed in between: the
+      # peer must be able to tell exactly which record is the last under the old
+      # key. The key is only switched once the record has been written.
+      def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Nil
+        @write_mutex.synchronize do
+          Framer.write_frame(@socket, @transport.send_padded(tag, payload))
+          yield
         end
       end
 

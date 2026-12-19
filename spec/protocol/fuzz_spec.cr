@@ -405,7 +405,7 @@ rescue AgeSh::Error
 end
 
 private def fuzz_padded_valid(rng : Random) : Bytes
-  bucket = AgeSh::Constants::PAD_BUCKETS[rng.rand(AgeSh::Constants::PAD_BUCKETS.size)]
+  bucket = AgeSh::Constants::EXEC_PAD_BUCKETS[rng.rand(AgeSh::Constants::EXEC_PAD_BUCKETS.size)]
   length = rng.rand(bucket - AgeSh::Constants::PADDED_HEADER_SIZE + 1)
   plain = Bytes.new(bucket, 0_u8)
   plain[0] = AgeSh::Constants::TAG_PADDED
@@ -456,6 +456,100 @@ describe "padded record parser hostile input" do
     (1..4200).each do |size|
       plain = Bytes.new(size, 0_u8)
       plain[0] = AgeSh::Constants::TAG_PADDED
+      fuzz_padded_read(plain)
+    end
+  end
+end
+
+# Where the rekey handlers write: nowhere. Records are fed to them as a hostile
+# peer would send them.
+private class FuzzSink
+  include AgeSh::Rekey::Sink
+
+  def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Nil
+    yield
+  end
+end
+
+private def fuzz_rekey_payload(rng : Random, exact : Int32) : Bytes
+  size = case rng.rand(4)
+         when 0 then exact
+         when 1 then exact + rng.rand(5) - 2
+         when 2 then rng.rand(2 * exact + 8)
+         else        0
+         end
+  size = 0 if size < 0
+  case rng.rand(3)
+  when 0 then Bytes.new(size, 0_u8)
+  when 1 then Bytes.new(size, 0xFF_u8)
+  else        Bytes.new(size) { rng.rand(256).to_u8! }
+  end
+end
+
+# Rekey records are attacker-controlled once the channel is open. Each end must
+# accept them or raise AgeSh::Error, whatever the tag, size and content.
+private def fuzz_rekey_feed(rng : Random, client_side : Bool) : Nil
+  key = Random::Secure.random_bytes(32)
+  sender = AgeSh::Transport::Session.new(key, client_side ? AgeSh::Transport::Role::Server : AgeSh::Transport::Role::Client)
+  receiver = AgeSh::Transport::Session.new(key, client_side ? AgeSh::Transport::Role::Client : AgeSh::Transport::Role::Server)
+  failure = ->(_ex : Exception) { nil }
+  handler = if client_side
+              clock = Time.instant
+              client = AgeSh::Rekey::Client.new(receiver, FuzzSink.new, failure,
+                AgeSh::Rekey::Policy.new(1.millisecond, UInt64::MAX, 1.millisecond, 1.second),
+                -> { clock += 1.hour; clock })
+              client.request_if_due if rng.rand(4) > 0
+              client
+            else
+              AgeSh::Rekey::Server.new(receiver, FuzzSink.new, failure, 1.millisecond)
+            end
+
+  stream = IO::Memory.new
+  inner_tags = {AgeSh::Constants::TAG_REKEY_REQUEST, AgeSh::Constants::TAG_REKEY_REPLY, AgeSh::Constants::TAG_REKEY_DONE,
+                AgeSh::Constants::TAG_DATA, AgeSh::Constants::TAG_CHAFF}
+  (1 + rng.rand(4)).times do
+    tag = inner_tags[rng.rand(inner_tags.size)]
+    exact = case tag
+            when AgeSh::Constants::TAG_REKEY_REQUEST then AgeSh::Crypto::PQKey::PUBLIC_KEY_SIZE
+            when AgeSh::Constants::TAG_REKEY_REPLY   then AgeSh::Crypto::PQKey::CIPHERTEXT_SIZE
+            else                                          8
+            end
+    payload = fuzz_rekey_payload(rng, exact)
+    frame = if rng.rand(8) == 0
+              sender.send_frame(tag, payload) # a rekey record that is not padded
+            elsif tag == AgeSh::Constants::TAG_CHAFF
+              sender.send_padded(tag, Bytes.empty)
+            else
+              sender.send_padded(tag, payload)
+            end
+    AgeSh::Framer.write_frame(stream, frame)
+  end
+  stream.rewind
+
+  reader = AgeSh::RecordReader.new(receiver, stream, handler)
+  dst = Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE)
+  expect_only_protocol_error("rekey handler", stream.to_slice) do
+    while reader.next(dst)
+    end
+  end
+end
+
+describe "rekey record hostile input" do
+  it "is accepted or rejected with AgeSh::Error only by the server's end" do
+    rng = Random.new(FUZZ_SEED + 20)
+    FUZZ_ITERATIONS.times { fuzz_rekey_feed(rng, false) }
+  end
+
+  it "is accepted or rejected with AgeSh::Error only by the client's end" do
+    rng = Random.new(FUZZ_SEED + 21)
+    FUZZ_ITERATIONS.times { fuzz_rekey_feed(rng, true) }
+  end
+
+  it "reaches the record reader as AgeSh::Error when no handler is set" do
+    rng = Random.new(FUZZ_SEED + 22)
+    FUZZ_ITERATIONS.times do
+      plain = fuzz_padded_valid(rng)
+      plain[3] = {AgeSh::Constants::TAG_REKEY_REQUEST, AgeSh::Constants::TAG_REKEY_REPLY, AgeSh::Constants::TAG_REKEY_DONE}[rng.rand(3)]
       fuzz_padded_read(plain)
     end
   end

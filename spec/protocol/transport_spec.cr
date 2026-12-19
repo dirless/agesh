@@ -340,3 +340,131 @@ describe "Transport key ratchet" do
     end
   end
 end
+
+describe "Transport rekey" do
+  # Both ends send `before` records, switch together at the next record and send
+  # `after` more. A switch is a rekey of the sender's direction after the write
+  # and of the receiver's after the open, as the protocol does it.
+  def rekey_round(before : Int32, after : Int32) : Nil
+    key = Random::Secure.random_bytes(32)
+    sender = AgeSh::Transport::Direction.new(key.dup)
+    receiver = AgeSh::Transport::Direction.new(key.dup)
+    secret = Random::Secure.random_bytes(32)
+    binding = Random::Secure.random_bytes(32)
+
+    before.times do |i|
+      assert_equal "a#{i}", String.new(receiver.decrypt(sender.encrypt("a#{i}".to_slice)))
+    end
+    # The record before the switch is the last under the old key.
+    assert_equal "last", String.new(receiver.decrypt(sender.encrypt("last".to_slice)))
+    sender.rekey(secret, binding)
+    receiver.rekey(secret, binding)
+    after.times do |i|
+      assert_equal "b#{i}", String.new(receiver.decrypt(sender.encrypt("b#{i}".to_slice)))
+    end
+  end
+
+  it "keeps both ends in step wherever the switch falls, ratchet boundaries included" do
+    # Every position in two ratchet batches, so the switch lands before, on and
+    # after each boundary, and at least two batches follow it.
+    (0..(2 * ratchet_interval + 1)).each do |before|
+      rekey_round(before, 2 * ratchet_interval + 3)
+    end
+  end
+
+  it "mixes after the ratchet step of the switching record" do
+    # The 32nd record is the one that ratchets; the rekey follows it on both ends.
+    key = Random::Secure.random_bytes(32)
+    sender = AgeSh::Transport::Direction.new(key.dup)
+    receiver = AgeSh::Transport::Direction.new(key.dup)
+    (ratchet_interval - 1).times { receiver.decrypt(sender.encrypt("x".to_slice)) }
+    boundary = sender.encrypt("boundary".to_slice)
+    assert_equal "boundary", String.new(receiver.decrypt(boundary))
+
+    secret = Random::Secure.random_bytes(32)
+    binding = Random::Secure.random_bytes(32)
+    sender.rekey(secret, binding)
+    receiver.rekey(secret, binding)
+    assert_equal "next", String.new(receiver.decrypt(sender.encrypt("next".to_slice)))
+  end
+
+  it "does not reset the nonce counter and wipes the confirmation key" do
+    key = Random::Secure.random_bytes(32)
+    sender = AgeSh::Transport::Direction.new(key.dup, UInt32::MAX - 3)
+    receiver = AgeSh::Transport::Direction.new(key.dup, UInt32::MAX - 3)
+    sender.mac("confirm".to_slice)
+
+    receiver.decrypt(sender.encrypt("one".to_slice))
+    secret = Random::Secure.random_bytes(32)
+    binding = Random::Secure.random_bytes(32)
+    sender.rekey(secret, binding)
+    receiver.rekey(secret, binding)
+
+    assert_raises_message(AgeSh::Error, /Confirmation key/) { sender.mac("confirm".to_slice) }
+    receiver.decrypt(sender.encrypt("two".to_slice))
+    # The counter kept counting through the rekey, so it runs out here.
+    assert_raises_message(AgeSh::Error, /counter exhausted/) do
+      4.times { sender.encrypt("x".to_slice) }
+    end
+  end
+
+  it "gives a key that depends on the secret, the binding and the old key" do
+    key = Random::Secure.random_bytes(32)
+    secret = Random::Secure.random_bytes(32)
+    binding = Random::Secure.random_bytes(32)
+
+    make = ->(k : Bytes, s : Bytes, b : Bytes) do
+      direction = AgeSh::Transport::Direction.new(k.dup)
+      direction.rekey(s, b)
+      direction.encrypt("probe".to_slice).dup
+    end
+    reference = make.call(key, secret, binding)
+
+    assert_equal reference, make.call(key, secret, binding)
+    refute_equal reference, make.call(key, Random::Secure.random_bytes(32), binding)
+    refute_equal reference, make.call(key, secret, Random::Secure.random_bytes(32))
+    refute_equal reference, make.call(Random::Secure.random_bytes(32), secret, binding)
+  end
+
+  it "cannot be followed from the old keys and the wire" do
+    key = Random::Secure.random_bytes(32)
+    sender = AgeSh::Transport::Direction.new(key.dup)
+    receiver = AgeSh::Transport::Direction.new(key.dup)
+    # Somebody who copied the direction's state before the rekey and sees the
+    # whole wire, but not the exchange's secret.
+    attacker = AgeSh::Transport::Direction.new(key.dup)
+
+    frames = [] of Bytes
+    10.times { frames << sender.encrypt("before".to_slice).dup }
+    frames.each do |frame|
+      receiver.decrypt(frame)
+      attacker.decrypt(frame)
+    end
+
+    secret = Random::Secure.random_bytes(32)
+    binding = Random::Secure.random_bytes(32)
+    sender.rekey(secret, binding)
+    receiver.rekey(secret, binding)
+
+    later = sender.encrypt("after".to_slice).dup
+    assert_equal "after", String.new(receiver.decrypt(later))
+    assert_raises(AgeSh::Error) { attacker.decrypt(later) }
+  end
+
+  it "counts the bytes it seals and opens" do
+    key = Random::Secure.random_bytes(32)
+    sender = AgeSh::Transport::Direction.new(key.dup)
+    receiver = AgeSh::Transport::Direction.new(key.dup)
+    sealed = sender.encrypt(Bytes.new(100))
+    receiver.decrypt(sealed)
+
+    assert_equal 116_u64, sender.bytes
+    assert_equal 116_u64, receiver.bytes
+  end
+
+  it "refuses to rekey a wiped direction" do
+    direction = AgeSh::Transport::Direction.new(Random::Secure.random_bytes(32))
+    direction.wipe
+    assert_raises(AgeSh::Error) { direction.rekey(Bytes.new(32), Bytes.new(32)) }
+  end
+end
