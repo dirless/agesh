@@ -28,7 +28,7 @@ Reports of the following kinds are especially welcome:
 
 ## Supported versions
 
-Releases made after 0.7.0 carry build provenance attestations; the README
+Releases from 0.8.0 on carry build provenance attestations; the README
 shows how to check one with `gh attestation verify`. `SHA256SUMS` alone only
 catches corruption.
 
