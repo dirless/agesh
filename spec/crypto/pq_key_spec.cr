@@ -33,9 +33,9 @@ describe AgeSh::Crypto::PQKey do
 
   it "refuses classical age keys" do
     classical = Age.keygen
-    err = assert_raises(AgeSh::Error) { PQ.parse_public(classical.public_key.to_s) }
+    err = assert_raises(AgeSh::Error) { PQ.parse_public(classical.public_key.value) }
     assert_match(/not supported/, err.message.to_s)
-    err = assert_raises(AgeSh::Error) { PQ.parse_secret(classical.secret_key.to_s) }
+    err = assert_raises(AgeSh::Error) { PQ.parse_secret(classical.secret_key.value) }
     assert_match(/not supported/, err.message.to_s)
   end
 
