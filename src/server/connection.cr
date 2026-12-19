@@ -97,7 +97,7 @@ module AgeSh
           Logger.warn("Session rejected from #{@peer}: user=#{Sanitize.text(username)}: #{reason}")
           return
         end
-        if refusal = AccountPolicy.refusal(user_info, command, @config.nologin_path)
+        if refusal = AccountPolicy.refusal(user_info, command, @config.nologin_path, @config.access.permit_locked?)
           ready = Messages.write_session_ready(false, refusal)
           DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
           Logger.warn("Session rejected from #{@peer}: user=#{Sanitize.text(username)} shell=#{Sanitize.text(user_info.shell || "")}: #{refusal}")

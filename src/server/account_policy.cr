@@ -34,6 +34,7 @@ module AgeSh
       getter deny_users : Array(String)
       getter deny_groups : Array(String)
       getter? permit_root : Bool
+      getter? permit_locked : Bool
 
       def initialize(
         @allow_users : Array(String) = [] of String,
@@ -41,13 +42,14 @@ module AgeSh
         @deny_users : Array(String) = [] of String,
         @deny_groups : Array(String) = [] of String,
         @permit_root : Bool = true,
+        @permit_locked : Bool = true,
       )
       end
 
       # Whether any rule is set, so a server without rules never resolves groups.
       def restricts? : Bool
         !(@allow_users.empty? && @allow_groups.empty? && @deny_users.empty? &&
-          @deny_groups.empty? && @permit_root)
+          @deny_groups.empty? && @permit_root && @permit_locked)
       end
 
       # The reason for the server's log when `user_info` may not log in, or nil.
@@ -122,8 +124,10 @@ module AgeSh
       # The reason to give the client, or nil when the session may start.
       # `command` asks for a command session, which needs a shell known to be
       # unrestricted; in a shell session the shell itself does the restricting.
+      # `permit_locked` false refuses an account whose shadow password starts
+      # with "!" (`passwd -l`).
       def self.refusal(user_info : UserInfo, command : Bool = false,
-                       nologin_path : String = NOLOGIN_PATH) : String?
+                       nologin_path : String = NOLOGIN_PATH, permit_locked : Bool = true) : String?
         return NOLOGIN_REFUSAL if user_info.uid != 0 && File.exists?(nologin_path)
 
         # An empty shell field is nil here and means /bin/sh, as in passwd(5).
@@ -132,7 +136,7 @@ module AgeSh
 
         return COMMAND_REFUSAL if command && !unrestricted_shell?(shell || "/bin/sh")
 
-        expiry_refusal(user_info.username)
+        shadow_refusal(user_info.username, permit_locked)
       end
 
       # The configured name and the name of the file it resolves to must both be
@@ -158,31 +162,73 @@ module AgeSh
         expire_day >= 0 && today >= expire_day
       end
 
+      # Whether the server can read shadow(5) at all, which `--no-locked-logins`
+      # needs: without it a locked account cannot be told from any other.
+      SHADOW_SUPPORTED = {{ flag?(:linux) }}
+
+      # A password field that starts with "!" is locked, by `passwd -l` or by
+      # useradd, which makes key-only accounts that way. A lone "*" (no
+      # password was ever set) is not locked, as in sshd. The field is the
+      # password hash, so this takes bytes and never copies it into a String.
+      def self.locked?(password : Bytes) : Bool
+        password.size > 0 && password[0] == '!'.ord
+      end
+
+      # The decision on one shadow entry: the refusal for the client, or nil,
+      # and the reason for the server's log where the refusal does not give it.
+      def self.shadow_decision(password : Bytes, expire_day : Int, today : Int,
+                               permit_locked : Bool) : {String?, String?}
+        return {AccessPolicy::REFUSAL, "the account is locked (its shadow password starts with !)"} if !permit_locked && locked?(password)
+        return {EXPIRY_REFUSAL, nil} if expired?(expire_day, today)
+        {nil, nil}
+      end
+
       {% if flag?(:linux) %}
-        private def self.expiry_refusal(username : String) : String?
+        # The shadow entry is read once for the lock and the expiry. Its buffer
+        # holds the password hash, so it is wiped before this returns.
+        private def self.shadow_refusal(username : String, permit_locked : Bool) : String?
           entry = uninitialized LibC::Spwd
           result = Pointer(LibC::Spwd).null
           buffer = Bytes.new(UserInfo::PASSWD_BUFFER_SIZE)
           error = LibC.getspnam_r(username, pointerof(entry), buffer.to_unsafe, buffer.size, pointerof(result))
 
-          unless result.null?
-            today = Time.utc.to_unix // SECONDS_PER_DAY
-            return expired?(entry.sp_expire, today) ? EXPIRY_REFUSAL : nil
+          begin
+            unless result.null?
+              field = entry.sp_pwdp.null? ? Bytes.empty : Bytes.new(entry.sp_pwdp.as(UInt8*), LibC.strlen(entry.sp_pwdp))
+              today = Time.utc.to_unix // SECONDS_PER_DAY
+              refusal, reason = shadow_decision(field, entry.sp_expire, today, permit_locked)
+              if reason
+                Logger.warn("Account refused for user=#{Sanitize.text(username)}: #{reason}")
+              end
+              return refusal
+            end
+
+            # Locked accounts are refused on the strength of this entry, so
+            # when it is wanted for that, not being able to read it is a refusal.
+            unless permit_locked
+              Logger.error("Cannot read the shadow entry for user=#{Sanitize.text(username)}, so its lock cannot be checked: #{Errno.new(error)}")
+              return AccessPolicy::REFUSAL
+            end
+
+            # No shadow entry: there is no expiry to enforce.
+            return if {0, Errno::ENOENT.value, Errno::ESRCH.value}.includes?(error)
+            # Only root can read /etc/shadow. A server without it can only start
+            # sessions as itself, so it carries on; root refuses when libc reports
+            # the failure (some NSS setups report "no entry" instead).
+            return if LibC.geteuid != 0
+
+            Logger.error("Cannot read the shadow entry for user=#{Sanitize.text(username)}: #{Errno.new(error)}")
+            UNKNOWN_REFUSAL
+          ensure
+            Age::Secure.zeroize(buffer)
           end
-
-          # No shadow entry: there is no expiry to enforce.
-          return if {0, Errno::ENOENT.value, Errno::ESRCH.value}.includes?(error)
-          # Only root can read /etc/shadow. A server without it can only start
-          # sessions as itself, so it carries on; root refuses when libc reports
-          # the failure (some NSS setups report "no entry" instead).
-          return if LibC.geteuid != 0
-
-          Logger.error("Cannot read the shadow entry for user=#{Sanitize.text(username)}: #{Errno.new(error)}")
-          UNKNOWN_REFUSAL
         end
       {% else %}
         # The BSDs and macOS keep the expiry elsewhere; it is not checked there.
-        private def self.expiry_refusal(username : String) : String?
+        # `--no-locked-logins` is refused at startup here; if it got through,
+        # refuse rather than let a locked account in.
+        private def self.shadow_refusal(username : String, permit_locked : Bool) : String?
+          AccessPolicy::REFUSAL unless permit_locked
         end
       {% end %}
     end

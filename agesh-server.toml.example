@@ -10,9 +10,10 @@
 # Every key below is shown commented out at its default; uncomment a line to
 # change it. An option given on the command line overrides the file's value for
 # the same setting. A list option (--allow-users and the like) replaces the
-# file's list, it does not add to it. --ipv6 and --no-root-login can only turn
-# a setting on: a file that sets ipv6 = true or root_login = false cannot be
-# undone from the command line. Each override of a value set here is logged as
+# file's list, it does not add to it. --ipv6, --no-root-login and
+# --no-locked-logins can only turn a setting on: a file that sets ipv6 = true,
+# root_login = false or locked_logins = false cannot be undone from the command
+# line. Each override of a value set here is logged as
 # a warning at startup and by --check-config.
 #
 # The server refuses to start on an unknown key (a typo such as deny_user would
@@ -47,3 +48,9 @@
 
 # false refuses uid 0, the same as --no-root-login.
 #root_login = true
+
+# false refuses accounts whose shadow password starts with "!" (locked with
+# `passwd -l`), the same as --no-locked-logins. Accounts that useradd makes with
+# "!" and only a key are refused too. Linux only; the server reads the shadow
+# entry, so it has to run as root.
+#locked_logins = true

@@ -36,7 +36,7 @@ module AgeSh
       # than this is refused before the parser sees it.
       MAX_NESTING = 16
 
-      KEYS = %w[bind ipv6 port host_key allow_users allow_groups deny_users deny_groups root_login]
+      KEYS = %w[bind ipv6 port host_key allow_users allow_groups deny_users deny_groups root_login locked_logins]
 
       # What the file sets; nil is a key the file leaves out.
       struct Settings
@@ -49,6 +49,7 @@ module AgeSh
         getter deny_users : Array(String)?
         getter deny_groups : Array(String)?
         getter root_login : Bool?
+        getter locked_logins : Bool?
         # The file these came from and the line of each key in it, so a rule
         # that fails on the merged settings can still name its source.
         getter path : String?
@@ -71,6 +72,7 @@ module AgeSh
           @deny_users : Array(String)? = nil,
           @deny_groups : Array(String)? = nil,
           @root_login : Bool? = nil,
+          @locked_logins : Bool? = nil,
           @path : String? = nil,
           @lines = {} of String => Int32,
         )
@@ -124,6 +126,7 @@ module AgeSh
           deny_users: attempt(errors, lines, "deny_users") { names(table, "deny_users", contents, path) },
           deny_groups: attempt(errors, lines, "deny_groups") { names(table, "deny_groups", contents, path) },
           root_login: attempt(errors, lines, "root_login") { bool(table, "root_login", contents, path) },
+          locked_logins: attempt(errors, lines, "locked_logins") { bool(table, "locked_logins", contents, path) },
           path: path, lines: lines,
         )
         raise ConfigError.new(errors.sort_by(&.[0]).map(&.[1])) unless errors.empty?

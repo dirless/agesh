@@ -164,7 +164,51 @@ describe "sessions while the nologin file exists" do
   end
 end
 
+describe "sessions with --no-locked-logins" do
+  # The spec is not root, or has no shadow entry for this name: either way the
+  # entry cannot be read, and the option must then refuse, not allow.
+  it "refuses a session whose shadow entry cannot be read, with the generic policy refusal" do
+    access = AgeSh::Server::AccessPolicy.new(permit_locked: false)
+    {exec_setup, shell_setup}.each do |setup|
+      ready, message = session_answer("/bin/sh", setup, access: access)
+      refute ready, "a session started although the lock could not be checked"
+      assert_equal AgeSh::Server::AccessPolicy::REFUSAL, message
+    end
+  end
+end
+
 describe AgeSh::Server::AccountPolicy do
+  describe ".locked?" do
+    it "is true only for a field that starts with !" do
+      assert AgeSh::Server::AccountPolicy.locked?("!".to_slice)
+      assert AgeSh::Server::AccountPolicy.locked?("!$6$salt$hash".to_slice)
+      assert AgeSh::Server::AccountPolicy.locked?("!!".to_slice)
+      refute AgeSh::Server::AccountPolicy.locked?("*".to_slice)
+      refute AgeSh::Server::AccountPolicy.locked?("$6$salt$hash".to_slice)
+      refute AgeSh::Server::AccountPolicy.locked?("x!".to_slice)
+      refute AgeSh::Server::AccountPolicy.locked?(Bytes.empty)
+    end
+  end
+
+  describe ".shadow_decision" do
+    it "refuses a locked account only when the option is on" do
+      refusal, reason = AgeSh::Server::AccountPolicy.shadow_decision("!x".to_slice, -1, 100, false)
+      assert_equal AgeSh::Server::AccessPolicy::REFUSAL, refusal
+      refute_nil reason
+      assert_equal({nil, nil}, AgeSh::Server::AccountPolicy.shadow_decision("!x".to_slice, -1, 100, true))
+    end
+
+    it "allows an unlocked account and a lone * when the option is on" do
+      assert_equal({nil, nil}, AgeSh::Server::AccountPolicy.shadow_decision("$6$h".to_slice, -1, 100, false))
+      assert_equal({nil, nil}, AgeSh::Server::AccountPolicy.shadow_decision("*".to_slice, -1, 100, false))
+    end
+
+    it "still refuses an expired account" do
+      refusal, _ = AgeSh::Server::AccountPolicy.shadow_decision("$6$h".to_slice, 50, 100, false)
+      assert_equal AgeSh::Server::AccountPolicy::EXPIRY_REFUSAL, refusal
+    end
+  end
+
   describe ".refusal with a nologin file" do
     it "refuses non-root accounts only, and only while the file exists" do
       with_nologin do |path|
