@@ -1,0 +1,383 @@
+# Protocol and security
+
+This is the technical reference for agesh. For day-to-day use, see the
+[README](README.md).
+
+- [Primitives](#primitives)
+- [Connection phases](#connection-phases)
+- [Data channel](#data-channel)
+- [Traffic analysis](#traffic-analysis)
+- [Keys and files](#keys-and-files)
+- [Who gets a session](#who-gets-a-session)
+- [Session environment](#session-environment)
+- [Resource limits](#resource-limits)
+- [Server configuration](#server-configuration)
+- [File copy](#file-copy)
+- [Known limitations](#known-limitations)
+
+## Primitives
+
+X-Wing (ML-KEM-768 + X25519), HKDF-SHA256 and ChaCha20-Poly1305 from the
+`age-crystal` shard, plus SHA-256 and HMAC-SHA256 for handshake hashes, proofs
+and key confirmation. No OpenSSL and no certificates.
+
+The protocol version is 11. A peer announcing any other version is refused;
+there is no negotiation and no classical mode.
+
+## Connection phases
+
+1. **Version exchange.**
+2. **Key exchange and host authentication.**
+3. **Client authentication.**
+4. **Session setup:** a PTY and shell, or a command's argv for `age-cp`.
+5. **Encrypted data channel.**
+
+### Key exchange and host authentication
+
+- The client sends an ephemeral X-Wing encapsulation key and a nonce. The server
+  returns the ciphertext and its long-term X-Wing host key, which the client
+  pins. The ephemeral seed is wiped right after decapsulation.
+- The client seals a challenge to the host key. Its plaintext is the relay
+  binding H1 = SHA-256(label, version, nonce, ephemeral key, ciphertext, host
+  key). The server answers with a keyed proof only after the opened plaintext
+  equals H1 in constant time. Only the holder of the host key can answer, and a
+  relay that splices two connections fails because each leg has its own H1.
+- H2 = SHA-256(label, H1, host challenge ciphertext, host proof). The auth
+  challenge, auth proof and key confirmation all bind H2.
+- The transport key is HKDF over `ss_ephemeral || ss_host` with H2 as the salt,
+  so the two ends agree only if every step agreed. A raw KEM secret is never
+  used as a key.
+
+### Client authentication
+
+- The server seals a random challenge and H2 to the client's `age1pq1` key.
+- The client opens it, checks H2 in constant time and answers with an HMAC under
+  the proof key. This requires the secret key.
+- The server replies with a key confirmation over H2, MACed under a key derived
+  from the transport key for this purpose alone.
+- The server challenges every well-formed key and checks `authorized_keys` only
+  after the proof verifies, so nobody can probe which keys are authorized.
+- All refusals after a valid proof (unknown user, no key file, refused key file,
+  unlisted key, failed lookup) are sent at a multiple of 300 ms after the proof,
+  so their timing reveals nothing. Success is not delayed.
+
+### Hardening
+
+- **Key separation.** For each wrap, `prk = HKDF-Extract(SHA-256(enc ||
+  recipient key), shared secret)`, then HKDF-Expand under distinct labels gives
+  a wrap key and a separate proof key. A wrap uses a zero nonce, once per key.
+  Nothing derived from a secret is sent unless the AEAD opened.
+- **Labels.** All are in the `age-terminal.org/v11/` namespace, distinct from
+  age's, so an age file stanza cannot be presented as a challenge. The host and
+  auth wraps do not open as each other.
+- **Exact sizes.** Every handshake and auth message has an exact length (2 to
+  2337 bytes) and is read with a cap at that size, so an unauthenticated peer
+  cannot make the server read or allocate more. An auth request's key is capped
+  at 1959 characters before decoding.
+- **Uniform errors.** Any X-Wing failure on a peer's value gives one error
+  without a backtrace.
+
+## Data channel
+
+Records are encrypted with ChaCha20-Poly1305, with a separate counter per
+direction (which prevents replay) and at most 64 KiB each. They carry
+stdin/stdout, window resizes, stderr, the exit status and an end-of-session
+marker. Unknown tags are ignored and logged at most once a minute. A record that
+fails to open ends the session.
+
+### Key ratchet
+
+After every 32 records, each direction replaces its key with HKDF-SHA256 of the
+old one (empty salt, label `age-terminal.org/v11/ratchet`) and overwrites the old
+key. The nonce counter is not reset. The first ratchet also wipes the
+confirmation key.
+
+A leaked session key therefore opens the current batch of at most 32 records and
+everything after it until the next rekey, but nothing earlier.
+
+### Rekey
+
+The client starts a new X-Wing exchange inside the channel after one hour or
+4 GiB (sent plus received), and not sooner than 10 s after the last one.
+
+- Records `0x06` (request: encapsulation key), `0x07` (reply: ciphertext) and
+  `0x08` (done) are always padded, to 2048 or 128 bytes.
+- Each direction derives its new key with HKDF-SHA256 (shared secret as input,
+  old key as salt, hash of the exchange as context, label
+  `age-terminal.org/v11/rekey`), switching at a defined record.
+- The server refuses a request within 5 s of the previous one or while one is in
+  flight, and ends the session on a malformed or unexpected rekey record.
+- Once the client's input has ended there are no more exchanges. This affects
+  commands such as `age-cp host -- command < /dev/null`, but not rsync copies,
+  which keep input open.
+
+A rekey locks out someone who read the keys once and left. It does not help
+against an attacker who stays in the process's memory or takes over the
+connection, because the exchange is authenticated only by the current keys.
+
+## Traffic analysis
+
+### Shell sessions
+
+- Every record is padded to 128, 256, 512, 1024, 2048 or 4096 bytes, as
+  `[0x04][u16 payload length][inner tag][payload][zeros]`. A malformed padded
+  record ends the session.
+- Each end sends one 128-byte bucket record every 20 ms while its window is open,
+  carrying data or chaff (inner tag `0x05`). The client's window runs from input
+  until a random 1 to 2 s after the last keystroke. The server's runs from any
+  client record until 250 ms after the last. An idle session sends nothing.
+- For input and output that fit the smallest bucket (124 bytes), an observer
+  cannot read keystroke timing or tell an echo from a password prompt.
+
+Still visible:
+
+- The size (to the bucket) and timing of anything larger, such as a paste or
+  command output. Payloads over 4092 bytes go out unpadded.
+- The start and length of a typing burst, and the session's start and duration.
+
+While a window is open, chaff costs about 50 records of 148 bytes a second in
+each direction. A client with a valid key can keep the server sending at that
+rate for as long as it keeps sending.
+
+### Command sessions
+
+- Records are padded to the buckets above, then in 4 KiB steps up to 64 KiB.
+  This hides the exact size of small files, the last piece of large ones, stderr,
+  the exit status and the end of the session.
+- Full 64 KiB reads (and the three largest payload sizes, 65517 to 65519 bytes)
+  are not padded.
+- There is no pacing or chaff, so a copy's approximate volume, timing and
+  duration are visible.
+- The session setup and ready messages are not padded, so the length of the
+  command line is visible.
+
+The host key is sent in the clear, so an observer can recognise a server.
+
+## Keys and files
+
+### Identities
+
+`agesh keygen` writes an `AGE-SECRET-KEY-PQ-1...` identity and the matching
+`age1pq1...` public key, and prints its fingerprint. `-f` overwrites an existing
+identity. Keys from `age-keygen -pq` (age 1.3 or later) also work. Only plain
+`age1pq1...` recipients are accepted: no classical, plugin or other types.
+
+### authorized_keys
+
+One public key per line; `#` comments are allowed and either bech32 case
+matches. The server refuses the file, with a logged reason, if:
+
+- the file, `~/.age` or the home directory is writable by another user;
+- the file or `~/.age` is not owned by the user or root;
+- the file is not a regular file (symbolic links included), is over 256 KiB or
+  has a line over 4096 bytes.
+
+### Host key
+
+Generated on first start (`~/.age/host_key`, mode 0600). The server refuses to
+start unless it is a regular file (not a symbolic link), owned by the server's
+user, in a directory owned by that user or root that group and others cannot
+write to. Replacing it makes every client refuse the server until its pin is
+updated.
+
+### known_hosts
+
+- Created 0600 at `~/.age/known_hosts`; `AGESH_KNOWN_HOSTS` overrides the path.
+  A group or world writable file is refused.
+- Each line is `host:port key` (`[host]:port` for IPv6), with an optional
+  `# comment`. Host matching ignores ASCII case and a trailing dot. Any other
+  non-blank, non-comment line, or a stray carriage return, is an error.
+- Clients adding pins take turns through a lock on `known_hosts.lock`.
+- The whole key is pinned and compared. The `SHA256:` fingerprint is for display
+  only.
+- Strict mode is `--strict-host-keys`, or `AGESH_STRICT_HOST_KEYS` set to
+  anything except empty, `0`, `false`, `no` or `off`. It refuses a server with no
+  pin before authentication. `age-cp` honours both.
+
+## Who gets a session
+
+### Access options
+
+- Names are exact, and compared as the account record spells them, not as the
+  client typed them. A group matches the primary or any supplementary group.
+- Deny lists win. When an allow list is set, the account must match it.
+- The client is only told that policy refused it; the reason goes to the log.
+- With a deny-group list, a login is refused if groups cannot be resolved. glibc
+  silently omits groups from a directory service that is down, so for deny groups
+  held in a directory, also deny the users by name or use an allow list.
+- `--no-locked-logins` refuses accounts whose shadow password starts with `!`
+  (`passwd -l`, `usermod -L`; a lone `*` is not locked). It is off by default
+  because `useradd` creates key-only accounts that way. It needs root and
+  shadow(5), and refuses any account whose shadow entry cannot be read.
+
+To shut out one account, expire it (`chage -E 0`), give it the shell `nologin`,
+or remove its `authorized_keys`.
+
+### Accounts that are always refused
+
+- A shell named `nologin` or `false`.
+- Past the shadow expiry date (Linux, when the server runs as root).
+- Any non-root account while `/etc/nologin` exists.
+
+`/etc/shells` is not consulted, an empty shell field means `/bin/sh`, and
+password aging does not apply. There is no PAM, so PAM modules such as
+`pam_access`, `pam_faillock`, `pam_limits` and `pam_systemd` have no effect.
+
+### Command sessions
+
+Commands run directly, not through the account's shell. They (and so `age-cp`)
+are allowed only if the shell is known to be unrestricted: `sh`, `ash`, `bash`,
+`dash`, `zsh`, `ksh`, `ksh93`, `mksh`, `fish`, `csh`, `tcsh` or an empty field.
+Both the name and the symlink target are checked, so `rbash`, `rksh`,
+`git-shell` and menu shells are refused.
+
+The check goes by name: a restricted shell copied or hard linked under a listed
+name, or a wrapper script called `bash`, is not detected. Restrictions in startup
+files do not apply to commands.
+
+## Session environment
+
+- **Privileges.** Sessions run with the user's supplementary groups, gid and uid,
+  in their home directory, with umask 022. A root server gives the terminal to
+  the user (mode 0620 with group `tty`, otherwise 0600) or refuses the session.
+- **Shell.** Started as a login shell, so `/etc/profile` and the user's profile
+  apply.
+- **Commands.** Arguments arrive as a list and are never re-tokenized. There is
+  no `system()`, backticks or `Process.run`. A name without `/` is searched in
+  `PATH`; relative paths start at the home directory. A command that cannot run
+  exits 127. `~` is not expanded.
+- **Environment.** The client can set only `TERM`, `COLORTERM`, `LANG`, `LC_*`
+  and `TZ`, and values are checked. Nothing is inherited from the server: `HOME`,
+  `USER`, `LOGNAME` and `SHELL` come from passwd, `LANG` defaults to `C.UTF-8`,
+  and `PATH` is `/usr/local/bin:/usr/bin:/bin` (plus `sbin` for root).
+- **Fork safety.** All allocation happens before `fork`; the child only uses
+  `LibC`. It dies with the server (`PR_SET_PDEATHSIG`), closes inherited
+  descriptors and resets signals before `execve`.
+- **Disconnects.** A vanished client ends its session, even if the child is not
+  reading input. A network partition on an idle connection is detected after
+  about two minutes of TCP keepalive. A slow child never cuts off a live client.
+  A command sees end of input only if the client ends it.
+- **Background processes.** A command that exits normally leaves detached
+  processes alone, as with `ssh`. Processes still holding its output, or running
+  at disconnect, get SIGTERM then SIGKILL through the process group. After the
+  command itself has exited, this needs Linux 6.9. A process that starts its own
+  session or group is out of reach.
+- **Exit status.** `agesh` and `age-cp` exit with the remote status. `agesh`
+  exits 255 if the connection ends before the status arrives.
+- **Login records.** Root servers on glibc x86_64 record shell sessions (not
+  commands) in utmp and wtmp. A locked utmp is skipped with a warning.
+- **Logs.** A command is logged by program name and argument count only.
+- **Secrets in memory.** On Linux all three programs are non-dumpable
+  (`PR_SET_DUMPABLE`). Ephemeral keys, shared secrets, challenges and session
+  keys are wiped after use; copies made by the runtime are not.
+
+## Resource limits
+
+### Connections
+
+| Limit | Value |
+|-------|-------|
+| Connect timeout (client) | 10 s |
+| Before authentication | 10 s per read, 15 s total |
+| Authentication to session | 30 s per read, 120 s total from connect |
+| Connections | 64, at most 8 per source |
+| Unauthenticated connections | 32, at most 3 per source |
+
+A source is an IPv4 address or an IPv6 /64.
+
+When slots are full, a new connection evicts the oldest unauthenticated
+connection of the heaviest source, so silent peers cannot lock out logins.
+Authenticated connections are never evicted.
+
+### Penalties
+
+A source whose connection ends without authenticating is refused for 5 s (30 s
+after a timeout), doubling up to 10 minutes and forgotten after 10 quiet minutes.
+An eviction counts only if the connection was open for 2 s or more. Loopback is
+exempt. The table holds 65536 sources; when full, the sixteenth ending soonest is
+dropped.
+
+### Sessions
+
+Each session is hard-limited to 4 GiB of address space, 24 h of CPU time and
+1024 processes. At teardown, the process group gets SIGTERM then SIGKILL, with
+2 s waits, and an unresponsive one is abandoned.
+
+### Blocking lookups
+
+The server handles connections on one thread. Lookups that can hang (passwd,
+group, shadow, resolving the shell, reading `authorized_keys`) run on helper
+threads:
+
+- 5 s timeout; a failed lookup refuses only that login.
+- At most 16 helpers, 4 per user or home owner, and no new one for a user while
+  an earlier call is stuck.
+- 4 of the 16 are reserved for accounts listed in `/etc/passwd` (2 per user), so
+  local accounts, root included, can still log in while a directory service is
+  down. This does not change who may log in.
+- If a local account's group lookup does not finish, the session gets the groups
+  from `/etc/group` (possibly fewer than usual) and a warning is logged. This
+  fallback is never used for `--allow-groups` or `--deny-groups`.
+
+Refusal log lines are rate-limited to one per reason per minute (per path for
+`authorized_keys`).
+
+## Server configuration
+
+`agesh-server -c FILE` reads a TOML file; without `-c` no file is read.
+[`agesh-server.toml.example`](agesh-server.toml.example) lists every key.
+
+- Command-line options override the file, with a warning. A list option replaces
+  the file's list. `--ipv6`, `--no-root-login` and `--no-locked-logins` can only
+  turn a setting on.
+- Unknown keys, wrong types, invalid values, malformed TOML or nesting over 16
+  levels stop the server from starting.
+- The file must be a regular file (not a symbolic link), owned by root or the
+  server's user, in a directory and with a mode that others cannot write to, and
+  at most 64 KiB.
+- `-t` / `--check-config` checks the file, options and host key path without
+  creating or changing anything, and exits 0 or 1.
+- The server is IPv4 only unless given `--ipv6`. With `--ipv6` and no `-b` it
+  listens on `::`, which on Linux usually accepts IPv4 too.
+
+## File copy
+
+`age-cp` runs rsync over an authenticated command session.
+
+- Direct mode (`age-cp source user@host:dest`) passes `--protect-args` (`-s`).
+  When driving rsync through a tunnel (`rsync --rsh="age-cp ..."`), pass `-s`
+  yourself, or a path with spaces, globs or semicolons can name the wrong file.
+- In direct mode, unknown flags go to rsync. In tunnel mode (`age-cp host --
+  command`) they are an error. Everything after `--` is the remote command.
+- `~/` in a destination is rewritten to a home-relative path. `~user` cannot be
+  resolved and gives a warning.
+- A copy succeeds only if the local side did too. A local read or write error
+  closes the connection and exits non-zero, even if the remote status was 0.
+- `--progress` adds `--info=progress2 -h`; `--debug` logs the connection.
+
+## Known limitations
+
+- **No independent audit**, of agesh or of `age-crystal` (pinned at 0.9.0).
+  `age-crystal` does not guarantee constant-time behaviour. It is tested against
+  Project Wycheproof vectors and with ctgrind-style checks, which is not proof.
+- **Quantum attackers.** X25519 only helps against classical attackers. Against a
+  quantum attacker, everything rests on ML-KEM and its implementation.
+- **Trust on first use.** An attacker controlling the network during the first
+  connection can get their own key pinned. Compare fingerprints out of band, or
+  use `--strict-host-keys`.
+- **Early records.** A leaked transport key opens the first 32 records, which
+  hold the authentication.
+- **Flooding.** A flood from many addresses can evict a login in progress, or
+  fill the penalty table. 64 authenticated connections refuse newcomers. Restrict
+  who can reach the port if this matters.
+- **Handshake cost.** About 1.1 ms for the handshake and 0.6 ms for
+  authentication on the server (development machine). Anyone can generate a key,
+  so any peer can cause one passwd lookup and one `authorized_keys` read per
+  connection.
+- **Hung lookups.** A stuck helper keeps its thread until the kernel releases it.
+  Directory-only accounts are refused while the general helpers are all busy. A
+  local user who hangs their own home can occupy reserved helpers. With group
+  allow or deny lists, a hung directory refuses logins. A lookup stuck for 5 s is
+  visible in refusal timing.
+- **Forking thread.** `PR_SET_PDEATHSIG` fires when the forking thread ends. The
+  server forks only from the main thread and logs an error if it ever does not.

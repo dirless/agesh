@@ -80,7 +80,7 @@ jobs:
           version=$(sed -n 's/^version: *//p' shard.yml)
           name="agesh-$version-linux-$ARCH"
           mkdir "$name"
-          cp bin/agesh bin/agesh-server bin/age-cp LICENSE README.md SECURITY.md "$name/"
+          cp bin/agesh bin/agesh-server bin/age-cp LICENSE README.md PROTOCOL.md SECURITY.md "$name/"
           "$name/agesh-server" -v
           tar czf "$name.tar.gz" --owner=0 --group=0 "$name"
 

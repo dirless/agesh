@@ -50,6 +50,7 @@ chmod 644 "$conf"
 chmod 700 "$pkg/etc/agesh"
 
 gzip -9n -c "$root/README.md" >"$doc/README.md.gz"
+gzip -9n -c "$root/PROTOCOL.md" >"$doc/PROTOCOL.md.gz"
 gzip -9n -c "$root/SECURITY.md" >"$doc/SECURITY.md.gz"
 {
 	printf 'agesh (%s) unstable; urgency=medium\n\n' "$version"
