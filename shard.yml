@@ -13,8 +13,8 @@ crystal: ">= 1.20.0"
 dependencies:
   age-crystal:
     github: dirless/age-crystal
-    # v0.7.1, pinned by commit because an upstream tag can be moved.
-    commit: 080b8137bde818bf944eaf7ab296ec4316cb5dc3
+    # v0.9.0, pinned by commit because an upstream tag can be moved.
+    commit: 9a16994b911259ded2fa2a8a5189953d4b761b5f
   toml:
     github: crystal-community/toml.cr
     # v0.8.1, pinned by commit because an upstream tag can be moved. Pure
@@ -37,4 +37,5 @@ development_dependencies:
     commit: 9a19f5f98abdf792a5a0ef6ca5c5d89459740e2f
   minitest:
     github: weirdbricks/minitest.cr
-    tag: v1.8.2-weirdbricks.1
+    # v1.8.2-weirdbricks.1, pinned by commit because an upstream tag can be moved.
+    commit: 07ca8dab675476c7ee5a274d684faa8e7954f434
