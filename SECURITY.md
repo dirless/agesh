@@ -168,9 +168,17 @@ Proving possession only proves that a client holds the key it named, and anyone
 can generate a key, so any peer can get past the proof and cause one passwd
 lookup and one `authorized_keys` read per connection. A source whose connection
 ends without authenticating is penalized and refused at accept for a growing
-time (README, Bounded resources), which throttles repeated attempts. A peer
-with very many addresses can still hold the 32 unauthenticated slots and delay
-new logins; restrict who can reach the port if that matters.
+time (README, Bounded resources), which throttles repeated attempts. The
+phase before authentication is cut off after 15 s (10 s per read), and when the
+32 unauthenticated slots are full a new connection evicts the oldest one of the
+heaviest source instead of being refused, so silent peers cannot lock out
+logins. The same happens when all 64 connection slots are taken, as long as one
+of them has not authenticated; 64 authenticated connections do refuse a
+newcomer. A limit that remains: a flood faster than the logins (many addresses,
+each reconnecting at once) can still evict a login that is in progress, which
+then has to be retried.
+A peer with very many addresses can also still fill the penalty table (it drops
+the entries ending soonest), so restrict who can reach the port if that matters.
 
 ## Copying files
 

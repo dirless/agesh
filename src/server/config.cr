@@ -11,6 +11,13 @@ module AgeSh
       # timeout never trips it and holds its slot forever.
       PROTOCOL_DEADLINE = 120.seconds
 
+      # The same two limits for the phase before authentication. Nothing in it
+      # waits for a human (the client needs three round trips), so it gets far
+      # less time than the rest: a silent peer must not hold an unauthenticated
+      # slot for long. Authenticating switches to the limits above.
+      PREAUTH_TIMEOUT  = 10.seconds
+      PREAUTH_DEADLINE = 15.seconds
+
       # How many connections may be served at the same time. Each one holds a
       # fiber and an fd, so an unbounded accept loop is a cheap denial of
       # service.
@@ -52,6 +59,8 @@ module AgeSh
       getter port : Int32
       getter protocol_timeout : Time::Span
       getter protocol_deadline : Time::Span
+      getter preauth_timeout : Time::Span
+      getter preauth_deadline : Time::Span
       getter max_connections : Int32
       getter max_connections_per_address : Int32
       getter max_unauthenticated : Int32
@@ -85,6 +94,8 @@ module AgeSh
         @log_interval : Time::Span = LOG_INTERVAL,
         @penalize_loopback : Bool = false,
         @access : AccessPolicy = AccessPolicy.new,
+        @preauth_timeout : Time::Span = PREAUTH_TIMEOUT,
+        @preauth_deadline : Time::Span = PREAUTH_DEADLINE,
       )
       end
     end
@@ -116,27 +127,135 @@ module AgeSh
       end
     end
 
-    # The two slots a connection holds until it authenticates: one of the shared
-    # pre-authentication cap and one of its address's. `release` acts once, so
-    # both authentication and the end of the connection can call it.
+    # One connection's place among the unauthenticated ones, until it
+    # authenticates, ends or is evicted. Only the pool changes its state.
     class PreAuthSlot
-      @released = Atomic(Int32).new(0)
+      getter source : String
+      getter started : Time::Instant
+      getter socket : TCPSocket?
+      @held = true
+      @evicted = Atomic(Int32).new(0)
+      @forgiven = Atomic(Int32).new(0)
+      @handed_over = Atomic(Int32).new(0)
 
-      def initialize(@total : ConnectionLimiter, @sources : AddressLimiter, @source : String)
+      def initialize(@source : String, @started : Time::Instant, @socket : TCPSocket? = nil)
       end
 
-      # Takes both slots, or neither and returns nil.
-      def self.try_acquire(total : ConnectionLimiter, sources : AddressLimiter, source : String) : PreAuthSlot?
-        return unless sources.try_acquire(source)
-        return new(total, sources, source) if total.try_acquire
-        sources.release(source)
-        nil
+      # True once the pool took the slot away to make room for a newcomer.
+      def evicted? : Bool
+        @evicted.get == 1
       end
 
-      def release : Nil
-        return unless @released.swap(1) == 0
-        @sources.release(@source)
-        @total.release
+      # True for an evicted connection that was too young to be blamed: an
+      # honest client caught in a flood may retry at once.
+      def forgiven? : Bool
+        @forgiven.get == 1
+      end
+
+      # True when the newcomer also took over this connection's overall slot, so
+      # this one no longer has it to release.
+      def handed_over? : Bool
+        @handed_over.get == 1
+      end
+
+      protected def hand_over : Nil
+        @handed_over.set(1)
+      end
+
+      protected def held? : Bool
+        @held
+      end
+
+      protected def drop : Nil
+        @held = false
+      end
+
+      protected def evict(forgive : Bool) : Nil
+        @held = false
+        @forgiven.set(1) if forgive
+        @evicted.set(1)
+      end
+    end
+
+    # The connections that have not authenticated yet, bounded in total and per
+    # source. When it is full, a newcomer takes the place of the oldest
+    # connection of the source holding the most slots (the oldest overall on a
+    # tie): an honest login lasts a fraction of a second and is almost never the
+    # oldest, while peers that connect and stay silent are. Counting and
+    # eviction happen under one lock, and the victim's slot passes to the
+    # newcomer in the same step, so the limits are never exceeded.
+    class PreAuthPool
+      # An evicted connection younger than this is not penalized.
+      GRACE = 2.seconds
+
+      def initialize(
+        @limit : Int32 = Config::MAX_UNAUTHENTICATED,
+        @per_source : Int32 = Config::MAX_UNAUTHENTICATED_PER_ADDRESS,
+        @clock : Proc(Time::Instant) = -> { Time.instant },
+      )
+        raise ArgumentError.new("pre-authentication limit must be positive") unless @limit > 0 && @per_source > 0
+        @entries = [] of PreAuthSlot # oldest first
+        @counts = Hash(String, Int32).new(0)
+        @mutex = Mutex.new
+      end
+
+      # A slot for a new connection from `source`, and the connection it
+      # displaced (already marked evicted; the caller closes its socket).
+      # Nil when the source already holds its share.
+      #
+      # `full` says that no overall slot was free for the newcomer. It then takes
+      # over the one of its victim, and is refused if there is nobody to evict:
+      # silent peers must not lock logins out of a server that is merely busy.
+      def admit(source : String, socket : TCPSocket? = nil, full : Bool = false) : {PreAuthSlot, PreAuthSlot?}?
+        now = @clock.call
+        @mutex.synchronize do
+          return if @counts[source] >= @per_source
+          return if full && @entries.empty?
+          slot = PreAuthSlot.new(source, now, socket)
+          victim = full || @entries.size >= @limit ? take_victim(now) : nil
+          victim.hand_over if full && victim
+          @entries << slot
+          @counts[source] += 1
+          {slot, victim}
+        end
+      end
+
+      # Ends `slot`'s claim, whether it authenticated or ended. Acts once; a
+      # slot that was evicted has nothing left to give back.
+      def release(slot : PreAuthSlot) : Nil
+        @mutex.synchronize do
+          return unless slot.held?
+          slot.drop
+          forget(slot)
+        end
+      end
+
+      def size : Int32
+        @mutex.synchronize { @entries.size }
+      end
+
+      def count(source : String) : Int32
+        @mutex.synchronize { @counts[source]? || 0 }
+      end
+
+      # Called with the lock held and the pool full.
+      private def take_victim(now : Time::Instant) : PreAuthSlot
+        most = @counts.each_value.max
+        # Oldest first, so the first slot of a source with the most is the
+        # oldest of it, and the first such source is the oldest overall.
+        victim = @entries.find! { |entry| @counts[entry.source] == most }
+        victim.evict(now - victim.started < GRACE)
+        forget(victim)
+        victim
+      end
+
+      private def forget(slot : PreAuthSlot) : Nil
+        @entries.delete_at(@entries.index!(&.same?(slot)))
+        if (@counts[slot.source]? || 0) <= 1
+          @counts.delete(slot.source)
+        else
+          @counts[slot.source] -= 1
+        end
       end
     end
 

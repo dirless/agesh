@@ -43,8 +43,7 @@ module AgeSh
       )
         @limiter = ConnectionLimiter.new(@config.max_connections)
         @address_limiter = AddressLimiter.new(@config.max_connections_per_address)
-        @preauth_limiter = ConnectionLimiter.new(@config.max_unauthenticated)
-        @preauth_address_limiter = AddressLimiter.new(@config.max_unauthenticated_per_address)
+        @preauth = PreAuthPool.new(@config.max_unauthenticated, @config.max_unauthenticated_per_address, @clock)
 
         # One sweeper for the whole listener. Its per-connection deadline used to
         # be a sleeper fiber per connection, which a peer that connects and drops
@@ -52,7 +51,7 @@ module AgeSh
         # kept them (and their sockets) reachable.
         @penalties = PenaltyBox.new(@config.penalty_max, @config.penalty_forget, @config.penalty_max_entries, @clock)
         @refusal_log = LogThrottle.new(@config.log_interval, clock: @clock)
-        @watchdog = PreSessionWatchdog.new(@config.protocol_deadline)
+        @watchdog = PreSessionWatchdog.new(@config.preauth_deadline)
       end
 
       # Serves until the listening socket is closed. No single failure ends it.
@@ -100,23 +99,7 @@ module AgeSh
         client.tcp_keepalive_interval = KEEPALIVE_INTERVAL
         client.tcp_keepalive_count = KEEPALIVE_COUNT
 
-        unless @limiter.try_acquire
-          refuse(client, client_addr, "max", "#{@config.max_connections} connections already open")
-          return
-        end
-
-        unless @address_limiter.try_acquire(address)
-          @limiter.release
-          refuse(client, client_addr, "per-address", "#{@config.max_connections_per_address} connections from #{address} already open")
-          return
-        end
-
-        unless preauth = PreAuthSlot.try_acquire(@preauth_limiter, @preauth_address_limiter, address)
-          @address_limiter.release(address)
-          @limiter.release
-          refuse(client, client_addr, "preauth", "too many unauthenticated connections (limit #{@config.max_unauthenticated}, #{@config.max_unauthenticated_per_address} from #{address})")
-          return
-        end
+        return unless preauth = take_slots(client, client_addr, address)
 
         # The slots are the connection fiber's to release once it exists, and
         # this method's until then.
@@ -124,7 +107,7 @@ module AgeSh
           Logger.info("New connection from #{client_addr}")
           watch_connection(client, client_addr.to_s, address, preauth, exempt: !@config.penalize_loopback? && SourceKey.loopback?(raw_address))
         rescue ex
-          preauth.release
+          @preauth.release(preauth)
           @address_limiter.release(address)
           @limiter.release
           raise ex
@@ -133,6 +116,47 @@ module AgeSh
         from = client_addr ? " from #{client_addr}" : ""
         Logger.warn("Dropping connection#{from}: #{ex.message}")
         client.close rescue nil
+      end
+
+      # Takes the overall, per-address and pre-authentication slots for a client,
+      # or refuses it, gives back what it took and returns nil.
+      private def take_slots(client : TCPSocket, client_addr : Socket::IPAddress, address : String) : PreAuthSlot?
+        # Without a free slot the newcomer may still displace a connection that
+        # has not authenticated, and take over its slot.
+        full = !@limiter.try_acquire
+        if full && @preauth.size == 0
+          refuse(client, client_addr, "max", "#{@config.max_connections} connections already open")
+          return
+        end
+
+        unless @address_limiter.try_acquire(address)
+          @limiter.release unless full
+          refuse(client, client_addr, "per-address", "#{@config.max_connections_per_address} connections from #{address} already open")
+          return
+        end
+
+        # A full pool does not refuse the newcomer: it evicts the oldest
+        # connection of the heaviest source, so silent peers cannot lock out
+        # honest logins. Only a source over its own share is refused.
+        unless admitted = @preauth.admit(address, client, full)
+          @address_limiter.release(address)
+          @limiter.release unless full
+          refuse(client, client_addr, "preauth", "#{@config.max_unauthenticated_per_address} unauthenticated connections from #{address} already open")
+          return
+        end
+        preauth, victim = admitted
+        evict(victim, address) if victim
+        preauth
+      end
+
+      # Closes the socket of an evicted connection, which ends its fiber. Its
+      # slot already went to the newcomer.
+      private def evict(victim : PreAuthSlot, newcomer : String) : Nil
+        age = (@clock.call - victim.started).total_seconds.round(1)
+        if line = @refusal_log.line("evict", "Evicting an unauthenticated connection from #{victim.source} (open #{age}s) for one from #{newcomer}: #{@config.max_unauthenticated} unauthenticated connections open")
+          Logger.warn(line)
+        end
+        victim.socket.try(&.close) rescue nil
       end
 
       # Closes a refused client. The warning is rate-limited per reason, so a
@@ -152,7 +176,7 @@ module AgeSh
       # short one).
       private def penalize(source : String, started : Time::Instant?) : Nil
         elapsed = @clock.call - (started || @clock.call)
-        timed_out = elapsed >= {@config.protocol_timeout, @config.protocol_deadline}.min
+        timed_out = elapsed >= {@config.preauth_timeout, @config.preauth_deadline}.min
         base = timed_out ? @config.penalty_timeout : @config.penalty_auth_failure
         return unless base > Time::Span.zero
         if duration = @penalties.penalize(source, base)
@@ -165,12 +189,19 @@ module AgeSh
         spawn do
           authenticated = false
           started = @clock.call
-          conn = Connection.new(client, @config, @host_key, @key_paths, -> { authenticated = true; preauth.release }, peer: label)
+          conn = Connection.new(client, @config, @host_key, @key_paths, -> {
+            authenticated = true
+            @preauth.release(preauth)
+            # Past authentication a human may be involved (a slow setup), so the
+            # longer limits apply from here, counted from the connection's start.
+            client.read_timeout = @config.protocol_timeout
+            @watchdog.rearm(client, @config.protocol_deadline)
+          }, peer: label)
 
           # A peer that stops talking mid-handshake would otherwise hold a fiber
           # and an fd for as long as it likes; the connection clears this once
           # the session is up, so an idle session is never timed out.
-          client.read_timeout = @config.protocol_timeout
+          client.read_timeout = @config.preauth_timeout
 
           # A per-read timeout alone never fires on a peer that trickles a byte
           # just under it, so the whole pre-session phase gets an absolute
@@ -179,18 +210,18 @@ module AgeSh
 
           conn.run
           Logger.info("Connection closed from #{label}")
-          penalize(address, started) unless authenticated || exempt
+          penalize(address, started) unless authenticated || exempt || preauth.forgiven?
         rescue ex
           Logger.error("Connection handler error from #{label}: #{Sanitize.text(ex.message || "")}")
-          penalize(address, started) unless authenticated || exempt
+          penalize(address, started) unless authenticated || exempt || preauth.forgiven?
           client.close rescue nil
         ensure
           # Deregistering here is what keeps the watchdog's list bounded by the
           # connections in flight instead of the connections ever accepted.
           @watchdog.unwatch(conn) if conn
-          preauth.release
+          @preauth.release(preauth)
           @address_limiter.release(address)
-          @limiter.release
+          @limiter.release unless preauth.handed_over?
         end
       end
     end

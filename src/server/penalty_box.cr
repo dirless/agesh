@@ -33,9 +33,14 @@ module AgeSh
     # source has stayed quiet for `forget` after its penalty ended.
     #
     # The table is bounded by `max_entries`: expired entries go first, and when
-    # the table is still full a new source is simply not recorded (the box
-    # fails open rather than grow without limit or evict an active penalty).
+    # the table is still full the entries whose penalties end soonest make room
+    # for the new offence, in a batch so that a full table does not cost a scan
+    # per offence. Those sources were the least penalized; an attacker with
+    # more addresses than the table holds can still shake some of them loose.
     class PenaltyBox
+      # The share of a full table evicted at once.
+      EVICT_FRACTION = 16
+
       private class Entry
         property offenses : Int32
         property until : Time::Instant
@@ -64,9 +69,8 @@ module AgeSh
       end
 
       # Records an offense: the penalty is `base` doubled once per earlier
-      # offense still remembered, capped at the maximum. Returns its length, or
-      # nil when the table is full and the source could not be recorded.
-      def penalize(source : String, base : Time::Span) : Time::Span?
+      # offense still remembered, capped at the maximum. Returns its length.
+      def penalize(source : String, base : Time::Span) : Time::Span
         now = @clock.call
         @mutex.synchronize do
           entry = @entries[source]?
@@ -75,7 +79,7 @@ module AgeSh
 
           if entry.nil? && @entries.size >= @max_entries
             @entries.reject! { |_, e| now >= e.until + @forget }
-            return if @entries.size >= @max_entries
+            make_room if @entries.size >= @max_entries
           end
 
           duration = base
@@ -91,6 +95,14 @@ module AgeSh
 
       def size : Int32
         @mutex.synchronize { @entries.size }
+      end
+
+      # Drops the 1/16 of the table (at least one entry) whose penalties end
+      # first. Called with the lock held. The sort costs O(n log n) once per
+      # n/16 new offences, so about 16 log n comparisons for each.
+      private def make_room : Nil
+        batch = {@max_entries // EVICT_FRACTION, 1}.max
+        @entries.to_a.sort_by! { |_, e| e.until }.first(batch).each { |source, _| @entries.delete(source) }
       end
     end
   end
