@@ -96,7 +96,7 @@ module AgeSh
       # reopen their own tty; a session without that does not start.
       if LibC.geteuid == 0
         begin
-          assign_terminal(slave_fd, user_info.uid)
+          assign_terminal(slave_fd, user_info.uid, tty_group_id(local: Server::LocalAccounts.passwd.matches?(user_info.username, user_info.uid)))
         rescue ex
           LibC.close(slave_fd)
           raise ex
@@ -176,8 +176,8 @@ module AgeSh
     # The name service may block, so this runs on a helper thread too; a lookup
     # that fails or times out is nil, which only keeps the terminal group out of
     # its access.
-    def self.tty_group_id(pool : Server::Blocking::Pool = Server::Blocking.pool) : LibC::GidT?
-      outcome = pool.call("group:tty", Server::Blocking::GROUP_ID, "tty".to_slice)
+    def self.tty_group_id(pool : Server::Blocking::Pool = Server::Blocking.pool, local : Bool = false) : LibC::GidT?
+      outcome = pool.call("group:tty", Server::Blocking::GROUP_ID, "tty".to_slice, local: local)
       begin
         Server::Blocking.require_done(outcome, "group lookup", "tty")
       rescue Server::Blocking::Failure
@@ -251,9 +251,12 @@ module AgeSh
     # A list that cannot be resolved raises, and the session is refused: the
     # child must not fall back to initgroups, which allocates and calls the name
     # service in a process forked from one that has other threads inside it.
+    #
+    # The one exception is a local account whose getgrouplist call did not
+    # finish: see `GroupList.resolve_for_session`.
     def self.root_groups(user_info : UserInfo) : GroupList?
       return unless LibC.geteuid == 0
-      GroupList.resolve(user_info) || raise Error.new("cannot resolve the groups of #{Sanitize.text(user_info.username)}")
+      GroupList.resolve_for_session(user_info) || raise Error.new("cannot resolve the groups of #{Sanitize.text(user_info.username)}")
     end
 
     # Session children ask the kernel to be killed when the server dies
@@ -426,25 +429,70 @@ module AgeSh
         @groups.dup
       end
 
-      # nil when the list cannot be resolved; the caller then refuses.
+      # What the session may log when it carries on with the local groups.
+      FALLBACK_LOG = Server::LogThrottle.new(60.seconds)
+
+      # nil when the list cannot be resolved; the caller then refuses. This is
+      # the strict form, which the access policy uses (`AccessPolicy.group_names`):
+      # a DenyGroups or AllowGroups entry cannot be checked against a list that
+      # is missing, or shorter than the directory's, so it never falls back.
       #
       # getgrouplist can block on the name service, so it runs on a helper
       # thread (`Server::Blocking`) with the same growth rule as before:
       # INITIAL_GROUPS to MAX_GROUPS. A call that times out or cannot be started
-      # is nil too, and logged.
+      # is nil too, and logged. It never takes a reserved helper (no `local:`):
+      # for a local account glibc still asks every configured source, so it can
+      # hang for root as well, and the reserved ones are for the calls that
+      # cannot. Its key is its own, so a stuck one does not block the account's
+      # key file or shadow lookup.
       def self.resolve(user_info : UserInfo, closed : Proc(Bool) = Server::Blocking::NEVER_CLOSED,
-                       pool : Server::Blocking::Pool = Server::Blocking.pool) : GroupList?
-        outcome = pool.call("uid:#{user_info.uid}", Server::Blocking::GROUPS, user_info.username.to_slice,
+                       pool : Server::Blocking::Pool = Server::Blocking.pool,
+                       work : LibBlocking::Work = Server::Blocking::GROUPS) : GroupList?
+        attempt(user_info, closed, pool, work)[0]
+      end
+
+      # The list a session child installs. As `resolve`, except that a local
+      # account (its name, uid and gid all match its /etc/passwd entry) whose
+      # call could not finish (timed out, found no free helper, was blocked by an
+      # earlier stuck one, or could not be started) gets the groups the local
+      # /etc/group names: its primary group and every group that lists it as a
+      # member. That can only be fewer groups than the directory would add, and
+      # it keeps the administrator able to log in while the directory hangs. A
+      # call that finished with an error still refuses, and so does a missing or
+      # unreadable /etc/group.
+      def self.resolve_for_session(user_info : UserInfo, closed : Proc(Bool) = Server::Blocking::NEVER_CLOSED,
+                                   pool : Server::Blocking::Pool = Server::Blocking.pool,
+                                   work : LibBlocking::Work = Server::Blocking::GROUPS,
+                                   accounts : Server::LocalAccounts::Passwd = Server::LocalAccounts.passwd,
+                                   groups : Server::LocalAccounts::Groups = Server::LocalAccounts.groups,
+                                   log : Server::LogThrottle = FALLBACK_LOG) : GroupList?
+        list, stalled = attempt(user_info, closed, pool, work)
+        return list if list
+        return unless stalled
+        return unless accounts.matches?(user_info.username, user_info.uid, user_info.gid)
+
+        ids = groups.groups_for(user_info.username, user_info.gid) || return
+        if line = log.line("fallback", "The group list of #{Sanitize.text(user_info.username)} could not be had from the name service; the session gets the groups of the local group file (#{ids.size})")
+          Logger.warn(line)
+        end
+        new(ids.map { |id| LibC::GidT.new!(id) })
+      end
+
+      # The list, or nil and whether the call never finished (as opposed to
+      # finishing with an error, or the connection going away).
+      private def self.attempt(user_info : UserInfo, closed : Proc(Bool), pool : Server::Blocking::Pool,
+                               work : LibBlocking::Work) : {GroupList?, Bool}
+        outcome = pool.call("groups:#{user_info.uid}", work, user_info.username.to_slice,
           user_info.gid.to_i64, MAX_GROUPS.to_i64, closed)
         begin
           Server::Blocking.require_done(outcome, "group list", user_info.username)
         rescue Server::Blocking::Failure
-          return
+          return {nil, outcome.result.timed_out? || outcome.result.busy? || outcome.result.key_blocked? || outcome.result.unavailable?}
         end
-        return unless outcome.status == 0
+        return {nil, false} unless outcome.status == 0
 
         ids = outcome.data.to_unsafe.as(UInt32*)
-        new(Array(LibC::GidT).new(outcome.data.size // 4) { |index| LibC::GidT.new!(ids[index]) })
+        {new(Array(LibC::GidT).new(outcome.data.size // 4) { |index| LibC::GidT.new!(ids[index]) }), false}
       end
     end
 
@@ -514,8 +562,11 @@ module AgeSh
     # DenyUsers entry and the shadow expiry lookup, which compare exactly.
     def self.lookup(username : String, closed : Proc(Bool) = Server::Blocking::NEVER_CLOSED,
                     pool : Server::Blocking::Pool = Server::Blocking.pool,
-                    work : LibBlocking::Work = Server::Blocking::PASSWD) : UserInfo?
-      outcome = pool.call("name:#{username}", work, username.to_slice, closed: closed)
+                    work : LibBlocking::Work = Server::Blocking::PASSWD,
+                    accounts : Server::LocalAccounts::Passwd = Server::LocalAccounts.passwd) : UserInfo?
+      # A name in /etc/passwd may use a reserved helper. That only picks the
+      # lane: the record below still comes from getpwnam_r.
+      outcome = pool.call("name:#{username}", work, username.to_slice, closed: closed, local: accounts.local?(username))
       # Nobody has a name this long.
       return if outcome.result.too_long?
       Server::Blocking.require_done(outcome, "passwd lookup", username)

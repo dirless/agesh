@@ -164,12 +164,37 @@ detached pthreads that the garbage collector does not know, so one stuck in an
 uninterruptible wait cannot freeze a collection, and they hold no memory or
 descriptor the session child needs. At most 16 are alive at once, one user (or
 home owner) may have 4 at a time and has no new one while an earlier one of
-theirs is still stuck; further calls wait for a turn within the same 5 seconds. What remains: a stuck helper keeps its thread, its
-descriptor and a few KiB until the kernel lets it go, and while the directory
-service is down, a peer with any key (the lookup comes after the proof, which
-a throwaway key passes) can keep all 16 helpers busy, so that every new login
-is refused for as long as it keeps doing so. Sessions that are already open
-keep running and the server keeps accepting and refusing connections.
+theirs is still stuck; further calls wait for a turn within the same 5 seconds.
+Four of the 16 are reserved: only a call for an account that has an entry in
+`/etc/passwd` (the server reads that file itself, matching the name exactly and,
+for the calls made once the account is known, the uid; the parsed table is kept
+until the file changes) may take them, and only when no general helper is free;
+one user (or home owner) may hold at most 2 of them. The file only picks the
+lane: the account still comes from the name service call, so who may log in is
+decided as before. While the directory service is down, a peer with any key
+(the lookup comes after the proof, which a throwaway key passes) can keep the
+12 general helpers busy by asking for different unknown names, but local
+accounts, root among them, still log in. The group list of a session is the
+one lookup a local account can still hang on, because glibc asks every
+configured source for it: it never takes a reserved helper and has a key of its
+own, so a stuck one does not block that account's key file or shadow lookup.
+When it fails to finish for a local account (the name, uid and gid all match the
+local entry), the session gets the groups that `/etc/group` names (the primary
+group and every group that lists the account as a member) and a warning is
+logged, at most once a minute; that can only be fewer groups than the directory
+would give. If `/etc/group` cannot be read, or the call finished with an error,
+the session is refused as before. What remains: a stuck helper keeps its thread,
+its descriptor and a few KiB until the kernel lets it go; accounts that only
+the directory knows are still refused for as long as a peer keeps the general
+helpers busy; a local user who hangs their own home (a FUSE or NFS mount) can
+use the reserved helpers within the caps (2 for the key file, and others for
+the shell and similar lookups), which takes them from the other local accounts
+for as long as the mount hangs; with `--allow-groups` or `--deny-groups` a
+hanging directory still refuses the login, because a group check against a
+list that may be short cannot be trusted, so the group fallback is never used by
+the access policy; and a session started during an outage has fewer groups than
+usual. Sessions that are already open keep running and the server keeps
+accepting and refusing connections.
 The refusals that follow a valid proof (unknown user, no key
 file, refused key file, key not listed, failed lookup) are all sent at a multiple
 of 300 ms after the proof, so their timing does not tell a peer which accounts

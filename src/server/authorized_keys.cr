@@ -33,12 +33,15 @@ module AgeSh
     # The file is on the account's home, which can be a hung mount, so the
     # lookups run on a helper thread (`Server::Blocking`). Raises
     # `Server::Blocking::Failure` when they do not finish, or cannot be started:
-    # the caller refuses the login. `closed` ends the wait early.
+    # the caller refuses the login. `closed` ends the wait early. `local` says
+    # the account is one the local files name, so the read may use a reserved
+    # helper (see `Server::Blocking::Pool#call`).
     def self.authorized?(path : String, pubkey_str : String, target_uid : LibC::UidT,
                          closed : Proc(Bool) = Server::Blocking::NEVER_CLOSED,
                          pool : Server::Blocking::Pool = Server::Blocking.pool,
-                         work : LibBlocking::Work = FETCH) : Bool
-      contents, reason = read_trusted(path, target_uid, closed, pool, work)
+                         work : LibBlocking::Work = FETCH,
+                         local : Bool = false) : Bool
+      contents, reason = read_trusted(path, target_uid, closed, pool, work, local)
       if reason && (message = REFUSAL_LOG.line(path, "Refusing #{path}: #{reason}"))
         Logger.error(message)
       end
@@ -186,7 +189,7 @@ module AgeSh
     end
 
     private def self.fetch(path : String, target_uid : LibC::UidT, closed : Proc(Bool),
-                           pool : Server::Blocking::Pool, work : LibBlocking::Work) : Fetched
+                           pool : Server::Blocking::Pool, work : LibBlocking::Work, local : Bool) : Fetched
       dir_path = File.dirname(path)
       home_path = File.dirname(dir_path)
       input = Bytes.new(path.bytesize + dir_path.bytesize + home_path.bytesize + 3)
@@ -197,7 +200,7 @@ module AgeSh
       end
 
       # A stuck home is charged to the account whose key file it holds.
-      outcome = pool.call("uid:#{target_uid}", work, input, SafeOpen::FLAGS.to_i64, (MAX_FILE_BYTES + 1).to_i64, closed)
+      outcome = pool.call("uid:#{target_uid}", work, input, SafeOpen::FLAGS.to_i64, (MAX_FILE_BYTES + 1).to_i64, closed, local: local)
       Server::Blocking.require_done(outcome, "read of the key file", path)
       unless outcome.status == 0 && outcome.data.size >= sizeof(LibFetch::Header)
         raise Server::Blocking::Failure.new("the key file could not be read")
@@ -224,8 +227,9 @@ module AgeSh
     private def self.read_trusted(path : String, target_uid : LibC::UidT,
                                   closed : Proc(Bool) = Server::Blocking::NEVER_CLOSED,
                                   pool : Server::Blocking::Pool = Server::Blocking.pool,
-                                  work : LibBlocking::Work = FETCH) : {String?, String?}
-      fetched = fetch(path, target_uid, closed, pool, work)
+                                  work : LibBlocking::Work = FETCH,
+                                  local : Bool = false) : {String?, String?}
+      fetched = fetch(path, target_uid, closed, pool, work, local)
 
       if (code = fetched.open_errno) != 0
         return {nil, nil} if code == Errno::ENOENT.value || code == Errno::ENOTDIR.value

@@ -81,6 +81,13 @@ module AgeSh
       #
       # Both lookups can block on the name service, so they run on helper
       # threads (`Server::Blocking`); one that fails or times out is nil too.
+      #
+      # This is deliberately the strict list: `GroupList.resolve`, never
+      # `GroupList.resolve_for_session`, which falls back to the local group
+      # file for a local account. That list can be shorter than the directory's,
+      # and a DenyGroups entry or an AllowGroups match could then be missed, so
+      # the policy stays fail-closed: while the directory hangs, a login that
+      # needs a group check is refused.
       def self.group_names(user_info : UserInfo, closed : Proc(Bool) = Blocking::NEVER_CLOSED,
                            pool : Blocking::Pool = Blocking.pool) : Array(String)?
         ids = UserSession::GroupList.resolve(user_info, closed, pool).try(&.to_a)
@@ -89,7 +96,8 @@ module AgeSh
 
         input = Bytes.new(ids.size * 4)
         ids.each_with_index { |id, index| input.to_unsafe.as(UInt32*)[index] = id.to_u32! }
-        outcome = pool.call("uid:#{user_info.uid}", Blocking::GROUP_NAMES, input, closed: closed)
+        local = LocalAccounts.passwd.matches?(user_info.username, user_info.uid)
+        outcome = pool.call("uid:#{user_info.uid}", Blocking::GROUP_NAMES, input, closed: closed, local: local)
         begin
           Blocking.require_done(outcome, "group name lookup", user_info.username)
         rescue Blocking::Failure
@@ -149,30 +157,33 @@ module AgeSh
         shell = user_info.shell
         return SHELL_REFUSAL if shell && REFUSING_SHELLS.includes?(File.basename(shell))
 
-        return COMMAND_REFUSAL if command && !unrestricted_shell?(shell || "/bin/sh")
+        # Only whether the local files name the account: the lookups below
+        # still ask the name service, this picks which helpers they may use.
+        local = LocalAccounts.passwd.matches?(user_info.username, user_info.uid)
+        return COMMAND_REFUSAL if command && !unrestricted_shell?(shell || "/bin/sh", local)
 
-        shadow_refusal(user_info.username, permit_locked, user_info.uid)
+        shadow_refusal(user_info.username, permit_locked, user_info.uid, local)
       end
 
       # The configured name and the name of the file it resolves to must both be
       # known: the first refuses `rbash`, a link to bash, and the second a link
       # named `sh` that leads to a menu. A path that cannot be resolved is not
       # known to be anything.
-      def self.unrestricted_shell?(shell : String) : Bool
+      def self.unrestricted_shell?(shell : String, local : Bool = false) : Bool
         return false unless shell.starts_with?('/')
 
         name = File.basename(shell)
         return false unless UNRESTRICTED_SHELLS.includes?(name)
 
-        target = File.basename(real_path(shell) || return false)
+        target = File.basename(real_path(shell, local: local) || return false)
         UNRESTRICTED_SHELLS.includes?(target) || SHELL_TARGETS.includes?(target) ||
           (target == "busybox" && BUSYBOX_SHELLS.includes?(name))
       end
 
       # What `shell` resolves to, on a helper thread because it may lead through
       # a mount that hangs. nil when it cannot be resolved or in time.
-      private def self.real_path(shell : String, pool : Blocking::Pool = Blocking.pool) : String?
-        outcome = pool.call("path:#{shell}", Blocking::REALPATH, shell.to_slice)
+      private def self.real_path(shell : String, pool : Blocking::Pool = Blocking.pool, local : Bool = false) : String?
+        outcome = pool.call("path:#{shell}", Blocking::REALPATH, shell.to_slice, local: local)
         begin
           Blocking.require_done(outcome, "resolution of the shell", shell)
         rescue Blocking::Failure
@@ -217,9 +228,9 @@ module AgeSh
         # thread: the lookup can block on the name service. The hash is wiped
         # there before the call ends and never reaches this thread; only whether
         # the password is locked and the expiry do.
-        private def self.shadow_refusal(username : String, permit_locked : Bool, uid : LibC::UidT,
+        private def self.shadow_refusal(username : String, permit_locked : Bool, uid : LibC::UidT, local : Bool,
                                         pool : Blocking::Pool = Blocking.pool) : String?
-          outcome = pool.call("uid:#{uid}", Blocking::SHADOW, username.to_slice)
+          outcome = pool.call("uid:#{uid}", Blocking::SHADOW, username.to_slice, local: local)
           begin
             Blocking.require_done(outcome, "shadow lookup", username)
           rescue Blocking::Failure
@@ -260,7 +271,7 @@ module AgeSh
         # The BSDs and macOS keep the expiry elsewhere; it is not checked there.
         # `--no-locked-logins` is refused at startup here; if it got through,
         # refuse rather than let a locked account in.
-        private def self.shadow_refusal(username : String, permit_locked : Bool, uid : LibC::UidT) : String?
+        private def self.shadow_refusal(username : String, permit_locked : Bool, uid : LibC::UidT, local : Bool) : String?
           AccessPolicy::REFUSAL unless permit_locked
         end
       {% end %}

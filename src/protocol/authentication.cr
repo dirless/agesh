@@ -170,7 +170,8 @@ module AgeSh
       reason = begin
         if target = key_resolver.call(username)
           path, target_uid = target
-          "Unauthorized key for #{Sanitize.text(username)}" unless AuthorizedKeys.authorized?(path, pubkey_str, target_uid, closed)
+          local = Server::LocalAccounts.passwd.matches?(username, target_uid)
+          "Unauthorized key for #{Sanitize.text(username)}" unless AuthorizedKeys.authorized?(path, pubkey_str, target_uid, closed, local: local)
         else
           "No authorized_keys path for #{Sanitize.text(username)}"
         end

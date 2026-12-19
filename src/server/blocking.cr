@@ -67,6 +67,12 @@ module AgeSh
     # exception, fiber, Thread.current or log line, and no checked arithmetic,
     # whose failure would raise). Every signal is blocked in it.
     #
+    # The table has two lanes. The first MAX_HELPERS - RESERVED_HELPERS slots are
+    # general; the last RESERVED_HELPERS are only for calls that say they are
+    # `local` (the account is named by /etc/passwd), so that a flood of calls for
+    # unknown names cannot lock the administrator out while a directory service
+    # hangs. The slot state machine below is the same in both lanes.
+    #
     # The waiting fiber is told by a byte on a pipe and reads it with a timeout.
     # After the timeout the job is abandoned and the login is refused.
     #
@@ -112,12 +118,26 @@ module AgeSh
       MAX_HELPERS = 16
       TIMEOUT     = 5.seconds
 
+      # How many of those only a call for a local account may use (the name is in
+      # /etc/passwd, see `LocalAccounts`). A peer with throwaway keys can keep
+      # every other helper stuck by asking for unknown names while a directory
+      # service hangs; these stay free for the administrator and the other local
+      # accounts. One key may hold at most MAX_RESERVED_PER_KEY of them, so a
+      # local user who hangs their own home cannot take them all.
+      RESERVED_HELPERS     = 4
+      MAX_RESERVED_PER_KEY = 2
+
       # A helper holds one lookup and no more, so its stack is small, but it is
       # set explicitly: musl's default is 128 KiB, little for an NSS module.
       STACK_BYTES = 1_u64 * 1024 * 1024
 
       # One user, or one home owner, may hold this many helpers at a time, and
-      # one that has been abandoned blocks the key until it returns.
+      # one that has been abandoned blocks the key until it returns. A key names
+      # one kind of call for one subject ("name:", "uid:", "groups:", "path:",
+      # "group:"): getgrouplist has its own, because glibc asks every configured
+      # source for it even for a local account, so it can hang where the key
+      # file read and the shadow lookup of the same account do not, and a stuck
+      # one must not block those at the account's next login.
       MAX_PER_KEY =   4
       MAX_KEY     = 255
 
@@ -175,8 +195,13 @@ module AgeSh
 
         getter max_helpers : Int32
         getter timeout : Time::Span
+        # The last `reserved` slots of the table are the reserved lane; the
+        # ones before them are the general lane.
+        getter reserved : Int32
 
-        def initialize(@max_helpers : Int32 = MAX_HELPERS, @timeout : Time::Span = TIMEOUT, @max_per_key : Int32 = MAX_PER_KEY)
+        def initialize(@max_helpers : Int32 = MAX_HELPERS, @timeout : Time::Span = TIMEOUT, @max_per_key : Int32 = MAX_PER_KEY,
+                       reserved : Int32 = 0, @max_reserved_per_key : Int32 = MAX_RESERVED_PER_KEY)
+          @reserved = reserved.clamp(0, @max_helpers)
           @slots = LibC.malloc(LibC::SizeT.new(sizeof(LibBlocking::Slot)) * @max_helpers).as(LibBlocking::Slot*)
           Intrinsics.memset(@slots.as(Void*), 0_u8, UInt64.new(sizeof(LibBlocking::Slot)) * @max_helpers, false)
           @counters = LibC.malloc(16).as(Int64*)
@@ -219,6 +244,12 @@ module AgeSh
         # while waiting: when it is true the call is given up, as a timeout is.
         # The timeout covers the wait for a free helper too: several logins of
         # one account at the same moment are normal and take turns.
+        #
+        # `local` says the call is for an account the local files name. Such a
+        # call takes a general helper when one is free and a reserved one
+        # otherwise; any other call may only take a general one. It is the
+        # caller's claim and only picks the lane: nothing it asks for or is
+        # answered differs.
         def call(
           key : String,
           work : LibBlocking::Work,
@@ -227,15 +258,16 @@ module AgeSh
           arg2 : Int64 = 0_i64,
           closed : Proc(Bool) = NEVER_CLOSED,
           timeout : Time::Span = @timeout,
+          local : Bool = false,
         ) : Outcome
           return Outcome.new(Result::TooLong) if key.bytesize > MAX_KEY
 
           deadline = Time.instant + timeout
-          slot, refusal = reserve(key)
+          slot, refusal = reserve(key, local)
           while slot.nil? && refusal.busy? && Time.instant < deadline
             return Outcome.new(Result::Cancelled) if closed.call
             sleep RETRY
-            slot, refusal = reserve(key)
+            slot, refusal = reserve(key, local)
           end
           return Outcome.new(refusal) unless slot
 
@@ -282,22 +314,36 @@ module AgeSh
           Outcome.new(Result::Done, status, data)
         end
 
-        # The first free slot for `key`, or why there is none.
-        private def reserve(key : String) : {Pointer(LibBlocking::Slot)?, Result}
+        # The first free slot `key` may take, or why there is none. The key's
+        # limits count both lanes: at most @max_per_key slots in all and at most
+        # @max_reserved_per_key of the reserved ones; an abandoned slot of the
+        # key in either lane blocks it.
+        private def reserve(key : String, local : Bool) : {Pointer(LibBlocking::Slot)?, Result}
+          general = @max_helpers - @reserved
           @mutex.synchronize do
             live = 0
+            live_reserved = 0
             free = nil
+            free_reserved = nil
             @max_helpers.times do |index|
               slot = @slots + index
               if state_of(slot).value.get == FREE
-                free ||= slot
+                if index < general
+                  free ||= slot
+                else
+                  free_reserved ||= slot
+                end
                 next
               end
               next unless same_key?(slot, key)
               live += 1
+              live_reserved += 1 if index >= general
               return {nil, Result::KeyBlocked} if state_of(slot).value.get == ABANDONED
             end
             return {nil, Result::Busy} if live >= @max_per_key
+            if free.nil? && local && live_reserved < @max_reserved_per_key
+              free = free_reserved
+            end
             return {nil, Result::Busy} unless free
             _, taken = state_of(free).value.compare_and_set(FREE, RUNNING)
             return {nil, Result::Busy} unless taken
@@ -451,11 +497,12 @@ module AgeSh
         job.value.out_len = size
       end
 
-      # The process-wide pool, and the replacement a spec may put in its place.
+      # The process-wide pool (with its reserved helpers), and the replacement a
+      # spec may put in its place.
       @@pool : Pool? = nil
 
       def self.pool : Pool
-        @@pool ||= Pool.new
+        @@pool ||= Pool.new(reserved: RESERVED_HELPERS)
       end
 
       def self.pool=(pool : Pool) : Pool

@@ -71,8 +71,8 @@ private class Gate
   end
 end
 
-private def new_pool(max : Int32 = 4, timeout : Time::Span = 5.seconds, per_key : Int32 = 4) : AgeSh::Server::Blocking::Pool
-  AgeSh::Server::Blocking::Pool.new(max, timeout, per_key)
+private def new_pool(max : Int32 = 4, timeout : Time::Span = 5.seconds, per_key : Int32 = 4, reserved : Int32 = 0) : AgeSh::Server::Blocking::Pool
+  AgeSh::Server::Blocking::Pool.new(max, timeout, per_key, reserved)
 end
 
 # Waits until the helpers have all given their slots back.
@@ -89,10 +89,40 @@ private def open_descriptors : Int32
 end
 
 # Runs a pool call on its own fiber.
-private def call_async(pool, key : String, work, arg : Int64, timeout : Time::Span = 5.seconds, closed : Proc(Bool) = AgeSh::Server::Blocking::NEVER_CLOSED)
+private def call_async(pool, key : String, work, arg : Int64, timeout : Time::Span = 5.seconds, closed : Proc(Bool) = AgeSh::Server::Blocking::NEVER_CLOSED, local : Bool = false)
   done = Channel(AgeSh::Server::Blocking::Outcome).new(1)
-  spawn { done.send(pool.call(key, work, arg: arg, timeout: timeout, closed: closed)) }
+  spawn { done.send(pool.call(key, work, arg: arg, timeout: timeout, closed: closed, local: local)) }
   done
+end
+
+# Holds `count` helpers of `pool`, one per key "hold#{n}", until the gates open.
+private def hold(pool, gates : Array(Gate), count : Int32, local : Bool = false) : Array(Channel(AgeSh::Server::Blocking::Outcome))
+  pending = Array.new(count) { |index| call_async(pool, "hold#{index}", BlockingSpecWork::GATE, gates[index].read_fd.to_i64, local: local) }
+  sleep 50.milliseconds
+  pending
+end
+
+private def release(gates : Array(Gate), pending) : Nil
+  gates.each(&.open)
+  pending.each(&.receive)
+end
+
+private def alice_info : AgeSh::UserInfo
+  AgeSh::UserInfo.new("alice", 1000_u32, 1001_u32, nil, nil)
+end
+
+# A passwd and a group file for "alice" (uid 1000, gid 1001, also in 10).
+private def with_local_files(&)
+  passwd = File.tempname("agesh-passwd")
+  group = File.tempname("agesh-group")
+  File.write(passwd, "root:x:0:0:::\nalice:x:1000:1001:::\n")
+  File.write(group, "wheel:x:10:alice\nother:x:20:bob\n")
+  begin
+    yield AgeSh::Server::LocalAccounts::Passwd.new(passwd), AgeSh::Server::LocalAccounts::Groups.new(group)
+  ensure
+    File.delete?(passwd)
+    File.delete?(group)
+  end
 end
 
 describe AgeSh::Server::Blocking do
@@ -291,6 +321,250 @@ describe AgeSh::Server::Blocking do
     memory = Bytes.new(16, 0xaa_u8)
     AgeSh::Server::Blocking.wipe(memory.to_unsafe, memory.size)
     assert_equal Bytes.new(16, 0_u8), memory
+  end
+
+  describe "the reserved helpers" do
+    it "keeps them from a call that is not for a local account, and gives them to one that is" do
+      pool = new_pool(max: 5, reserved: 2)
+      gates = Array.new(3) { Gate.new }
+      pending = hold(pool, gates, 3)
+      assert_equal 3, pool.busy_slots
+
+      # Two helpers are free, and still no use to this call.
+      refused = pool.call("name:stranger", BlockingSpecWork::NAP, arg: 1_i64, timeout: 60.milliseconds)
+      assert refused.result.busy?
+      assert_equal 3, pool.busy_slots
+      assert_equal 3, pool.started
+
+      assert pool.call("name:root", BlockingSpecWork::NAP, arg: 1_i64, timeout: 60.milliseconds, local: true).done?
+
+      release(gates, pending)
+      assert drained?(pool)
+      gates.each(&.close)
+    end
+
+    it "gives a local call a general helper first" do
+      pool = new_pool(max: 3, reserved: 2)
+      gate = Gate.new
+      pending = hold(pool, [gate], 1, local: true)
+
+      # The one general helper is taken by the local call, so this one waits out
+      # its timeout, while a local call still finds a reserved one.
+      assert pool.call("name:x", BlockingSpecWork::NAP, arg: 1_i64, timeout: 60.milliseconds).result.busy?
+      assert pool.call("name:y", BlockingSpecWork::NAP, arg: 1_i64, timeout: 60.milliseconds, local: true).done?
+
+      release([gate], pending)
+      assert drained?(pool)
+      gate.close
+    end
+
+    it "lets one key hold at most two of them, and others still have theirs" do
+      pool = new_pool(max: 7, reserved: 3)
+      general = Array.new(4) { Gate.new }
+      held = hold(pool, general, 4)
+
+      mine = Array.new(2) { Gate.new }
+      mine_pending = mine.map { |gate| call_async(pool, "uid:1000", BlockingSpecWork::GATE, gate.read_fd.to_i64, local: true) }
+      sleep 50.milliseconds
+      assert_equal 6, pool.busy_slots
+
+      # A third would take the last reserved one; it is the key's fourth in all
+      # (the per key limit is 4), but the lane's cap of 2 is what refuses it.
+      assert pool.call("uid:1000", BlockingSpecWork::NAP, arg: 1_i64, timeout: 60.milliseconds, local: true).result.busy?
+      assert pool.call("uid:1001", BlockingSpecWork::NAP, arg: 1_i64, timeout: 60.milliseconds, local: true).done?
+
+      release(mine, mine_pending)
+      release(general, held)
+      assert drained?(pool)
+      (general + mine).each(&.close)
+    end
+
+    it "gives the helper back, so the next local call finds it" do
+      pool = new_pool(max: 3, reserved: 1)
+      gates = Array.new(2) { Gate.new }
+      pending = hold(pool, gates, 2)
+
+      3.times { assert pool.call("uid:0", BlockingSpecWork::NAP, arg: 1_i64, timeout: 100.milliseconds, local: true).done? }
+      assert_equal 2, pool.busy_slots
+
+      release(gates, pending)
+      assert drained?(pool)
+      assert pool.call("name:z", BlockingSpecWork::NAP, arg: 1_i64).done?
+      gates.each(&.close)
+    end
+
+    it "blocks a key whose earlier call is stuck in a reserved helper" do
+      pool = new_pool(max: 3, reserved: 1)
+      gates = Array.new(2) { Gate.new }
+      pending = hold(pool, gates, 2)
+      stuck = Gate.new
+
+      assert pool.call("uid:0", BlockingSpecWork::GATE, arg: stuck.read_fd.to_i64, timeout: 60.milliseconds, local: true).result.timed_out?
+      assert pool.call("uid:0", BlockingSpecWork::NAP, arg: 1_i64, timeout: 60.milliseconds, local: true).result.key_blocked?
+
+      stuck.open
+      release(gates, pending)
+      assert drained?(pool)
+      assert_equal pool.started, pool.freed
+      (gates + [stuck]).each(&.close)
+    end
+
+    it "is not there in a pool made without any" do
+      pool = new_pool(max: 2)
+      gates = Array.new(2) { Gate.new }
+      pending = hold(pool, gates, 2)
+      assert pool.call("name:root", BlockingSpecWork::NAP, arg: 1_i64, timeout: 60.milliseconds, local: true).result.busy?
+      release(gates, pending)
+      assert drained?(pool)
+      gates.each(&.close)
+    end
+
+    it "is part of the process-wide pool" do
+      pool = AgeSh::Server::Blocking.pool
+      assert_equal AgeSh::Server::Blocking::MAX_HELPERS, pool.max_helpers
+      assert_equal AgeSh::Server::Blocking::RESERVED_HELPERS, pool.reserved
+      assert AgeSh::Server::Blocking::RESERVED_HELPERS > 0
+    end
+
+    it "lets a local account's passwd lookup through while strangers are refused" do
+      me = System::User.find_by(id: LibC.getuid.to_s).username
+      passwd = File.tempname("agesh-passwd")
+      File.write(passwd, "#{me}:x:#{LibC.getuid}:#{LibC.getgid}:::\n")
+      pool = new_pool(max: 3, timeout: 100.milliseconds, reserved: 1)
+      gates = Array.new(2) { Gate.new }
+      pending = hold(pool, gates, 2)
+      begin
+        accounts = AgeSh::Server::LocalAccounts::Passwd.new(passwd)
+        found = AgeSh::UserInfo.lookup(me, pool: pool, accounts: accounts) || raise "no passwd entry"
+        assert_equal me, found.username
+
+        assert_raises(AgeSh::Server::Blocking::Failure) do
+          AgeSh::UserInfo.lookup("agesh-no-such-user-#{Random.rand(1_000_000)}", pool: pool, accounts: accounts)
+        end
+      ensure
+        release(gates, pending)
+        File.delete?(passwd)
+      end
+      assert drained?(pool)
+      gates.each(&.close)
+    end
+  end
+
+  describe "the groups of a session while the name service hangs" do
+    it "falls back to the local group file for a local account whose call timed out" do
+      with_local_files do |passwd, groups|
+        pool = new_pool(timeout: 100.milliseconds)
+        buffer = IO::Memory.new
+        previous = AgeSh::Logger.io
+        AgeSh::Logger.io = buffer
+        begin
+          list = AgeSh::UserSession::GroupList.resolve_for_session(alice_info, pool: pool, work: BlockingSpecWork::HANG, accounts: passwd, groups: groups, log: AgeSh::Server::LogThrottle.new) || raise "no fallback"
+          assert_equal [1001_u32, 10_u32], list.to_a.map(&.to_u32)
+          assert_equal 1, pool.abandoned_slots
+        ensure
+          AgeSh::Logger.io = previous
+        end
+        assert_includes buffer.to_s, "local group file"
+        assert drained?(pool)
+      end
+    end
+
+    it "falls back when every general helper is busy, and never used a reserved one for it" do
+      with_local_files do |passwd, groups|
+        pool = new_pool(max: 3, timeout: 80.milliseconds, reserved: 1)
+        gates = Array.new(2) { Gate.new }
+        pending = hold(pool, gates, 2)
+        list = AgeSh::UserSession::GroupList.resolve_for_session(alice_info, pool: pool, accounts: passwd, groups: groups) || raise "no fallback"
+        assert_equal [1001_u32, 10_u32], list.to_a.map(&.to_u32)
+        assert_equal 2, pool.busy_slots
+        release(gates, pending)
+        assert drained?(pool)
+        gates.each(&.close)
+      end
+    end
+
+    it "does not fall back for an account that is not the local one, name, uid or gid" do
+      with_local_files do |passwd, groups|
+        pool = new_pool(timeout: 60.milliseconds)
+        [
+          AgeSh::UserInfo.new("alice", 1000_u32, 1002_u32, nil, nil),
+          AgeSh::UserInfo.new("alice", 1003_u32, 1001_u32, nil, nil),
+          AgeSh::UserInfo.new("Alice", 1000_u32, 1001_u32, nil, nil),
+          AgeSh::UserInfo.new("carol", 1004_u32, 1001_u32, nil, nil),
+        ].each do |other|
+          assert_nil AgeSh::UserSession::GroupList.resolve_for_session(other, pool: pool, work: BlockingSpecWork::HANG, accounts: passwd, groups: groups), other.username
+        end
+        assert drained?(pool)
+      end
+    end
+
+    it "refuses when /etc/group cannot be read" do
+      with_local_files do |passwd, _|
+        pool = new_pool(timeout: 60.milliseconds)
+        missing = AgeSh::Server::LocalAccounts::Groups.new("/nonexistent/agesh-group")
+        assert_nil AgeSh::UserSession::GroupList.resolve_for_session(alice_info, pool: pool, work: BlockingSpecWork::HANG, accounts: passwd, groups: missing)
+        assert drained?(pool)
+      end
+    end
+
+    it "refuses when the call finished with an error" do
+      with_local_files do |passwd, groups|
+        pool = new_pool
+        # NAP answers with status 7: getgrouplist saying it failed.
+        assert_nil AgeSh::UserSession::GroupList.resolve_for_session(alice_info, pool: pool, work: BlockingSpecWork::NAP, accounts: passwd, groups: groups)
+        assert drained?(pool)
+      end
+    end
+
+    it "does not fall back when the connection went away" do
+      with_local_files do |passwd, groups|
+        pool = new_pool
+        assert_nil AgeSh::UserSession::GroupList.resolve_for_session(alice_info, -> { true }, pool, BlockingSpecWork::HANG, passwd, groups)
+        assert drained?(pool)
+      end
+    end
+
+    it "does not fall back when the call answers" do
+      me = System::User.find_by(id: LibC.getuid.to_s)
+      info = AgeSh::UserInfo.lookup(me.username) || raise "no passwd entry"
+      with_local_files do |passwd, groups|
+        # Neither table names this account: an answer from the name service is used as is.
+        list = AgeSh::UserSession::GroupList.resolve_for_session(info, accounts: passwd, groups: groups) || raise "not resolved"
+        assert_includes list.to_a, info.gid
+      end
+    end
+
+    it "is never used by the access policy, which stays fail-closed" do
+      with_local_files do |passwd, groups|
+        pool = new_pool(timeout: 60.milliseconds)
+        # The session would get its groups here, the policy does not.
+        assert AgeSh::UserSession::GroupList.resolve_for_session(alice_info, pool: pool, work: BlockingSpecWork::HANG, accounts: passwd, groups: groups)
+        assert_nil AgeSh::Server::AccessPolicy.group_names(alice_info, pool: pool)
+        assert drained?(pool)
+
+        busy = new_pool(max: 1, timeout: 60.milliseconds)
+        gate = Gate.new
+        pending = hold(busy, [gate], 1)
+        assert_nil AgeSh::Server::AccessPolicy.group_names(alice_info, pool: busy)
+        refute_nil AgeSh::UserSession::GroupList.resolve_for_session(alice_info, pool: busy, accounts: passwd, groups: groups)
+        release([gate], pending)
+        assert drained?(busy)
+        gate.close
+      end
+    end
+
+    it "does not let a stuck getgrouplist block the key file read of the same account" do
+      pool = new_pool(timeout: 80.milliseconds)
+      assert_nil AgeSh::UserSession::GroupList.resolve(alice_info, pool: pool, work: BlockingSpecWork::HANG)
+      assert_equal 1, pool.abandoned_slots
+
+      # The key file of uid 1000 can still be read (it is not there, which is no refusal).
+      refute AgeSh::AuthorizedKeys.authorized?("/nonexistent/.age/authorized_keys", spec_identity.public_key, 1000_u32, pool: pool, local: true)
+      # A second getgrouplist for the account is the one that waits for the first.
+      again = pool.call("groups:1000", BlockingSpecWork::NAP, arg: 1_i64, timeout: 60.milliseconds)
+      assert again.result.key_blocked?
+      assert drained?(pool)
+    end
   end
 
   describe "the lookups" do
