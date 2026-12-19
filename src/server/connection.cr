@@ -647,6 +647,7 @@ module AgeSh
         connection : Connection,
         socket : TCPSocket,
         label : String,
+        started : Time::Instant,
         expires_at : Time::Instant
 
       @waiters = [] of Waiter
@@ -662,11 +663,23 @@ module AgeSh
         @mutex.synchronize { @waiters.size }
       end
 
-      # Starts watching `connection`: after `deadline` it is closed unless a
-      # session has started or `unwatch` has removed it.
-      def watch(connection : Connection, socket : TCPSocket, label : String) : Nil
-        expires_at = Time.instant + @deadline
-        @mutex.synchronize { @waiters << Waiter.new(connection, socket, label, expires_at) }
+      # Starts watching `connection`: after `deadline` (by default the one the
+      # watchdog was made with) it is closed unless a session has started or
+      # `unwatch` has removed it.
+      def watch(connection : Connection, socket : TCPSocket, label : String, deadline : Time::Span = @deadline) : Nil
+        now = Time.instant
+        @mutex.synchronize { @waiters << Waiter.new(connection, socket, label, now, now + deadline) }
+      end
+
+      # Moves the deadline of the connection on `socket` to `deadline` after it was
+      # first watched: the later phase of a connection gets its own limit.
+      def rearm(socket : TCPSocket, deadline : Time::Span) : Nil
+        @mutex.synchronize do
+          index = @waiters.index(&.socket.same?(socket))
+          return unless index
+          waiter = @waiters[index]
+          @waiters[index] = Waiter.new(waiter.connection, waiter.socket, waiter.label, waiter.started, waiter.started + deadline)
+        end
       end
 
       # Stops watching `connection`; call this whenever it stops, so a failed
@@ -696,7 +709,7 @@ module AgeSh
 
         expired.each do |waiter|
           next if waiter.connection.session_started?
-          Logger.warn("Closing connection from #{waiter.label}: no session within #{@deadline}")
+          Logger.warn("Closing connection from #{waiter.label}: no session within its deadline")
           waiter.socket.close rescue nil
         end
       end

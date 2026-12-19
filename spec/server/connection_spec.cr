@@ -140,4 +140,34 @@ describe AgeSh::Server::PreSessionWatchdog do
       refute server_socket.closed?
     end
   end
+
+  it "moves the deadline of a watched connection" do
+    with_watchdog_tcp_pair do |server_socket, _client_socket|
+      connection = AgeSh::Server::Connection.new(
+        server_socket, AgeSh::Server::Config.new, watchdog_host_key)
+      watchdog = AgeSh::Server::PreSessionWatchdog.new(1.millisecond, 1.millisecond)
+
+      watchdog.watch(connection, server_socket, "spec")
+      watchdog.rearm(server_socket, 1.minute)
+      sleep 5.milliseconds
+      watchdog.close_expired
+
+      assert_equal 1, watchdog.size
+      refute server_socket.closed?
+    end
+  end
+
+  it "takes a deadline per connection" do
+    with_watchdog_tcp_pair do |server_socket, _client_socket|
+      connection = AgeSh::Server::Connection.new(
+        server_socket, AgeSh::Server::Config.new, watchdog_host_key)
+      watchdog = AgeSh::Server::PreSessionWatchdog.new(1.minute, 1.millisecond)
+
+      watchdog.watch(connection, server_socket, "spec", 1.millisecond)
+      sleep 5.milliseconds
+      watchdog.close_expired
+
+      assert server_socket.closed?
+    end
+  end
 end

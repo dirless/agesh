@@ -190,7 +190,7 @@ describe "AgeSh::Server::Listener penalties" do
 
   it "penalizes a connection that times out without authenticating" do
     config = AgeSh::Server::Config.new(
-      penalize_loopback: true, protocol_timeout: 100.milliseconds,
+      penalize_loopback: true, preauth_timeout: 100.milliseconds,
       penalty_auth_failure: Time::Span.zero, penalty_timeout: 10.seconds)
     server, port = penalty_listener(config)
     begin

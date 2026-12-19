@@ -64,42 +64,48 @@ describe AgeSh::Server::PenaltyBox do
     box.penalize("a", 5.seconds).must_equal 5.seconds
   end
 
-  it "stays bounded: expired entries are evicted, otherwise a new source is not recorded" do
+  it "stays bounded: expired entries go first, then those ending soonest" do
     clock = FakeClock.new
     box = AgeSh::Server::PenaltyBox.new(1.minute, 10.seconds, 2, clock.proc)
     box.penalize("a", 5.seconds)
-    box.penalize("b", 5.seconds)
-    box.penalize("c", 5.seconds).must_be_nil
-    box.size.must_equal 2
-    box.penalized?("c").must_equal false
-    box.penalize("a", 5.seconds).wont_be_nil
-    clock.advance(20.seconds)
+    box.penalize("b", 20.seconds)
     box.penalize("c", 5.seconds).must_equal 5.seconds
+    box.size.must_equal 2
+    # "a" ended soonest, so it made room; "b" and the new offence are kept.
+    box.penalized?("a").must_equal false
+    box.penalized?("b").must_equal true
+    box.penalized?("c").must_equal true
+    clock.advance(40.seconds)
+    box.penalize("d", 5.seconds).must_equal 5.seconds
     box.size.must_equal 1
   end
-end
 
-describe AgeSh::Server::LogThrottle do
-  it "lets one line per key per interval through, counting the rest" do
+  it "evicts a full table in batches, not on every offence" do
     clock = FakeClock.new
-    throttle = AgeSh::Server::LogThrottle.new(60.seconds, 10, clock.proc)
-    throttle.line("k", "m").must_equal "m"
-    throttle.line("k", "m").must_be_nil
-    throttle.line("k", "m").must_be_nil
-    throttle.line("other", "o").must_equal "o"
-    clock.advance(61.seconds)
-    throttle.line("k", "m").must_equal "m (2 similar suppressed)"
+    box = AgeSh::Server::PenaltyBox.new(1.hour, 1.hour, 1600, clock.proc)
+    1600.times { |i| box.penalize("s#{i}", (i + 1).seconds) }
+    box.size.must_equal 1600
+
+    box.penalize("new", 5.seconds)
+    # A sixteenth went at once (100), so the next ones need no eviction.
+    box.size.must_equal 1501
+    box.penalized?("s0").must_equal false
+    box.penalized?("s99").must_equal false
+    box.penalized?("s100").must_equal true
+    99.times { |i| box.penalize("n#{i}", 5.seconds) }
+    box.size.must_equal 1600
+    box.penalized?("s100").must_equal true
   end
 
-  it "stays bounded" do
-    clock = FakeClock.new
-    throttle = AgeSh::Server::LogThrottle.new(60.seconds, 2, clock.proc)
-    throttle.admit("a").must_equal 0
-    throttle.admit("b").must_equal 0
-    throttle.admit("c").must_be_nil
-    throttle.size.must_equal 2
-    clock.advance(61.seconds)
-    throttle.admit("c").must_equal 0
-    throttle.size.must_equal 1
+  it "costs little per offence when the table is full" do
+    box = AgeSh::Server::PenaltyBox.new(1.hour, 1.hour, 65536)
+    65536.times { |i| box.penalize("s#{i}", 1.minute) }
+
+    elapsed = Time.measure { 65536.times { |i| box.penalize("t#{i}", 1.minute) } }
+
+    # Hundreds of full evictions' worth of scans would take minutes; amortized
+    # batches take a fraction of a second (generous bound for slow CI).
+    assert elapsed < 20.seconds, "65536 offences on a full table took #{elapsed}"
+    assert box.size <= 65536
   end
 end
