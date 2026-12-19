@@ -211,3 +211,121 @@ describe AgeSh::RecordReader do
     end
   end
 end
+
+# Reads one record from a sealed plaintext that the sender lays out itself, so
+# that a malformed padded record can be made. Returns the reader's result or
+# raises what it raises.
+private def read_raw(plaintext : Bytes)
+  sender, receiver = transport_pair
+  io = IO::Memory.new
+  AgeSh::Framer.write_frame(io, sender.send_prefaced(plaintext))
+  io.rewind
+  AgeSh::RecordReader.new(receiver, io).next(record_dst)
+end
+
+# A padded record's plaintext: [04][len][tag][payload][pad], `size` bytes.
+private def padded_plaintext(size : Int32, length : Int32, inner : UInt8, fill : UInt8 = 0_u8) : Bytes
+  plain = Bytes.new(size, 0_u8)
+  plain[0] = AgeSh::Constants::TAG_PADDED
+  IO::ByteFormat::BigEndian.encode(length.to_u16, plain[1, 2])
+  plain[3] = inner
+  plain[4, size - 4].fill(fill) if size > 4
+  plain
+end
+
+private def tag_data : UInt8
+  AgeSh::Constants::TAG_DATA
+end
+
+describe "Padded records" do
+  it "unwraps in the reader, so a caller sees the inner tag and payload" do
+    sender, receiver = transport_pair
+    io = IO::Memory.new
+    AgeSh::Framer.write_frame(io, sender.send_padded(tag_data, "hello".to_slice))
+    AgeSh::Framer.write_frame(io, sender.send_padded(AgeSh::Constants::TAG_EXIT_CODE, Bytes[7_u8]))
+    AgeSh::Framer.write_frame(io, sender.send_padded(AgeSh::Constants::TAG_CHAFF, Bytes.empty))
+    io.rewind
+    reader = AgeSh::RecordReader.new(receiver, io)
+
+    assert_equal({tag_data, "hello".to_slice}, reader.next(record_dst))
+    assert_equal({AgeSh::Constants::TAG_EXIT_CODE, Bytes[7_u8]}, reader.next(record_dst))
+    assert_equal({AgeSh::Constants::TAG_CHAFF, Bytes.empty}, reader.next(record_dst))
+    assert_nil reader.next(record_dst)
+  end
+
+  it "makes a 1 byte and a 20 byte payload the same size on the wire" do
+    sender, _ = transport_pair
+    one = sender.send_padded(tag_data, Bytes.new(1, 65_u8)).size
+    twenty = sender.send_padded(tag_data, Bytes.new(20, 65_u8)).size
+
+    assert_equal one, twenty
+    assert_equal AgeSh::Framer::FRAME_HEADER_SIZE + 128 + AgeSh::Transport::TAG_SIZE, one
+  end
+
+  it "picks the smallest bucket that holds the payload" do
+    sender, _ = transport_pair
+    {0 => 128, 124 => 128, 125 => 256, 252 => 256, 253 => 512, 1020 => 1024, 1021 => 2048, 4092 => 4096}.each do |size, bucket|
+      frame = sender.send_padded(tag_data, Bytes.new(size, 1_u8))
+      assert_equal AgeSh::Framer::FRAME_HEADER_SIZE + bucket + AgeSh::Transport::TAG_SIZE, frame.size, "payload of #{size}"
+    end
+  end
+
+  it "leaves a payload that fits no bucket in the plain form" do
+    sender, receiver = transport_pair
+    payload = Bytes.new(4093, 9_u8)
+    frame = sender.send_padded(tag_data, payload)
+
+    assert_equal AgeSh::Framer::FRAME_HEADER_SIZE + 1 + payload.size + AgeSh::Transport::TAG_SIZE, frame.size
+    tag, received = receiver.recv_record(frame[AgeSh::Framer::FRAME_HEADER_SIZE..].dup)
+    assert_equal tag_data, tag
+    assert_equal payload, received
+  end
+
+  it "refuses to wrap a padded record in a padded record when sending" do
+    sender, _ = transport_pair
+    assert_raises(AgeSh::Error) { sender.send_padded(AgeSh::Constants::TAG_PADDED, Bytes.empty) }
+  end
+
+  it "accepts a well-formed record laid out by hand" do
+    plain = padded_plaintext(128, 3, tag_data)
+    plain[4, 3].copy_from("abc".to_slice)
+    record = read_raw(plain) || raise "expected a record"
+    assert_equal "abc", String.new(record[1])
+  end
+
+  it "rejects a size that is not a bucket" do
+    [5, 100, 127, 129, 255, 300, 4095, 4097, 8192].each do |size|
+      assert_raises_message(AgeSh::Error, /not a bucket size/) { read_raw(padded_plaintext(size, 0, tag_data)) }
+    end
+  end
+
+  it "rejects a length that runs past the record" do
+    [125, 126, 1000, 0xFFFF].each do |length|
+      assert_raises_message(AgeSh::Error, /claims/) { read_raw(padded_plaintext(128, length, tag_data)) }
+    end
+    assert_raises_message(AgeSh::Error, /claims/) { read_raw(padded_plaintext(256, 253, tag_data)) }
+  end
+
+  it "rejects a padded record inside a padded record" do
+    assert_raises_message(AgeSh::Error, /inside a padded/) do
+      read_raw(padded_plaintext(128, 0, AgeSh::Constants::TAG_PADDED))
+    end
+  end
+
+  it "rejects padding that is not zero" do
+    assert_raises_message(AgeSh::Error, /padding/) { read_raw(padded_plaintext(128, 0, tag_data, 1_u8)) }
+  end
+
+  it "rejects chaff outside a padded record and chaff that carries data" do
+    assert_raises_message(AgeSh::Error, /outside a padded/) { read_raw(Bytes[AgeSh::Constants::TAG_CHAFF]) }
+    assert_raises_message(AgeSh::Error, /Chaff with a payload/) do
+      read_raw(padded_plaintext(128, 1, AgeSh::Constants::TAG_CHAFF))
+    end
+  end
+
+  it "rejects a padded record too short to hold its own header" do
+    [Bytes[AgeSh::Constants::TAG_PADDED], Bytes[AgeSh::Constants::TAG_PADDED, 0_u8, 0_u8]].each do |plain|
+      assert_raises_message(AgeSh::Error, /not a bucket size/) { read_raw(plain) }
+    end
+  end
+end

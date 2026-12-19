@@ -10,7 +10,10 @@ module AgeSh
 
     # Reads the next record into `dst`, which must hold a whole plaintext
     # record (tag byte included), and returns {tag, payload}. The payload is a
-    # slice of `dst` and stays valid until the next call.
+    # slice of `dst` and stays valid until the next call. A padded record is
+    # unwrapped here, so a caller sees the inner tag and payload and never
+    # TAG_PADDED. TAG_CHAFF is handed on (with an empty payload) because it is
+    # still a sign of life; the caller ignores it.
     #
     # Returns nil only for a clean EOF: the stream ends before any byte of a
     # new frame header arrives. A partially read header, a partially read
@@ -39,7 +42,34 @@ module AgeSh
       record_size = Framer.read_upto(@io, record)
       raise Error.new("Truncated frame: #{record_size} of #{size} bytes") if record_size < size
 
-      @transport.recv_record(record, dst)
+      tag, payload = @transport.recv_record(record, dst)
+      case tag
+      when Constants::TAG_PADDED
+        unwrap(payload)
+      when Constants::TAG_CHAFF
+        # Chaff is only ever sent inside a padded record.
+        raise Error.new("Chaff outside a padded record")
+      else
+        {tag, payload}
+      end
+    end
+
+    # `body` is a padded record's plaintext after its tag byte. Every check is
+    # on lengths already known, so a hostile record raises `Error` and cannot
+    # read out of bounds. The session ends on any of them.
+    private def unwrap(body : Bytes) : {UInt8, Bytes}
+      total = body.size + 1
+      raise Error.new("Padded record of #{total} bytes is not a bucket size") unless Constants::PAD_BUCKETS.includes?(total)
+      length = IO::ByteFormat::BigEndian.decode(UInt16, body[0, 2]).to_i
+      if length > body.size - (Constants::PADDED_HEADER_SIZE - 1)
+        raise Error.new("Padded record claims #{length} payload bytes in #{total}")
+      end
+      inner = body[2]
+      raise Error.new("Padded record inside a padded record") if inner == Constants::TAG_PADDED
+      raise Error.new("Chaff with a payload") if inner == Constants::TAG_CHAFF && length != 0
+      start = Constants::PADDED_HEADER_SIZE - 1
+      raise Error.new("Padded record has non-zero padding") unless body[start + length, body.size - start - length].all?(&.zero?)
+      {inner, body[start, length]}
     end
   end
 end

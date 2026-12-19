@@ -8,6 +8,10 @@ private record FakeServer,
   def send(tag : UInt8, payload : Bytes) : Nil
     AgeSh::Framer.write_frame(socket, transport.send_frame(tag, payload))
   end
+
+  def send_padded(tag : UInt8, payload : Bytes) : Nil
+    AgeSh::Framer.write_frame(socket, transport.send_padded(tag, payload))
+  end
 end
 
 # Runs the client proxy against a scripted server. `input` is what local stdin
@@ -54,6 +58,56 @@ describe AgeSh::Client::SessionProxy do
     assert_equal 3, result.status
     assert_nil result.error
     assert_equal "bye\n", output
+  end
+
+  it "unwraps padded records and drops chaff" do
+    result, output = run_proxy(nil) do |server|
+      server.send_padded(AgeSh::Constants::TAG_CHAFF, Bytes.empty)
+      server.send_padded(AgeSh::Constants::TAG_DATA, "padded ".to_slice)
+      server.send_padded(AgeSh::Constants::TAG_CHAFF, Bytes.empty)
+      server.send_padded(AgeSh::Constants::TAG_DATA, "output".to_slice)
+      server.send_padded(AgeSh::Constants::TAG_EXIT_CODE, Bytes[7])
+    end
+
+    assert_equal 7, result.status
+    assert_nil result.error
+    assert_equal "padded output", output
+  end
+
+  it "ends the session with an error on a malformed padded record" do
+    result, output = run_proxy(nil) do |server|
+      plain = Bytes.new(128, 0_u8)
+      plain[0] = AgeSh::Constants::TAG_PADDED
+      plain[2] = 200_u8 # longer than the record
+      AgeSh::Framer.write_frame(server.socket, server.transport.send_prefaced(plain))
+    end
+
+    assert_nil result.status
+    refute_nil result.error
+    assert_equal "", output
+  end
+
+  it "sends its input and the end of the session as padded records" do
+    seen = Channel(Array({UInt8, UInt8, String})).new(1)
+    result, _ = run_proxy("hi\n") do |server|
+      records = [] of {UInt8, UInt8, String}
+      loop do
+        frame = AgeSh::Framer.read_message(server.socket)
+        raw_tag, body = server.transport.recv_record(frame)
+        # Unwrap by hand: [len][inner tag][payload][zeros]
+        inner = body[2]
+        length = IO::ByteFormat::BigEndian.decode(UInt16, body[0, 2]).to_i
+        records << {raw_tag, inner, String.new(body[3, length])}
+        break if inner == AgeSh::Constants::TAG_SESSION_END
+      end
+      seen.send(records)
+      server.send_padded(AgeSh::Constants::TAG_EXIT_CODE, Bytes[0])
+    end
+
+    assert_equal 0, result.status
+    records = seen.receive
+    padded = AgeSh::Constants::TAG_PADDED
+    assert_equal [{padded, AgeSh::Constants::TAG_DATA, "hi\n"}, {padded, AgeSh::Constants::TAG_SESSION_END, ""}], records
   end
 
   it "has no status when the stream is cut between records" do

@@ -17,6 +17,13 @@ module AgeSh
         end
       end
 
+      # A record of a PTY session: padded to a bucket size when it fits.
+      def send_padded(tag : UInt8, payload : Bytes) : Nil
+        @write_mutex.synchronize do
+          Framer.write_frame(@socket, @transport.send_padded(tag, payload))
+        end
+      end
+
       # The bulk path: `framed[0]` is already the tag and `framed[1, ..]` the
       # payload, so the transport can seal it without copying it first.
       def send_prefaced(framed : Bytes) : Nil
