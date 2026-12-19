@@ -232,11 +232,8 @@ module AgeSh
     # Public so specs can exercise argument parsing without spawning rsync.
     def self.parse_direct_args(args : Array(String)) : DirectOptions
       args = split_long_values(args)
-      username = ENV["USER"]? || begin
-        STDERR.puts "Error: cannot determine username (USER not set); specify user@host explicitly"
-        LibC.exit(1)
-      end
-      options = DirectOptions.new(username, Constants::DEFAULT_PORT,
+      # Only missed when neither -l nor the destination names a user.
+      options = DirectOptions.new(ENV["USER"]? || "", Constants::DEFAULT_PORT,
         File.expand_path(Constants::DEFAULT_IDENTITY_FILE, home: true))
 
       i = 0
@@ -314,6 +311,10 @@ module AgeSh
       unless destination
         STDERR.puts "Error: destination must be in [user@]host:path format"
         STDERR.puts "Usage: age-cp [options] source [user@]host:dest"
+        LibC.exit(1)
+      end
+      if destination.username.empty?
+        STDERR.puts "Error: cannot determine username (USER not set); specify user@host explicitly"
         LibC.exit(1)
       end
       {destination.username, destination.host, expand_destination_tilde(destination.remote_path)}

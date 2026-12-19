@@ -275,4 +275,16 @@ describe "age-cp strict host keys" do
     refute_nil invocation
     assert_equal ["--port", "2222", "host"], invocation.try(&.flags)
   end
+
+  it "does not need USER when the command line names the remote user" do
+    previous = ENV["USER"]?
+    ENV.delete("USER")
+    begin
+      assert_equal "bob", AgeSh::CopyCLI.parse_direct_args(["-l", "bob", "a", "host:b"]).username
+      destination = AgeSh::CopyCLI.split_direct_destination("", "alice@host:b")
+      assert_equal "alice", destination.try(&.username)
+    ensure
+      ENV["USER"] = previous if previous
+    end
+  end
 end

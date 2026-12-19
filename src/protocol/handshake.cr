@@ -46,8 +46,17 @@ module AgeSh
     def self.client(io : IO, expected_host_pub : Bytes?) : ClientResult
       Framer.write_message(io, Messages.write_version)
 
-      version = Messages.read_version(Framer.read_message(io, Messages::VERSION_SIZE))
-      raise Error.new("Unsupported server version: #{version}") unless version == Constants::PROTOCOL_VERSION
+      answer = begin
+        Framer.read_message(io, Messages::VERSION_SIZE)
+      rescue ex : Error
+        # Releases up to 0.7.0 hang up on a version they do not speak.
+        raise Error.new("No answer to the version exchange (#{ex.message}): the server may speak another protocol version " \
+                        "than #{Constants::PROTOCOL_VERSION}, or be refusing connections from this address")
+      end
+      version = Messages.read_version(answer)
+      unless version == Constants::PROTOCOL_VERSION
+        raise Error.new("Unsupported server version: #{version} (this client speaks #{Constants::PROTOCOL_VERSION}; both ends need the same release)")
+      end
 
       ss_e, ek, nonce, ct, host_pub, host_key_known = client_exchange(io, expected_host_pub)
 
@@ -117,8 +126,10 @@ module AgeSh
     # challenge.
     def self.server(io : IO, host_key : Server::HostKey::Key) : ServerResult
       version = Messages.read_version(Framer.read_message(io, Messages::VERSION_SIZE))
-      raise Error.new("Unsupported client version: #{version}") unless version == Constants::PROTOCOL_VERSION
+      # Answered before it is refused, so that the client can tell its user which
+      # version it met instead of reporting a connection that just closed.
       Framer.write_message(io, Messages.write_version)
+      raise Error.new("Unsupported client version: #{version}") unless version == Constants::PROTOCOL_VERSION
 
       ek, nonce = Messages.read_key_exchange(Framer.read_message(io, Messages::KEY_EXCHANGE_SIZE))
 

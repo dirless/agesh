@@ -223,7 +223,13 @@ describe AgeSh::Handshake do
     end
   end
 
-  it "refuses a client that announces another version, without answering" do
+  it "says what a server that hangs up at the version exchange may mean" do
+    io = DuplexIO.new(IO::Memory.new, IO::Memory.new)
+    error = assert_raises(AgeSh::Error) { HS.client(io, nil) }
+    assert_includes error.message.to_s, "may speak another protocol version"
+  end
+
+  it "refuses a client that announces another version, after naming its own and nothing else" do
     [8_u8, 9_u8].each do |other|
       greeting = wire_message(AgeSh::Messages.write_version(other))
       output = IO::Memory.new
@@ -231,7 +237,7 @@ describe AgeSh::Handshake do
 
       error = assert_raises(AgeSh::Error) { HS.server(io, spec_host_key) }
       assert_includes error.message.to_s, "Unsupported client version"
-      assert_equal 0, output.size
+      assert_equal wire_message(AgeSh::Messages.write_version), output.to_slice
     end
   end
 

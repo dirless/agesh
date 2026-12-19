@@ -15,7 +15,8 @@ module AgeSh
         identity = File.expand_path(Constants::DEFAULT_IDENTITY_FILE, home: true)
         known_hosts = KnownHosts.default_path
         strict = Connect.strict_from_env?
-        username = ENV["USER"]? || raise UsageError.new("cannot determine username (USER not set); specify user@host explicitly")
+        # Only missed when the host argument does not name a user either.
+        username = ENV["USER"]? || ""
 
         options, positionals = ::AgeSh::Args.split_end_of_options(args)
 
@@ -48,6 +49,7 @@ module AgeSh
         end
 
         raise UsageError.new("no host specified") if host.empty?
+        raise UsageError.new("cannot determine username (USER not set); specify user@host explicitly") if username.empty?
 
         Config.new(host, port, username, identity, known_hosts, strict)
       end
