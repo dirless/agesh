@@ -8,13 +8,17 @@ shards:
     git: https://github.com/crystal-ameba/ameba.git
     version: 1.7.0+git.commit.9a19f5f98abdf792a5a0ef6ca5c5d89459740e2f
 
+  beryl:
+    git: https://github.com/amberframework/beryl.git
+    version: 0.2.14+git.commit.eb0a5eb6a8451dc29e582e73df839934a12eb53c
+
   minitest:
     git: https://github.com/weirdbricks/minitest.cr.git
     version: 1.8.2+git.commit.07ca8dab675476c7ee5a274d684faa8e7954f434
 
   openrsync-crystal-core:
     git: https://github.com/weirdbricks/openrsync-crystal-core.git
-    version: 0.7.4+git.commit.7be4849ba23b382ed0adb8122cf0dc0053efd0ae
+    version: 0.7.4+git.commit.0ccfcf64471c9c88503d095f2a563f89797027d9
 
   toml:
     git: https://github.com/crystal-community/toml.cr.git
