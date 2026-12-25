@@ -93,7 +93,8 @@ build-static-with-docker:
     -v "$PWD":/src \
     -w /src \
     "$crystal_image" \
-    sh -ec 'shards install --without-development --frozen
+    sh -ec 'apk add --no-cache zstd-static
+            shards install --without-development --frozen
             for target in server:agesh-server client:agesh copy_main:age-cp; do
               out="{{bin_dir}}/${target#*:}"
               crystal build "src/cli/${target%:*}.cr" -o "$out" --release --no-debug --static

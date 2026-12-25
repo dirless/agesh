@@ -34,3 +34,19 @@ agesh protects against an attacker who can observe and modify the network. It
 does not protect against one who already controls the client or server host,
 the user's shell, or `~/.age/authorized_keys`. See [PROTOCOL.md](PROTOCOL.md)
 for the design and its known limitations.
+
+### File copy
+
+`age-cp` parses the peer's rsync protocol with the `openrsync-crystal-core`
+library, on both ends of a direct copy. The peer is an authenticated agesh
+session, but the copy still trusts its bytes as little as the protocol allows:
+
+- Names and link targets are capped at 4096 bytes, and a received name is
+  checked against the destination before anything is created below it.
+- The library refuses a read longer than its allocation ceiling (`max_alloc`,
+  1 GiB by default) before allocating. That ceiling is high for a session that
+  one peer can drive, so a lower limit is a candidate for a later change.
+- Symbolic links are written as sent unless `--safe-links` is given, the same
+  as stock rsync. A link that points outside the destination can be created, and
+  a name below it is never written through it. Pass `--safe-links` when the
+  source is not trusted: it drops a link whose target could leave the tree.
