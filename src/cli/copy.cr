@@ -146,7 +146,6 @@ module AgeSh
                          ident : Client::Identity, strict : Bool,
                          command : Array(String)) : {TCPSocket, Transport::Session}
       socket = TCPSocket.new(host, port, connect_timeout: CONNECT_TIMEOUT)
-      ready = false
       begin
         socket.tcp_nodelay = true
         socket.read_timeout = PROTOCOL_TIMEOUT
@@ -169,10 +168,10 @@ module AgeSh
         end
 
         socket.read_timeout = nil
-        ready = true
         {socket, transport}
-      ensure
-        socket.close unless ready
+      rescue ex
+        socket.close rescue nil
+        raise ex
       end
     end
 

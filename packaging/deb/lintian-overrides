@@ -5,6 +5,10 @@ agesh: shared-library-lacks-prerequisites [usr/bin/agesh]
 agesh: shared-library-lacks-prerequisites [usr/bin/age-cp]
 agesh: shared-library-lacks-prerequisites [usr/sbin/agesh-server]
 
+# age-cp compresses with zlib when the rsync at the other end asks for it, and it
+# is linked in like everything else, for the reason above.
+agesh: embedded-library zlib [usr/bin/age-cp]
+
 # The tools have no manual pages; usage is in --help and the README.
 agesh: no-manual-page [usr/bin/agesh]
 agesh: no-manual-page [usr/bin/age-cp]
