@@ -1,5 +1,8 @@
 require "../agesh"
 require "socket"
+require "./copy_stream"
+require "./copy_server"
+require "./copy_direct"
 
 module AgeSh
   module CopyCLI
@@ -20,6 +23,9 @@ module AgeSh
 
     def self.run(args : Array(String)) : Nil
       Dumpable.disable || Logger.warn("could not make the process non-dumpable")
+      # The far end of a direct copy. Checked before anything else, so no other
+      # form of the command line can start with this word.
+      CopyServer.serve(args[1..]) if server_mode?(args)
       # Only treat -v/-h as age-cp's own flags when they lead the command line.
       # Mid-command they belong to the wrapped rsync (e.g. -h = human-readable,
       # -v = verbose) and must be forwarded, not intercepted.
@@ -53,7 +59,7 @@ module AgeSh
         if invocation = tunnel_invocation(head, remote)
           run_tunnel(invocation.flags, invocation.command)
         else
-          run_direct(head, debug)
+          run_direct(head)
         end
       rescue ex : UsageError
         STDERR.puts "Error: #{ex.message}"
@@ -109,8 +115,38 @@ module AgeSh
 
       socket : TCPSocket? = nil
       begin
-        # Connect
-        socket = TCPSocket.new(host, port, connect_timeout: CONNECT_TIMEOUT)
+        socket, transport = open_tunnel(host, port, username, ident, strict, command)
+
+        # Phase 4: Proxy stdin/stdout (no terminal raw mode)
+        exit_code = tunnel_proxy(transport, socket)
+
+        LibC.exit(exit_code)
+      rescue ex : IO::TimeoutError
+        STDERR.puts "Error: connection to #{host}:#{port} timed out (#{ex.message})"
+        LibC.exit(1)
+      rescue ex : AgeSh::Error
+        STDERR.puts "Error: #{ex.message}"
+        LibC.exit(1)
+      rescue ex : Socket::Error
+        STDERR.puts "Error: #{ex.message}"
+        LibC.exit(1)
+      ensure
+        socket.try(&.close) rescue nil
+      end
+    end
+
+    # Connects, runs the handshake and authentication, and starts `command` on
+    # the far end. Returns the socket and the transport the data stream runs
+    # over, with the socket's read deadline cleared. Shared by tunnel mode and
+    # direct mode, so both have the same host key pinning, strictness and the
+    # same absolute deadline on the pre-session exchange. The socket is closed
+    # when this raises.
+    def self.open_tunnel(host : String, port : Int32, username : String,
+                         ident : Client::Identity, strict : Bool,
+                         command : Array(String)) : {TCPSocket, Transport::Session}
+      socket = TCPSocket.new(host, port, connect_timeout: CONNECT_TIMEOUT)
+      ready = false
+      begin
         socket.tcp_nodelay = true
         socket.read_timeout = PROTOCOL_TIMEOUT
 
@@ -131,161 +167,32 @@ module AgeSh
           session
         end
 
-        # Phase 4: Proxy stdin/stdout (no terminal raw mode)
         socket.read_timeout = nil
-        exit_code = tunnel_proxy(transport, socket)
-
-        LibC.exit(exit_code)
-      rescue ex : IO::TimeoutError
-        STDERR.puts "Error: connection to #{host}:#{port} timed out (#{ex.message})"
-        LibC.exit(1)
-      rescue ex : AgeSh::Error
-        STDERR.puts "Error: #{ex.message}"
-        LibC.exit(1)
-      rescue ex : Socket::Error
-        STDERR.puts "Error: #{ex.message}"
-        LibC.exit(1)
+        ready = true
+        {socket, transport}
       ensure
-        socket.try(&.close) rescue nil
+        socket.close unless ready
       end
     end
 
-    # Direct mode: check rsync, exec rsync with age-cp as --rsh.
-    private def self.run_direct(args : Array(String), debug : Bool) : Nil
+    # Direct mode: a copy in either direction, run by the rsync core in this
+    # process (see copy_direct.cr). Refused operands and options exit through
+    # the usage error in `run`.
+    private def self.run_direct(args : Array(String)) : Nil
       options = parse_direct_args(args)
-      validate_direct_operands(options.positional)
-
-      source = options.positional[0]
-      username, host, remote_path = parse_direct_destination(options.username, options.positional[1])
-      rsync_flags = direct_rsync_flags(options.rsync_flags, options.progress?)
-
-      # Check rsync is available locally
-      unless ExecSession.command_exists?("rsync")
-        STDERR.puts "Error: rsync is not installed. Install it with your package manager."
-        LibC.exit(1)
-      end
-
-      # Resolve age-cp's own path for the --rsh argument
-      age_cp_path = Process.executable_path || "age-cp"
-
-      # Build rsync command. Any pass-through flags (e.g. --progress) go before
-      # the --rsh argument and the file operands.
-      #
-      # --protect-args: the remote command runs without a shell, which is why the
-      # remote path reaches rsync as one argument. Without it rsync shell-escapes
-      # that path, and the backslashes it adds arrive literally: "/tmp/a b;c"
-      # would create or overwrite "/tmp/a\ b\;c" instead of the file asked for.
-      rsh_words = [age_cp_path, "-l", username, "-p", options.port.to_s, "-i", options.identity]
-      rsh_words << "--debug" if debug
-      rsh_words << "--strict-host-keys" if options.strict?
-      rsync_argv = ["rsync", "-az", "--protect-args"]
-      rsync_argv.concat(rsync_flags)
-      rsync_argv << "--rsh=#{rsh_words.map { |word| rsh_quote(word) }.join(' ')}"
-      # A user name or a source that starts with "-" must stay an operand.
-      rsync_argv << "--"
-      rsync_argv << source
-      rsync_argv << "#{username}@#{formatted_host(host)}:#{remote_path}"
-
-      # Hand off to rsync
-      c_argv = rsync_argv.map(&.to_unsafe)
-      c_argv << Pointer(UInt8).null
-      LibC.execvp("rsync", c_argv.to_unsafe)
-      # If execvp fails
-      STDERR.puts "Error: failed to exec rsync"
-      LibC.exit(127)
+      plan = direct_plan(options)
+      status = run_direct_copy(options, plan)
+      STDOUT.flush
+      LibC.exit(status)
     end
 
-    # Quotes one word of the --rsh value. rsync splits that value into words
-    # itself, not with a shell, so a path containing a space has to be quoted or
-    # it arrives at rsync as two words. Inside quotes rsync reads a doubled
-    # quote as one literal quote and gives backslashes no special meaning.
+    # Quotes one word of an --rsh value, for an rsync command line that a user
+    # writes. rsync splits that value into words itself, not with a shell, so a
+    # path containing a space has to be quoted or it arrives as two words. Inside
+    # quotes rsync reads a doubled quote as one literal quote and gives
+    # backslashes no special meaning.
     def self.rsh_quote(word : String) : String
       "'#{word.gsub('\'', "''")}'"
-    end
-
-    # Puts an IPv6 literal back in brackets so it is unambiguous in the
-    # "host:path" spec rsync receives.
-    private def self.formatted_host(host : String) : String
-      host.includes?(':') ? "[#{host}]" : host
-    end
-
-    # Arguments for direct mode. Flags age-cp does not recognize are passed
-    # straight through to rsync, so e.g. `-P`, `--progress`, or
-    # `--bwlimit=1M` work as expected.
-    private class DirectOptions
-      property username : String
-      property port : Int32
-      property identity : String
-      property? progress : Bool
-      property? strict : Bool
-      getter positional : Array(String)
-      getter rsync_flags : Array(String)
-
-      def initialize(@username, @port, @identity)
-        @progress = false
-        @strict = false
-        @positional = [] of String
-        @rsync_flags = [] of String
-      end
-    end
-
-    # Public so specs can exercise argument parsing without spawning rsync.
-    def self.parse_direct_args(args : Array(String)) : DirectOptions
-      args = split_long_values(args)
-      # Only missed when neither -l nor the destination names a user.
-      options = DirectOptions.new(ENV["USER"]? || "", Constants::DEFAULT_PORT,
-        File.expand_path(Constants::DEFAULT_IDENTITY_FILE, home: true))
-
-      i = 0
-      while i < args.size
-        i = consume_direct_arg(args, i, options)
-        i += 1
-      end
-      options
-    end
-
-    private def self.consume_direct_arg(args : Array(String), index : Int32, options : DirectOptions) : Int32
-      arg = args[index]
-      case arg
-      when "-l", "--login"
-        index += 1
-        options.username = Args.require_value(arg, args[index]?)
-      when "-p", "--port"
-        index += 1
-        options.port = Args.require_port(arg, args[index]?)
-      when "-i", "--identity"
-        index += 1
-        options.identity = Args.require_value(arg, args[index]?)
-      when "--strict-host-keys"
-        options.strict = true
-      when "--progress"
-        # age-cp convenience: a single overall, human-readable progress bar
-        # (expands to rsync's --info=progress2 -h) so you don't have to know
-        # rsync's native switches.
-        options.progress = true
-      else
-        if arg.starts_with?('-')
-          options.rsync_flags << arg
-        else
-          options.positional << arg
-        end
-      end
-      index
-    end
-
-    # Require exactly one source and one destination. Refusing extra operands
-    # catches typos (e.g. a stray valid filename) instead of silently copying
-    # something the user didn't intend.
-    private def self.validate_direct_operands(positional : Array(String)) : Nil
-      if positional.size < 2
-        STDERR.puts "Error: source and destination required"
-        STDERR.puts "Usage: age-cp [options] source [user@]host:dest"
-        LibC.exit(1)
-      elsif positional.size > 2
-        STDERR.puts "Error: too many arguments (#{positional.size}); expected one source and one destination"
-        STDERR.puts "Usage: age-cp [options] source [user@]host:dest"
-        LibC.exit(1)
-      end
     end
 
     # A destination split into its parts, before the '~' notes.
@@ -293,8 +200,12 @@ module AgeSh
 
     # Splits "[user@]host:path" without exiting, so the rules can be tested:
     # nil when the spec has no host:path split at all. The '~' expansion and the
-    # usage error stay in the caller.
+    # usage error stay in the caller. A colon after a slash is part of a local
+    # path ("/tmp/a:b" is local), as rsync reads it.
     def self.split_direct_destination(username : String, dest_spec : String) : DirectDestination?
+      colon = dest_spec.index(':')
+      return if colon && dest_spec[0...colon].includes?('/')
+
       split = Address.split(dest_spec)
       remainder = split.remainder
       return unless remainder
@@ -303,25 +214,10 @@ module AgeSh
       DirectDestination.new(split.username || username, host, remainder)
     end
 
-    # Split "[user@]host:path" and expand a leading '~' the way a remote shell
-    # would have. There is no remote shell here, but the server chdirs to the
-    # user's home before exec, so a relative path lands there.
-    private def self.parse_direct_destination(username : String, dest_spec : String) : {String, String, String}
-      destination = split_direct_destination(username, dest_spec)
-      unless destination
-        STDERR.puts "Error: destination must be in [user@]host:path format"
-        STDERR.puts "Usage: age-cp [options] source [user@]host:dest"
-        LibC.exit(1)
-      end
-      if destination.username.empty?
-        STDERR.puts "Error: cannot determine username (USER not set); specify user@host explicitly"
-        LibC.exit(1)
-      end
-      {destination.username, destination.host, expand_destination_tilde(destination.remote_path)}
-    end
-
-    # '~user' can't be resolved without the remote passwd, so warn instead.
-    private def self.expand_destination_tilde(remote_path : String) : String
+    # '~user' can't be resolved without the remote passwd, so warn instead. The
+    # same rule applies to a destination and to a pulled source: the server
+    # chdirs to the user's home before it runs, so a relative path lands there.
+    def self.expand_destination_tilde(remote_path : String) : String
       if remote_path == "~"
         STDERR.puts "Note: '~' isn't expanded by a remote shell; targeting the home directory."
         "."
@@ -335,11 +231,6 @@ module AgeSh
       else
         remote_path
       end
-    end
-
-    private def self.direct_rsync_flags(rsync_flags : Array(String), progress : Bool) : Array(String)
-      return rsync_flags unless progress
-      rsync_flags + ["--info=progress2", "-h"]
     end
 
     # Proxy stdin/stdout through the encrypted channel.
@@ -507,13 +398,13 @@ module AgeSh
       {options.host, options.port, options.user, options.identity}
     end
 
-    # Writes age-cp's own "--port=22" as "--port 22". Left alone it would be one
-    # unknown word, which direct mode hands to rsync, and the copy would go to
-    # the default port or use the default identity.
-    private def self.split_long_values(args : Array(String)) : Array(String)
+    # Writes an option's "--port=22" as "--port 22", for the options in `names`.
+    # Left alone it would be one word that the parser does not know, and the
+    # copy would go to the default port or use the default identity.
+    private def self.split_long_values(args : Array(String), names : Enumerable(String) = VALUE_OPTIONS) : Array(String)
       args.flat_map do |arg|
         name, separator, value = arg.partition('=')
-        own = !separator.empty? && name.starts_with?("--") && VALUE_OPTIONS.includes?(name)
+        own = !separator.empty? && name.starts_with?("--") && names.includes?(name)
         own ? [name, value] : [arg]
       end
     end
@@ -610,47 +501,57 @@ module AgeSh
 
     private def self.print_help(io : IO) : Nil
       io.puts <<-HELP
-        age-cp - AGE-encrypted file copy (rsync over agesh)
+        age-cp - AGE-encrypted file copy (the rsync protocol over agesh)
 
         Usage:
-          age-cp source user@host:dest          Direct mode (wraps rsync)
-          age-cp [options] user@host -- command  Tunnel mode (--rsh for rsync)
+          age-cp [options] source [user@]host:dest   Push a local source
+          age-cp [options] [user@]host:source dest   Pull a remote source
+          age-cp [options] user@host -- command      Tunnel: run command on the far end
 
-        Tunnel mode is used internally by rsync via --rsh.
-        Direct mode checks rsync is available on both sides.
+        Direct copies run the rsync core in this process, so neither end needs
+        rsync. The far end runs `age-cp --rsync-server`. A host that has only the
+        stock rsync can be used with --rsync-path=rsync.
 
-        Options:
+        Connection options:
           -l, --login USER   Remote username (default: $USER)
           -p, --port PORT    Server port (default: #{Constants::DEFAULT_PORT})
           -i, --identity FILE
                              Post-quantum identity file (default: ~/.age/identity)
-          --progress         Show a transfer progress bar
           --strict-host-keys Refuse a server whose host key is not pinned yet
                              (also AGESH_STRICT_HOST_KEYS=1)
+          --rsync-path=PROGRAM
+                             Run PROGRAM --server on the far end instead of
+                             age-cp (for example --rsync-path=rsync)
           --debug            Verbose connection logging
           -v, --version      Show version
           -h, --help         Show this help
 
-        Any other flags are passed straight through to rsync (e.g. -P,
-        --bwlimit=1M). Note: -v/-h are age-cp's own only as the first argument;
-        elsewhere they go to rsync (verbose / human-readable).
+        Transfer options (as in rsync; -l, -p and -i are age-cp's own):
+          -a, --archive      -rlptgoD: recursive, links, perms, times, group,
+                             owner, devices and specials
+          -r, --recursive    --links, --perms, -t/--times, -g/--group,
+          -o/--owner, -D     --devices and --specials, one by one
+          -z, --compress     -c, --checksum     -u, --update
+          -n, --dry-run      --delete           --bwlimit=RATE (KiB/s)
+          -P                 --partial and --progress
+          --partial          --progress         -h, --human-readable
+          -v, --verbose      list the names transferred (repeat for more)
+          --exclude=PATTERN  --include=PATTERN  --safe-links
+
+        Any other option is refused by name rather than ignored.
 
         Remote paths:
-          Commands run without a remote shell, so '~' is NOT expanded. Direct
-          mode rewrites a leading '~/' to a home-relative path automatically;
-          for the --rsh form, use an absolute path or one relative to the home
-          directory (e.g. host:dir instead of host:~/dir). Direct mode always
-          passes --protect-args (-s) so a space or ';' in a path stays part of
-          the path; pass -s too when you drive rsync through an age-cp tunnel.
+          No shell runs on the far end, so '~' is not expanded there. A leading
+          '~/' is resolved relative to the home directory; '~user' is not.
 
         Examples:
-          age-cp ./src user@host:/tmp/dest
-          age-cp ./src user@host:dir          # lands in the home directory
+          age-cp -a ./src user@host:/tmp/dest
+          age-cp -z -P user@host:/var/log/app.log ./logs/
+          age-cp --progress ./big.iso user@host:dir
+          age-cp --rsync-path=rsync -a ./src user@host:dir   # a host with stock rsync
 
-          # Drive rsync yourself (verbose/progress, custom flags):
-          rsync -avzs --progress \\
-            --rsh="age-cp -l user -p #{Constants::DEFAULT_PORT} -i /path/to/identity" \\
-            ./src user@host:dir
+        Tunnel mode, for stock rsync (which needs rsync on the far end):
+          rsync -avz --rsh="age-cp -l user -p 2202 -i /path/to/identity" ./src user@host:dir
         HELP
     end
   end
