@@ -23,7 +23,7 @@ crystal spec spec/protocol/handshake_spec.cr
 # Debug build (faster compile, includes debug info)
 crystal build src/cli/server.cr -o bin/agesh-server
 crystal build src/cli/client.cr -o bin/agesh
-crystal build src/cli/copy_main.cr -o bin/age-cp
+crystal build src/cli/copy_main.cr -o bin/age-cp  # links libzstd (openrsync-crystal-core)
 ```
 
 ## Architecture
@@ -56,7 +56,7 @@ On the data channel:
 
 **A wire change needs a new protocol version.** Bump `PROTOCOL_VERSION` and the `age-terminal.org/vN/` labels in `src/util/constants.cr` together, and update README.md, PROTOCOL.md and SECURITY.md.
 
-**No shelling out.** The codebase never uses `system()`, backticks, or `Process.run`. The server uses `LibC.execve` directly.
+**No shelling out.** `src/` never uses `system()`, backticks, or `Process.run`. Specs may start the stock rsync, and `crystal build`, through `Process`. The server uses `LibC.execve` directly.
 
 ### Module responsibilities
 
@@ -100,6 +100,9 @@ On the data channel:
 | `Client::KnownHosts` | Pinned full server public keys (`~/.age/known_hosts`, `AGESH_KNOWN_HOSTS` override), 0600 and permission checks. |
 | `Client::Failure` / `Client::Writer` | First-failure hand-off between proxy fibers; serialised writes. |
 | `Client::SessionProxy` | The data channel of a shell session on the client: stdin, stdout and the exit status. |
+| `CopyCLI` (`src/cli/copy_direct.cr`) | Direct copies: parses the rsync switches into the core's options, plans the direction, and runs the `openrsync-crystal-core` Sender or Receiver in this process over `SessionStream`. The far end is `age-cp --rsync-server ARGS` (or `--rsync-path`). |
+| `CopyCLI::SessionStream` (`src/cli/copy_stream.cr`) | The core's IO over one command session: reads data records, writes TAG_DATA through `Client::Writer`, ends the session once. Single reader fiber. |
+| `CopyServer` (`src/cli/copy_server.cr`) | The far end: runs the core's Server role over stdin and stdout, flushes, and exits with its status. |
 | `Client::Terminal` | Raw mode, winsize queries, SIGWINCH → resize messages. |
 | `Address` / `Args` | `[user@]host[:rest]` splitting and the port/option rules the CLI entry points share. |
 | `Dumpable` | `prctl(PR_SET_DUMPABLE, 0)` at startup of all three binaries (Linux). |
@@ -108,5 +111,7 @@ On the data channel:
 ### Testing
 
 `spec/support/minitest_helper.cr` requires `minitest/autorun` (the weirdbricks fork of minitest) and the library, and defines `DuplexIO` (reads from one IO, writes to another) to simulate a bidirectional socket. Protocol tests wire client and server sides against each other, either through paired `DuplexIO` over a `UNIXSocket.pair` or with the real entry points (`spec/protocol/protocol_flow_spec.cr`). `Server::Config` is easy to construct with short limits for specs that exercise deadlines and limiter behaviour. Run with `crystal spec` or `just spec`.
+
+Copy specs: `spec/support/copy_helpers.cr` runs an agesh server in-process, and the far end of the end-to-end copies is this spec binary in `age-cp --rsync-server` mode. Those cases skip visibly when the user's thread count leaves no room under RLIMIT_NPROC (1024, counted per user).
 
 Ameba must stay clean with no rule exclusions (`just lint`, or `.githooks/pre-commit`, enabled with `git config core.hooksPath .githooks`).

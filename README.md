@@ -8,7 +8,7 @@ agesh does the job of SSH using [age](https://age-encryption.org/) keys. It uses
 |--------|---------|
 | `agesh-server` | Server |
 | `agesh` | Shell client |
-| `age-cp` | File copy (over rsync) |
+| `age-cp` | File copy (rsync protocol over agesh) |
 
 ## Install
 
@@ -42,8 +42,11 @@ Requires Crystal 1.20.0 or later.
 
 ```sh
 just build           # agesh-server and agesh
-shards build age-cp  # age-cp
+shards build age-cp  # age-cp (needs libzstd)
 ```
+
+`age-cp` links libzstd (`libzstd-dev` on Debian). The server and the `agesh`
+client do not use it.
 
 ## Quick start
 
@@ -92,7 +95,12 @@ age-cp file.txt user@host:dest/
 age-cp user@host -- command [args...]
 ```
 
-`age-cp` needs `rsync` on both ends, and passes rsync flags through. `--progress` shows progress.
+`age-cp` runs the rsync protocol itself, so neither end needs `rsync` installed.
+The far end runs `age-cp --rsync-server`. Options are rsync's own (`-a`, `-z`,
+`-P`, `--delete`, `--exclude`, `--bwlimit`, ...); options it does not carry are
+refused by name. `--progress` shows overall progress. For a host that has only
+the stock rsync, use `--rsync-path=rsync`. `rsync --rsh=age-cp` still works, and
+needs `rsync` on the far end.
 
 ### Server
 

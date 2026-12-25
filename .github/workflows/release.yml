@@ -62,7 +62,7 @@ jobs:
         run: |
           image=$(sed -n 's/^ *crystal_image="\(.*\)"$/\1/p' justfile)
           docker run --rm -v "$PWD":/src:ro "$image" sh -ec '
-            apk add --no-cache dash
+            apk add --no-cache dash zstd-static
             ln -sf "$(command -v dash)" /bin/sh
             adduser -D spec
             cp -r /src /tmp/agesh

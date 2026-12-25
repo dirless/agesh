@@ -108,8 +108,8 @@ The client starts a new X-Wing exchange inside the channel after one hour or
 - The server refuses a request within 5 s of the previous one or while one is in
   flight, and ends the session on a malformed or unexpected rekey record.
 - Once the client's input has ended there are no more exchanges. This affects
-  commands such as `age-cp host -- command < /dev/null`, but not rsync copies,
-  which keep input open.
+  commands such as `age-cp host -- command < /dev/null`, but not copies, which
+  keep input open until the protocol ends.
 
 A rekey locks out someone who read the keys once and left. It does not help
 against an attacker who stays in the process's memory or takes over the
@@ -342,18 +342,35 @@ Refusal log lines are rate-limited to one per reason per minute (per path for
 
 ## File copy
 
-`age-cp` runs rsync over an authenticated command session.
+`age-cp` carries the rsync protocol (version 31) over an
+authenticated command session. Nothing changes on the wire for it: the session
+is an ordinary command session whose argv is a server command line, and the
+data is the rsync protocol's own bytes in data records.
 
-- Direct mode (`age-cp source user@host:dest`) passes `--protect-args` (`-s`).
-  When driving rsync through a tunnel (`rsync --rsh="age-cp ..."`), pass `-s`
-  yourself, or a path with spaces, globs or semicolons can name the wrong file.
-- In direct mode, unknown flags go to rsync. In tunnel mode (`age-cp host --
-  command`) they are an error. Everything after `--` is the remote command.
-- `~/` in a destination is rewritten to a home-relative path. `~user` cannot be
-  resolved and gives a warning.
-- A copy succeeds only if the local side did too. A local read or write error
-  closes the connection and exits non-zero, even if the remote status was 0.
-- `--progress` adds `--info=progress2 -h`; `--debug` logs the connection.
+- Direct mode (`age-cp [options] source [user@]host:dest` and the reverse for a
+  pull) runs the rsync core in the `age-cp` process. The far end is started as
+  `age-cp --rsync-server --server [--sender] ARGS...`, where `ARGS` are the
+  server options the core builds for the copy. `--rsync-path=PROGRAM` starts
+  `PROGRAM --server ARGS...` instead, for a host that has only the stock rsync.
+  There is no fallback: when the far end does not start the copy, the error
+  names `--rsync-path=rsync`.
+- Direct mode sends the source or destination path as a command argument, not
+  through a shell, so a path with spaces, globs or semicolons names the file it
+  says. Tunnel mode (`rsync --rsh="age-cp ..."`) still needs `-s` on the rsync
+  command line for the same reason.
+- Only one end is remote: a copy between two hosts, or between two local paths,
+  is a usage error. A leading `~/` in a remote path is resolved relative to the
+  home directory, since no shell runs on the far end. `~user` is not resolved.
+- Options the core does not carry, such as `-e`, `--rsh`, `--protect-args` and
+  `--no-compress`, are refused by name rather than passed on. `--safe-links` is
+  carried, and is the way to refuse links that point outside the tree.
+- A copy succeeds only if the local side did too. A local read or write error,
+  or a session that ends before the protocol does, closes the connection and
+  exits non-zero, even if the remote status was 0.
+- `--progress` shows overall progress on standard error; `--debug` logs the
+  connection.
+- Tunnel mode (`age-cp host -- command`) keeps its meaning: everything after
+  `--` is the remote command, and unknown flags are an error.
 
 ## Known limitations
 

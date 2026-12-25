@@ -80,8 +80,9 @@ Description: post-quantum AGE-encrypted remote shell
  encrypts the session with ChaCha20-Poly1305. There is no classical fallback.
  .
  This package contains the agesh-server daemon, which it enables and starts as
- a systemd service, the agesh client and age-cp, a file copy tool built on
- rsync. The host key is generated on first start in /etc/agesh.
+ a systemd service, the agesh client and age-cp, a file copy tool that speaks
+ the rsync protocol itself. The host key is generated on first start in
+ /etc/agesh.
 CONTROL
 
 # Timestamps are clamped so the same inputs give the same package.
