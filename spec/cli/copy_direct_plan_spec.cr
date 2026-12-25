@@ -246,6 +246,17 @@ describe "age-cp direct far-end argv" do
     assert_equal "/dst", argv.last
   end
 
+  it "names zstd to an age-cp far end, and leaves a stock rsync to negotiate" do
+    zstd = ->(args : Array(String)) do
+      options = direct_options(args + ["src", "host:/dst"])
+      AgeSh::CopyCLI.remote_argv(options, AgeSh::CopyCLI.direct_plan(options)).any?(&.includes?("zstd"))
+    end
+
+    assert zstd.call([] of String)
+    refute zstd.call(["--rsync-path=rsync"])
+    refute zstd.call(["--no-compress"])
+  end
+
   it "recognises the server mode only as the first argument" do
     assert AgeSh::CopyCLI.server_mode?([AgeSh::CopyServer::MODE, "--server", "--sender", "."])
     refute AgeSh::CopyCLI.server_mode?(["src", AgeSh::CopyServer::MODE])

@@ -280,6 +280,16 @@ module AgeSh
       end
     end
 
+    # The core's options as both ends must hold them. The core's server role never
+    # offers its compression methods by name, so a bare `-z` between two age-cp
+    # ends means the old zlib stream, several times slower than zstd. Naming zstd
+    # settles both on it. A stock rsync does negotiate, and may be built without
+    # zstd, so nothing is named to one.
+    def self.core_options(options : DirectOptions) : OpenRsyncCrystalCore::Options
+      return options.core if options.rsync_path || !options.core.compress
+      options.core.copy_with(compress_choice: OpenRsyncCrystalCore::Compression::Zstd)
+    end
+
     # The argv the far end runs: the age-cp server mode with the words the core
     # builds for `rsync --server`, or `--rsync-path`'s program with those words
     # and nothing else, which is how a stock rsync is reached.
@@ -287,11 +297,12 @@ module AgeSh
       # Without a host the core's argv starts with its remote program word
       # (`rsync`, or the program the options name); this side picks the program
       # itself, so that word is dropped.
+      core = core_options(options)
       built = if plan.push
-                OpenRsyncCrystalCore::ServerArgs.build(options.core, :sender, sink: plan.remote,
+                OpenRsyncCrystalCore::ServerArgs.build(core, :sender, sink: plan.remote,
                   protocol: PROTOCOL, verbose: options.verbose)
               else
-                OpenRsyncCrystalCore::ServerArgs.build(options.core, :receiver, sources: [plan.remote],
+                OpenRsyncCrystalCore::ServerArgs.build(core, :receiver, sources: [plan.remote],
                   protocol: PROTOCOL, verbose: options.verbose)
               end
       words = built[1..]
@@ -377,13 +388,14 @@ module AgeSh
     # Runs the handshake and the role this side plays, and returns the status
     # the core's own counters give: 23 when something did not transfer.
     private def self.transfer(stream : SessionStream, options : DirectOptions, plan : DirectPlan) : Int32
+      core = core_options(options)
       session = OpenRsyncCrystalCore::Session.new(
         OpenRsyncCrystalCore::Wire.new(stream), local_version: PROTOCOL,
-        wants_compression: options.core.compress)
+        wants_compression: core.compress, compression_choice: core.compress_choice)
       progress = CopyProgress.new(STDOUT, stream) if options.progress?
       begin
         OpenRsyncCrystalCore::Handshake.client(session)
-        line_options = options.verbose > 0 ? options.core.copy_with(out_format: "%n%L") : options.core
+        line_options = options.verbose > 0 ? core.copy_with(out_format: "%n%L") : core
         if plan.push
           push(session, line_options, options, plan, progress)
         else
