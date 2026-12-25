@@ -24,8 +24,8 @@ rescue error : AgeSh::UsageError
 end
 
 describe "age-cp direct switches" do
-  it "maps -a to rsync's -rlptgoD" do
-    core = direct_options(["-a", "src", "host:dst"]).core
+  it "copies with -az when no switch is given" do
+    core = direct_options(["src", "host:dst"]).core
 
     assert core.recursive
     assert core.preserve_links
@@ -35,21 +35,29 @@ describe "age-cp direct switches" do
     assert core.preserve_uids
     assert core.devices
     assert core.specials
-    refute core.compress
+    assert core.compress
+    assert_equal core, direct_options(["-az", "src", "host:dst"]).core
   end
 
-  it "takes the parts of -a one at a time and in groups" do
-    core = direct_options(["-rtz", "src", "host:dst"]).core
+  it "takes a part of the default away with --no-..., and the last switch wins" do
+    core = direct_options(["--no-compress", "--no-perms", "--no-links", "src", "host:dst"]).core
 
     assert core.recursive
     assert core.preserve_times
-    assert core.compress
+    refute core.compress
     refute core.preserve_perms
     refute core.preserve_links
+
+    assert direct_options(["--no-compress", "-z", "src", "host:dst"]).core.compress
+    none = direct_options(["--no-recursive", "--no-times", "--no-group", "--no-owner", "--no-D", "src", "host:dst"]).core
+    refute none.recursive || none.preserve_times || none.preserve_gids || none.preserve_uids || none.devices || none.specials
+    parts = direct_options(["--no-devices", "--no-specials", "src", "host:dst"]).core
+    refute parts.devices || parts.specials
   end
 
   it "reads the long names of the same switches" do
-    core = direct_options(["--links", "--perms", "--times", "--group", "--owner", "--devices", "--specials", "--compress", "src", "host:dst"]).core
+    core = direct_options(["--no-links", "--no-perms", "--no-times", "--no-group", "--no-owner", "--no-D", "--no-compress",
+                           "--links", "--perms", "--times", "--group", "--owner", "--devices", "--specials", "--compress", "src", "host:dst"]).core
 
     assert core.preserve_links
     assert core.preserve_perms
@@ -129,7 +137,7 @@ describe "age-cp direct switches" do
   end
 
   it "refuses an rsync switch it does not carry, by name" do
-    ["--no-compress", "-e", "--rsh=ssh", "-s", "--secluded-args", "--delete-after", "--protocol=30",
+    ["--no-whole-file", "-e", "--rsh=ssh", "-s", "--secluded-args", "--delete-after", "--protocol=30",
      "-x", "--one-file-system", "-R", "--relative", "--partial-dir=parts", "--itemize-changes",
      "--remove-source-files", "--files-from=list", "--compress-choice=zstd", "-X", "-A",
      "--no-bwlimit", "--stats", "--iconv=utf8", "--address=1.2.3.4"].each do |word|

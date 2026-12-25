@@ -80,7 +80,8 @@ build-static:
 # so a moved tag cannot change what goes into the binaries. The pin is updated
 # by hand when versions move.
 #
-# The image already ships every static library the link needs.
+# The image ships every static library the link needs except zstd, which only
+# age-cp uses and which is installed first.
 # Skips development dependencies (ameba) during shards install.
 build-static-with-docker:
   #!/usr/bin/env bash

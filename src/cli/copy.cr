@@ -1,6 +1,7 @@
 require "../agesh"
 require "socket"
 require "./copy_stream"
+require "./copy_progress"
 require "./copy_server"
 require "./copy_direct"
 
@@ -526,6 +527,9 @@ module AgeSh
           -v, --version      Show version
           -h, --help         Show this help
 
+        Direct copies use -az by default; --no-OPTION takes a part away, e.g.
+        --no-compress or --no-owner.
+
         Transfer options (as in rsync; -l, -p and -i are age-cp's own):
           -a, --archive      -rlptgoD: recursive, links, perms, times, group,
                              owner, devices and specials
@@ -545,13 +549,15 @@ module AgeSh
           '~/' is resolved relative to the home directory; '~user' is not.
 
         Examples:
-          age-cp -a ./src user@host:/tmp/dest
-          age-cp -z -P user@host:/var/log/app.log ./logs/
+          age-cp ./src user@host:/tmp/dest
+          age-cp -P user@host:/var/log/app.log ./logs/
           age-cp --progress ./big.iso user@host:dir
-          age-cp --rsync-path=rsync -a ./src user@host:dir   # a host with stock rsync
+          age-cp --rsync-path=rsync ./src user@host:dir   # a host with stock rsync
 
-        Tunnel mode, for stock rsync (which needs rsync on the far end):
-          rsync -avz --rsh="age-cp -l user -p 2202 -i /path/to/identity" ./src user@host:dir
+        Tunnel mode, for stock rsync (which needs rsync on the far end). No shell
+        runs there, so pass -s to keep a space or ';' in a path part of the path:
+          rsync -avzs --rsh="age-cp -l user -p #{Constants::DEFAULT_PORT} -i /path/to/identity" \\
+            ./src user@host:dir
         HELP
     end
   end

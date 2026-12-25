@@ -96,8 +96,8 @@ age-cp user@host -- command [args...]
 ```
 
 `age-cp` runs the rsync protocol itself, so neither end needs `rsync` installed.
-The far end runs `age-cp --rsync-server`. Options are rsync's own (`-a`, `-z`,
-`-P`, `--delete`, `--exclude`, `--bwlimit`, ...); options it does not carry are
+The far end runs `age-cp --rsync-server`. Copies use `-az` by default. Options
+are rsync's own (`-P`, `--no-compress`, `--delete`, `--exclude`, `--bwlimit`, ...); options it does not carry are
 refused by name. `--progress` shows overall progress. For a host that has only
 the stock rsync, use `--rsync-path=rsync`. `rsync --rsh=age-cp` still works, and
 needs `rsync` on the far end.

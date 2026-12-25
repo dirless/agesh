@@ -32,6 +32,12 @@ module AgeSh
       # Whether the session end has been sent.
       getter? ended : Bool = false
 
+      # Payload bytes moved so far in each direction, and what to call when more
+      # have: the progress line reads them.
+      getter sent : Int64 = 0_i64
+      getter received : Int64 = 0_i64
+      property on_traffic : Proc(Nil)? = nil
+
       @closed = false
       @failure : Exception? = nil
 
@@ -61,6 +67,8 @@ module AgeSh
         count = Math.min(slice.size, @pending.size)
         slice.copy_from(@pending[0, count])
         @pending = @pending[count..]
+        @received += count
+        @on_traffic.try(&.call)
         count
       end
 
@@ -139,6 +147,8 @@ module AgeSh
         return if @out_size.zero?
         @out[0] = Constants::TAG_DATA
         @writer.send_bulk(@out[0, 1 + @out_size])
+        @sent += @out_size
+        @on_traffic.try(&.call)
         @out_size = 0
       end
     end

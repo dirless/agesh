@@ -5,12 +5,12 @@ describe AgeSh::CopyCLI do
   describe ".parse_direct_args" do
     it "separates rsync switches from operands" do
       options = AgeSh::CopyCLI.parse_direct_args(
-        ["-p", "2222", "-z", "--bwlimit=1M", "src.bin", "user@host:/tmp/dst.bin"])
+        ["-p", "2222", "--no-compress", "--bwlimit=1M", "src.bin", "user@host:/tmp/dst.bin"])
 
       assert_equal 2222, options.port
       refute options.progress?
       assert_equal ["src.bin", "user@host:/tmp/dst.bin"], options.positional
-      assert options.core.compress
+      refute options.core.compress
       assert_equal 1024_i64 * 1024, options.core.bwlimit
     end
 
