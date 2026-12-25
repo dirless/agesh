@@ -589,12 +589,22 @@ end
 # value is the same on every architecture (the BSDs and macOS number it
 # differently, so the memory limit is left to them).
 lib LibC
-  RLIMIT_CPU = 0
+  # Newer stdlibs declare these too, and a second constant of the same name is
+  # a compile error, so each one is only added when the stdlib does not have it.
+  {% unless LibC.has_constant?("RLIMIT_CPU") %}
+    RLIMIT_CPU = 0
+  {% end %}
   {% if flag?(:linux) %}
-    RLIMIT_AS    = 9
-    RLIMIT_NPROC = 6
+    {% unless LibC.has_constant?("RLIMIT_AS") %}
+      RLIMIT_AS = 9
+    {% end %}
+    {% unless LibC.has_constant?("RLIMIT_NPROC") %}
+      RLIMIT_NPROC = 6
+    {% end %}
   {% else %}
-    RLIMIT_NPROC = 7
+    {% unless LibC.has_constant?("RLIMIT_NPROC") %}
+      RLIMIT_NPROC = 7
+    {% end %}
   {% end %}
 
   fun setrlimit(resource : Int, rlim : Rlimit*) : Int
