@@ -547,7 +547,9 @@ describe AgeSh::Server::ConfigFile do
   describe "fuzzing" do
     it "raises only AgeSh::Error for random and truncated input" do
       rng = Random.new(0x61676573685f6366_u64)
-      sample = File.read(SAMPLE_PATH).gsub(/^#(?=[a-z0-9_]+ = )/m, "")
+      # The Mica regex engine has no lookahead, so the '#' is matched with its name
+      # and put back: the same text as a lookahead would leave.
+      sample = File.read(SAMPLE_PATH).gsub(/^#([a-z0-9_]+ = )/m, "\\1")
       inputs = [] of String
       (0..sample.bytesize).step(7) { |cut| inputs << String.new(sample.to_slice[0, cut]) }
       300.times do
