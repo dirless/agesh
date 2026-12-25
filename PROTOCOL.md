@@ -361,14 +361,17 @@ data is the rsync protocol's own bytes in data records.
 - Only one end is remote: a copy between two hosts, or between two local paths,
   is a usage error. A leading `~/` in a remote path is resolved relative to the
   home directory, since no shell runs on the far end. `~user` is not resolved.
-- Options the core does not carry, such as `-e`, `--rsh`, `--protect-args` and
-  `--no-compress`, are refused by name rather than passed on. `--safe-links` is
+- Direct copies use `-az` unless a `--no-...` option such as `--no-compress`
+  takes a part away.
+- Options the core does not carry, such as `-e`, `--rsh` and `--protect-args`,
+  are refused by name rather than passed on. `--safe-links` is
   carried, and is the way to refuse links that point outside the tree.
 - A copy succeeds only if the local side did too. A local read or write error,
   or a session that ends before the protocol does, closes the connection and
   exits non-zero, even if the remote status was 0.
-- `--progress` shows overall progress on standard error; `--debug` logs the
-  connection.
+- `--progress` shows one line for the whole copy on standard output: bytes on
+  the session (after compression), rate, time and file counts. There is no
+  percentage. `--debug` logs the connection.
 - Tunnel mode (`age-cp host -- command`) keeps its meaning: everything after
   `--` is the remote command, and unknown flags are an error.
 

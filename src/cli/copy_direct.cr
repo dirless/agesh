@@ -62,6 +62,9 @@ module AgeSh
       # Only missed when neither -l nor the destination names a user.
       options = DirectOptions.new(ENV["USER"]? || "", Constants::DEFAULT_PORT,
         File.expand_path(Constants::DEFAULT_IDENTITY_FILE, home: true))
+      # A direct copy is `-az` unless a `--no-...` switch takes a part away.
+      apply_preserve_switch("a", options)
+      options.core = options.core.copy_with(compress: true)
 
       i = 0
       while i < args.size
@@ -129,6 +132,7 @@ module AgeSh
     private def self.apply_switch(key : String, spelling : String, options : DirectOptions) : Nil
       return if apply_preserve_switch(key, options)
       return if apply_selection_switch(key, options)
+      return if apply_negation(key, options)
 
       case key
       when "v", "verbose"
@@ -180,6 +184,27 @@ module AgeSh
       else
         return false
       end
+      true
+    end
+
+    # The `--no-...` switches, which take a part of the default `-az` away.
+    # Returns false for any other key.
+    private def self.apply_negation(key : String, options : DirectOptions) : Bool
+      core = options.core
+      negated = case key
+                when "no-recursive" then core.copy_with(recursive: false)
+                when "no-links"     then core.copy_with(preserve_links: false)
+                when "no-perms"     then core.copy_with(preserve_perms: false)
+                when "no-times"     then core.copy_with(preserve_times: false)
+                when "no-group"     then core.copy_with(preserve_gids: false)
+                when "no-owner"     then core.copy_with(preserve_uids: false)
+                when "no-devices"   then core.copy_with(devices: false)
+                when "no-specials"  then core.copy_with(specials: false)
+                when "no-D"         then core.copy_with(devices: false, specials: false)
+                when "no-compress"  then core.copy_with(compress: false)
+                end
+      return false unless negated
+      options.core = negated
       true
     end
 
@@ -330,12 +355,18 @@ module AgeSh
         status = transfer(stream, options, plan)
         stream.close
         stream.drain
-        finish(status, reader, options)
+        if failure = rekey_failure
+          raise failure
+        end
+        finish(status, reader)
       rescue ex : OpenRsyncCrystalCore::Error | IO::Error | AgeSh::Error
         # The far end may still be sending its status, which is what says why
         # the copy failed, so it is waited for a while before it is read.
         stream.drain(FAILURE_DRAIN)
-        failed(ex, stream, reader, plan, program)
+        # A failed rekey closes the socket, so the core only sees the stream
+        # break off; the rekey's own error is the one worth showing.
+        cause = rekey_failure
+        failed(cause || ex, stream, reader, plan, program)
       ensure
         stop_rekey.close
         rekey.wipe
@@ -349,28 +380,32 @@ module AgeSh
       session = OpenRsyncCrystalCore::Session.new(
         OpenRsyncCrystalCore::Wire.new(stream), local_version: PROTOCOL,
         wants_compression: options.core.compress)
+      progress = CopyProgress.new(STDOUT, stream) if options.progress?
       begin
         OpenRsyncCrystalCore::Handshake.client(session)
         line_options = options.verbose > 0 ? options.core.copy_with(out_format: "%n%L") : options.core
         if plan.push
-          push(session, line_options, options, plan)
+          push(session, line_options, options, plan, progress)
         else
-          pull(session, line_options, options, plan)
+          pull(session, line_options, options, plan, progress)
         end
       ensure
+        progress.try(&.finish)
         session.close
       end
     end
 
     # The sending role: the local source goes to the remote destination.
     private def self.push(session : OpenRsyncCrystalCore::Session, line_options : OpenRsyncCrystalCore::Options,
-                          options : DirectOptions, plan : DirectPlan) : Int32
+                          options : DirectOptions, plan : DirectPlan,
+                          progress : CopyProgress?) : Int32
       sender = OpenRsyncCrystalCore::Sender.new(session, line_options, [plan.local], options.rules)
       sender.diagnostics = STDERR
-      sender.progress = OpenRsyncCrystalCore::Progress.new(STDOUT, level: options.human) if options.progress?
+      sender.progress = progress
       sender.itemize_io = STDOUT if options.verbose > 0
       started = Time.instant
       sender.run
+      progress.try(&.finish)
       report(sender.stats, started, options)
       sender.errors.zero? ? 0 : PARTIAL
     end
@@ -378,14 +413,16 @@ module AgeSh
     # The receiving role: the remote source is written under the local
     # destination. The source names are passed so the peer's names are checked.
     private def self.pull(session : OpenRsyncCrystalCore::Session, line_options : OpenRsyncCrystalCore::Options,
-                          options : DirectOptions, plan : DirectPlan) : Int32
+                          options : DirectOptions, plan : DirectPlan,
+                          progress : CopyProgress?) : Int32
       receiver = OpenRsyncCrystalCore::Receiver.new(session, line_options, plan.local, options.rules,
         sources: [plan.remote])
       receiver.diagnostics = STDERR
-      receiver.progress = OpenRsyncCrystalCore::Progress.new(STDOUT, level: options.human) if options.progress?
+      receiver.progress = progress
       receiver.itemize_io = STDOUT if options.verbose > 0
       started = Time.instant
       receiver.run
+      progress.try(&.finish)
       report(receiver.stats, started, options)
       receiver.errors.zero? ? 0 : PARTIAL
     end
@@ -402,7 +439,7 @@ module AgeSh
     # The status of a finished copy. The remote command's own status counts: a
     # copy the far end reported as failed is not a success here, whatever this
     # side counted.
-    private def self.finish(status : Int32, reader : TunnelReader, options : DirectOptions) : Int32
+    private def self.finish(status : Int32, reader : TunnelReader) : Int32
       unless reader.exit_code_reported?
         STDERR.puts "Error: the remote command ended without reporting an exit status"
         return TunnelReader::NO_EXIT_CODE

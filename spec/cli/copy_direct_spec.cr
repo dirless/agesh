@@ -19,7 +19,8 @@ describe "age-cp direct copies over a real session" do
       remote = File.tempname("agesh-copy-remote")
       begin
         copy_spec_make_tree(src)
-        options = copy_spec_options(user, port, ["-a"])
+        # No switches: a plain copy must take a whole tree.
+        options = copy_spec_options(user, port)
 
         push = AgeSh::CopyCLI::DirectPlan.new(true, "127.0.0.1", port, user, "#{src}/", remote)
         assert_equal 0, AgeSh::CopyCLI.run_direct_copy(options, push, client.identity)

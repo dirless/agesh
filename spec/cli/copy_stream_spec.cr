@@ -159,3 +159,25 @@ describe AgeSh::CopyCLI::SessionStream do
     assert_equal [AgeSh::Constants::TAG_SESSION_END], records.map(&.[0])
   end
 end
+
+describe AgeSh::CopyCLI::CopyProgress do
+  it "redraws one line while a single file is still moving" do
+    client, _server = stream_transport_pair
+    stream = AgeSh::CopyCLI::SessionStream.new(AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new),
+      AgeSh::Client::Writer.new(client, IO::Memory.new))
+    shown = IO::Memory.new
+    progress = AgeSh::CopyCLI::CopyProgress.new(shown, stream, Time::Span.zero)
+
+    stream.write(Bytes.new(AgeSh::CopyCLI::SessionStream::WRITE_CHUNK))
+    stream.write(Bytes.new(AgeSh::CopyCLI::SessionStream::WRITE_CHUNK))
+    assert_equal 2, shown.to_s.count('\r')
+    assert_includes shown.to_s, "xfr#0"
+
+    progress.update(9_i64, 9_i64, true, 0_i64, 1_i64)
+    progress.finish
+    progress.finish
+    assert_includes shown.to_s, "(xfr#1, to-chk=0/1)"
+    assert_equal 1, shown.to_s.count('\n')
+    assert shown.to_s.ends_with?('\n')
+  end
+end
