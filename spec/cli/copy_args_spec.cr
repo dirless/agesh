@@ -3,14 +3,15 @@ require "../../src/cli/copy.cr"
 
 describe AgeSh::CopyCLI do
   describe ".parse_direct_args" do
-    it "separates pass-through rsync flags from operands" do
+    it "separates rsync switches from operands" do
       options = AgeSh::CopyCLI.parse_direct_args(
-        ["-p", "2222", "--no-compress", "--bwlimit=1M", "src.bin", "user@host:/tmp/dst.bin"])
+        ["-p", "2222", "-z", "--bwlimit=1M", "src.bin", "user@host:/tmp/dst.bin"])
 
       assert_equal 2222, options.port
       refute options.progress?
       assert_equal ["src.bin", "user@host:/tmp/dst.bin"], options.positional
-      assert_equal ["--no-compress", "--bwlimit=1M"], options.rsync_flags
+      assert options.core.compress
+      assert_equal 1024_i64 * 1024, options.core.bwlimit
     end
 
     it "parses -l, -i and --progress" do
@@ -266,7 +267,7 @@ describe "age-cp strict host keys" do
     options = AgeSh::CopyCLI.parse_direct_args(["--port=2222", "--identity=/tmp/key", "--bwlimit=1M", "a", "b"])
     assert_equal 2222, options.port
     assert_equal "/tmp/key", options.identity
-    assert_equal ["--bwlimit=1M"], options.rsync_flags
+    assert_equal 1024_i64 * 1024, options.core.bwlimit
     assert_raises(AgeSh::UsageError) { AgeSh::CopyCLI.parse_direct_args(["--port=nope", "a", "b"]) }
   end
 
