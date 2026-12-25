@@ -13,5 +13,5 @@ License: Apache-2.0
 
 Comment: The binaries are statically linked against the Crystal runtime
  (Apache-2.0), musl libc (MIT) and the libraries the build image carries.
- age-cp also includes openrsync-crystal-core (ISC), zstd (BSD-3-Clause), zlib
- (Zlib) and OpenSSL's libcrypto (Apache-2.0).
+ age-cp also includes openrsync-crystal-core (ISC), beryl (MIT), zstd
+ (BSD-3-Clause) and zlib (Zlib).
