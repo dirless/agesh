@@ -363,6 +363,8 @@ data is the rsync protocol's own bytes in data records.
   home directory, since no shell runs on the far end. `~user` is not resolved.
 - Direct copies use `-az` unless a `--no-...` option such as `--no-compress`
   takes a part away.
+- Two `age-cp` ends always use xxHash (`xxh128`) checksums and zstd compression.
+  With a stock rsync the methods are negotiated.
 - Options the core does not carry, such as `-e`, `--rsh` and `--protect-args`,
   are refused by name rather than passed on. `--safe-links` is
   carried, and is the way to refuse links that point outside the tree.
