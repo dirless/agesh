@@ -281,13 +281,18 @@ module AgeSh
     end
 
     # The core's options as both ends must hold them. The core's server role never
-    # offers its compression methods by name, so a bare `-z` between two age-cp
-    # ends means the old zlib stream, several times slower than zstd. Naming zstd
-    # settles both on it. A stock rsync does negotiate, and may be built without
-    # zstd, so nothing is named to one.
+    # offers its methods by name, so two age-cp ends would settle on the old
+    # defaults, MD5 and zlib, which are slower. Naming xxHash and zstd settles
+    # both ends on them. A stock rsync does negotiate, and may be built without
+    # either, so nothing is named to one.
+    #
+    # xxHash is not a cryptographic hash, and does not need to be: it checks that
+    # a file was rebuilt correctly, and the session authenticates every record.
     def self.core_options(options : DirectOptions) : OpenRsyncCrystalCore::Options
-      return options.core if options.rsync_path || !options.core.compress
-      options.core.copy_with(compress_choice: OpenRsyncCrystalCore::Compression::Zstd)
+      return options.core if options.rsync_path
+      core = options.core.copy_with(checksum_choice: OpenRsyncCrystalCore::Checksum::Algorithm::XXH128)
+      return core unless core.compress
+      core.copy_with(compress_choice: OpenRsyncCrystalCore::Compression::Zstd)
     end
 
     # The argv the far end runs: the age-cp server mode with the words the core
@@ -391,7 +396,8 @@ module AgeSh
       core = core_options(options)
       session = OpenRsyncCrystalCore::Session.new(
         OpenRsyncCrystalCore::Wire.new(stream), local_version: PROTOCOL,
-        wants_compression: core.compress, compression_choice: core.compress_choice)
+        wants_compression: core.compress, compression_choice: core.compress_choice,
+        checksum_choice: core.checksum_choice)
       progress = CopyProgress.new(STDOUT, stream) if options.progress?
       begin
         OpenRsyncCrystalCore::Handshake.client(session)
