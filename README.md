@@ -42,11 +42,12 @@ Requires Crystal 1.20.0 or later.
 
 ```sh
 just build           # agesh-server and agesh
-shards build age-cp  # age-cp (needs libzstd)
+shards build age-cp  # age-cp (needs libzstd, zlib and OpenSSL)
 ```
 
-`age-cp` links libzstd (`libzstd-dev` on Debian). The server and the `agesh`
-client do not use it.
+`age-cp` links libzstd, zlib and OpenSSL's libcrypto (`libzstd-dev`, `zlib1g-dev`
+and `libssl-dev` on Debian) for the rsync protocol's compression and checksums.
+The server and the `agesh` client do not use them.
 
 ## Quick start
 
