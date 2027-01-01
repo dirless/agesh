@@ -14,6 +14,10 @@ lib LibBlocking
     state : Int32
     key_len : Int32
     key : UInt8[256]
+    # The subject the slot's share of the reserved lane is charged to: the
+    # account the call resolved it for, or the key when the call named none.
+    subject_len : Int32
+    subject : UInt8[256]
   end
 
   # The names a lookup of several groups has collected so far.
@@ -68,10 +72,11 @@ module AgeSh
     # whose failure would raise). Every signal is blocked in it.
     #
     # The table has two lanes. The first MAX_HELPERS - RESERVED_HELPERS slots are
-    # general; the last RESERVED_HELPERS are only for calls that say they are
-    # `local` (the account is named by /etc/passwd), so that a flood of calls for
-    # unknown names cannot lock the administrator out while a directory service
-    # hangs. The slot state machine below is the same in both lanes.
+    # general; the last RESERVED_HELPERS are only for calls that claim a local
+    # account (one /etc/passwd names, resolved to the account it is), so that a
+    # flood of calls for unknown names cannot lock the administrator out while a
+    # directory service hangs. The slot state machine below is the same in both
+    # lanes.
     #
     # The waiting fiber is told by a byte on a pipe and reads it with a timeout.
     # After the timeout the job is abandoned and the login is refused.
@@ -118,14 +123,19 @@ module AgeSh
       MAX_HELPERS = 16
       TIMEOUT     = 5.seconds
 
-      # How many of those only a call for a local account may use (the name is in
-      # /etc/passwd, see `LocalAccounts`). A peer with throwaway keys can keep
-      # every other helper stuck by asking for unknown names while a directory
-      # service hangs; these stay free for the administrator and the other local
-      # accounts. One key may hold at most MAX_RESERVED_PER_KEY of them, so a
-      # local user who hangs their own home cannot take them all.
-      RESERVED_HELPERS     = 4
-      MAX_RESERVED_PER_KEY = 2
+      # How many of those only a call that claims a local account may use (the
+      # account, see `LocalAccounts`). A peer with throwaway keys can keep every
+      # other helper stuck by asking for unknown names while a directory service
+      # hangs; these stay free for the administrator and the other local
+      # accounts. The claim is charged to the account the call resolved it for
+      # (`subject`), not to the key the caller spelled: one account holds at most
+      # MAX_RESERVED_PER_SUBJECT of them across all its lookups, however its keys
+      # are spelled, so a local user who hangs their own home cannot take them
+      # all and one account's keys cannot multiply its share. A peer that names
+      # known local accounts can still hold some of them while a directory
+      # service hangs; the reservation bounds that, it does not prevent it.
+      RESERVED_HELPERS         = 4
+      MAX_RESERVED_PER_SUBJECT = 2
 
       # A helper holds one lookup and no more, so its stack is small, but it is
       # set explicitly: musl's default is 128 KiB, little for an NSS module.
@@ -161,7 +171,9 @@ module AgeSh
         Cancelled
         # Every helper, or this key's share of them, stayed in use.
         Busy
-        # This key has an abandoned helper that is still stuck.
+        # An earlier call of this key is abandoned and still stuck in a helper
+        # the call needs: in the general lane for a call that does not claim a
+        # local account, in the reserved lane for one that does.
         KeyBlocked
         # No thread, pipe or memory could be had.
         Unavailable
@@ -200,7 +212,7 @@ module AgeSh
         getter reserved : Int32
 
         def initialize(@max_helpers : Int32 = MAX_HELPERS, @timeout : Time::Span = TIMEOUT, @max_per_key : Int32 = MAX_PER_KEY,
-                       reserved : Int32 = 0, @max_reserved_per_key : Int32 = MAX_RESERVED_PER_KEY)
+                       reserved : Int32 = 0, @max_reserved_per_subject : Int32 = MAX_RESERVED_PER_SUBJECT)
           @reserved = reserved.clamp(0, @max_helpers)
           @slots = LibC.malloc(LibC::SizeT.new(sizeof(LibBlocking::Slot)) * @max_helpers).as(LibBlocking::Slot*)
           Intrinsics.memset(@slots.as(Void*), 0_u8, UInt64.new(sizeof(LibBlocking::Slot)) * @max_helpers, false)
@@ -245,11 +257,13 @@ module AgeSh
         # The timeout covers the wait for a free helper too: several logins of
         # one account at the same moment are normal and take turns.
         #
-        # `local` says the call is for an account the local files name. Such a
-        # call takes a general helper when one is free and a reserved one
-        # otherwise; any other call may only take a general one. It is the
-        # caller's claim and only picks the lane: nothing it asks for or is
-        # answered differs.
+        # `local` says the call is for an account the local files name, and
+        # `subject` the account it resolved that to (its uid, as a string): the
+        # key is the spelling the caller happened to have, the subject is who
+        # the call is about. A local call takes a general helper when one is
+        # free and a reserved one otherwise; any other call may only take a
+        # general one. It is the caller's claim and only picks the lane: nothing
+        # it asks for or is answered differs.
         def call(
           key : String,
           work : LibBlocking::Work,
@@ -259,15 +273,16 @@ module AgeSh
           closed : Proc(Bool) = NEVER_CLOSED,
           timeout : Time::Span = @timeout,
           local : Bool = false,
+          subject : String? = nil,
         ) : Outcome
-          return Outcome.new(Result::TooLong) if key.bytesize > MAX_KEY
+          return Outcome.new(Result::TooLong) if too_long?(key, subject)
 
           deadline = Time.instant + timeout
-          slot, refusal = reserve(key, local)
+          slot, refusal = reserve(key, local, subject)
           while slot.nil? && refusal.busy? && Time.instant < deadline
             return Outcome.new(Result::Cancelled) if closed.call
             sleep RETRY
-            slot, refusal = reserve(key, local)
+            slot, refusal = reserve(key, local, subject)
           end
           return Outcome.new(refusal) unless slot
 
@@ -315,47 +330,86 @@ module AgeSh
         end
 
         # The first free slot `key` may take, or why there is none. The key's
-        # limits count both lanes: at most @max_per_key slots in all and at most
-        # @max_reserved_per_key of the reserved ones; an abandoned slot of the
-        # key in either lane blocks it.
-        private def reserve(key : String, local : Bool) : {Pointer(LibBlocking::Slot)?, Result}
+        # own limits count both lanes: at most @max_per_key slots in all. The
+        # reserved lane is capped per subject instead: the call's `subject`, or
+        # its key when it named none, holds at most @max_reserved_per_subject of
+        # them across every key of that subject. An abandoned slot blocks the
+        # key that left it -- a non-local call by any of them, a local one only
+        # for the reserved lane: its general slots stay open to it, or a peer
+        # could name a local account, leave lookups stuck under it, and keep the
+        # account out of the lane reserved for it.
+        private def reserve(key : String, local : Bool, subject : String?) : {Pointer(LibBlocking::Slot)?, Result}
           general = @max_helpers - @reserved
+          charged = subject || key
           @mutex.synchronize do
-            live = 0
-            live_reserved = 0
-            free = nil
-            free_reserved = nil
-            @max_helpers.times do |index|
-              slot = @slots + index
-              if state_of(slot).value.get == FREE
-                if index < general
-                  free ||= slot
-                else
-                  free_reserved ||= slot
-                end
-                next
-              end
-              next unless same_key?(slot, key)
-              live += 1
-              live_reserved += 1 if index >= general
-              return {nil, Result::KeyBlocked} if state_of(slot).value.get == ABANDONED
+            usage = scan_slots(key, charged, general)
+            unless local
+              return {nil, Result::KeyBlocked} if usage[:abandoned_general] || usage[:abandoned_reserved]
             end
-            return {nil, Result::Busy} if live >= @max_per_key
-            if free.nil? && local && live_reserved < @max_reserved_per_key
-              free = free_reserved
+            return {nil, Result::Busy} if usage[:live] >= @max_per_key
+            free = usage[:free]
+            if free.nil? && local && usage[:live_reserved] < @max_reserved_per_subject
+              return {nil, Result::KeyBlocked} if usage[:abandoned_reserved]
+              free = usage[:free_reserved]
             end
             return {nil, Result::Busy} unless free
             _, taken = state_of(free).value.compare_and_set(FREE, RUNNING)
             return {nil, Result::Busy} unless taken
             free.value.key_len = key.bytesize
             key.to_unsafe.copy_to(free.value.key.to_unsafe, key.bytesize)
+            free.value.subject_len = charged.bytesize
+            charged.to_unsafe.copy_to(free.value.subject.to_unsafe, charged.bytesize)
             {free, Result::Done}
           end
+        end
+
+        # A walk over the whole table for one call: how many slots `key` holds
+        # in either lane, how many reserved ones `charged` already holds,
+        # whether `key` left an abandoned slot in either lane, and the first
+        # free slot of each lane.
+        private def scan_slots(key : String, charged : String, general : Int32)
+          live = 0
+          live_reserved = 0
+          abandoned_general = false
+          abandoned_reserved = false
+          free = nil
+          free_reserved = nil
+          @max_helpers.times do |index|
+            slot = @slots + index
+            state = state_of(slot).value.get
+            if state == FREE
+              if index < general
+                free ||= slot
+              else
+                free_reserved ||= slot
+              end
+              next
+            end
+            live_reserved += 1 if index >= general && same_subject?(slot, charged)
+            next unless same_key?(slot, key)
+            live += 1
+            if index >= general
+              abandoned_reserved = true if state == ABANDONED
+            else
+              abandoned_general = true if state == ABANDONED
+            end
+          end
+          {live: live, live_reserved: live_reserved, abandoned_general: abandoned_general, abandoned_reserved: abandoned_reserved, free: free, free_reserved: free_reserved}
         end
 
         private def same_key?(slot : Pointer(LibBlocking::Slot), key : String) : Bool
           slot.value.key_len == key.bytesize &&
             Bytes.new(slot.value.key.to_unsafe, key.bytesize) == key.to_slice
+        end
+
+        private def same_subject?(slot : Pointer(LibBlocking::Slot), subject : String) : Bool
+          slot.value.subject_len == subject.bytesize &&
+            Bytes.new(slot.value.subject.to_unsafe, subject.bytesize) == subject.to_slice
+        end
+
+        # A key or a subject too long to be stored in a slot.
+        private def too_long?(key : String, subject : String?) : Bool
+          key.bytesize > MAX_KEY || !subject.nil? && subject.bytesize > MAX_KEY
         end
 
         private def make_job(slot, work, input : Bytes, arg : Int64, arg2 : Int64) : Pointer(LibBlocking::Job)?

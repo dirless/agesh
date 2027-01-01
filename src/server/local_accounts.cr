@@ -4,10 +4,11 @@ module AgeSh
     # and never through the name service. Two uses, both about a directory
     # service (LDAP, SSSD) that hangs:
     #
-    # - `Passwd#local?` and `#matches?` pick the lane a lookup takes in
-    #   `Blocking::Pool`: local accounts may use the reserved helpers. They only
-    #   choose the lane. The account record still comes from getpwnam_r, so who
-    #   may log in is decided exactly as before.
+    # - `Passwd#entry?`, `#local?` and `#matches?` pick the lane a lookup takes
+    #   in `Blocking::Pool`: local accounts may use the reserved helpers, and
+    #   the entry's uid is the account they are charged to. They only choose
+    #   the lane. The account record still comes from getpwnam_r, so who may
+    #   log in is decided exactly as before.
     # - `Groups#groups_for` is the fallback list of a session whose
     #   getgrouplist call could not finish (see `UserSession::GroupList`).
     #
@@ -127,6 +128,13 @@ module AgeSh
         # Whether the file has an entry for exactly this name.
         def local?(name : String) : Bool
           current.has_key?(name)
+        end
+
+        # The entry the file names for exactly this name, or nil. The lane a
+        # lookup for this name takes, and the account its helpers are charged
+        # to, come from this entry, not from the spelling alone.
+        def entry?(name : String) : Entry?
+          current[name]?
         end
 
         # Whether the file has this name with this uid: what a record that came

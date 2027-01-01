@@ -325,11 +325,18 @@ group, shadow, resolving the shell, reading `authorized_keys`) run on helper
 threads:
 
 - 5 s timeout; a failed lookup refuses only that login.
-- At most 16 helpers, 4 per user or home owner, and no new one for a user while
-  an earlier call is stuck.
-- 4 of the 16 are reserved for accounts listed in `/etc/passwd` (2 per user), so
-  local accounts, root included, can still log in while a directory service is
-  down. This does not change who may log in.
+- At most 16 helpers, at most 4 per user or home owner, and no new call for one
+  while an earlier of its calls is stuck. A local account's calls are the
+  exception: a stuck general helper of its name does not keep its next general
+  lookup out.
+- 4 of the 16 are reserved for accounts listed in `/etc/passwd` (2 per account,
+  counted across all of its lookups by the uid `/etc/passwd` resolves it to).
+  This keeps the reserved lane open for local accounts, root included, while a
+  directory service is down, and keeps a peer from locking a local account out
+  by leaving lookups of its name stuck. This does not change who may log in. An
+  unauthenticated peer can still occupy reserved helpers by driving lookups of
+  known local account names while a directory service hangs, so the reservation
+  limits that lockout rather than preventing it.
 - If a local account's group lookup does not finish, the session gets the groups
   from `/etc/group` (possibly fewer than usual) and a warning is logged. This
   fallback is never used for `--allow-groups` or `--deny-groups`.

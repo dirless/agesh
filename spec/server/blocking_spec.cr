@@ -89,9 +89,9 @@ private def open_descriptors : Int32
 end
 
 # Runs a pool call on its own fiber.
-private def call_async(pool, key : String, work, arg : Int64, timeout : Time::Span = 5.seconds, closed : Proc(Bool) = AgeSh::Server::Blocking::NEVER_CLOSED, local : Bool = false)
+private def call_async(pool, key : String, work, arg : Int64, timeout : Time::Span = 5.seconds, closed : Proc(Bool) = AgeSh::Server::Blocking::NEVER_CLOSED, local : Bool = false, subject : String? = nil)
   done = Channel(AgeSh::Server::Blocking::Outcome).new(1)
-  spawn { done.send(pool.call(key, work, arg: arg, timeout: timeout, closed: closed, local: local)) }
+  spawn { done.send(pool.call(key, work, arg: arg, timeout: timeout, closed: closed, local: local, subject: subject)) }
   done
 end
 
@@ -412,6 +412,63 @@ describe AgeSh::Server::Blocking do
       assert drained?(pool)
       assert_equal pool.started, pool.freed
       (gates + [stuck]).each(&.close)
+    end
+
+    it "does not let lookups abandoned under a local name keep the account out" do
+      pool = AgeSh::Server::Blocking::Pool.new(reserved: 4)
+      gates = Array.new(4) { Gate.new }
+      # Lookups of two known local names, as an unauthenticated peer would
+      # drive them while a directory service hangs: all four give up and the
+      # helpers stay stuck in the kernel.
+      pending = [
+        call_async(pool, "name:root", BlockingSpecWork::GATE, gates[0].read_fd.to_i64, timeout: 60.milliseconds, local: true),
+        call_async(pool, "name:root", BlockingSpecWork::GATE, gates[1].read_fd.to_i64, timeout: 60.milliseconds, local: true),
+        call_async(pool, "name:daemon", BlockingSpecWork::GATE, gates[2].read_fd.to_i64, timeout: 60.milliseconds, local: true),
+        call_async(pool, "name:daemon", BlockingSpecWork::GATE, gates[3].read_fd.to_i64, timeout: 60.milliseconds, local: true),
+      ]
+      pending.each { |channel| assert channel.receive.result.timed_out? }
+      assert_equal 4, pool.abandoned_slots
+
+      # A local call for one of those names is still a local call: the
+      # abandoned ones were other connections' spells of it, not a reason to
+      # refuse the account itself, which finds a general helper here.
+      assert pool.call("name:root", BlockingSpecWork::NAP, arg: 1_i64, timeout: 60.milliseconds, local: true).done?
+
+      gates.each(&.open)
+      assert drained?(pool)
+      assert_equal pool.started, pool.freed
+      gates.each(&.close)
+    end
+
+    it "counts the reserved lane's share per account, across the spellings of its keys" do
+      pool = new_pool(max: 5, reserved: 3)
+      general = Array.new(2) { Gate.new }
+      held = hold(pool, general, 2)
+
+      # Two keys of the same account (root, uid 0): its name lookup and its key
+      # file read. The lane's share is the account's, not each key's.
+      mine = Array.new(2) { Gate.new }
+      first = call_async(pool, "name:root", BlockingSpecWork::GATE, mine[0].read_fd.to_i64, local: true, subject: "0")
+      second = call_async(pool, "uid:0", BlockingSpecWork::GATE, mine[1].read_fd.to_i64, local: true, subject: "0")
+      sleep 50.milliseconds
+      assert_equal 4, pool.busy_slots
+
+      # A third lookup of the account finds its share used, however the key is
+      # spelled; another account still has its own.
+      assert pool.call("name:root", BlockingSpecWork::NAP, arg: 1_i64, timeout: 60.milliseconds, local: true, subject: "0").result.busy?
+      alice = Gate.new
+      other = call_async(pool, "name:alice", BlockingSpecWork::GATE, alice.read_fd.to_i64, local: true, subject: "1000")
+      sleep 50.milliseconds
+      assert_equal 5, pool.busy_slots
+
+      mine.each(&.open)
+      first.receive
+      second.receive
+      alice.open
+      assert other.receive.done?
+      release(general, held)
+      assert drained?(pool)
+      (general + mine + [alice]).each(&.close)
     end
 
     it "is not there in a pool made without any" do

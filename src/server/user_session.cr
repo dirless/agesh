@@ -564,9 +564,15 @@ module AgeSh
                     pool : Server::Blocking::Pool = Server::Blocking.pool,
                     work : LibBlocking::Work = Server::Blocking::PASSWD,
                     accounts : Server::LocalAccounts::Passwd = Server::LocalAccounts.passwd) : UserInfo?
-      # A name in /etc/passwd may use a reserved helper. That only picks the
-      # lane: the record below still comes from getpwnam_r.
-      outcome = pool.call("name:#{username}", work, username.to_slice, closed: closed, local: accounts.local?(username))
+      # A name in /etc/passwd may use a reserved helper. The claim, and the
+      # account its share of the lane is charged to, come from the entry the
+      # local file names for this spelling -- its uid, the same subject the
+      # account's other lookups are charged to -- not from the spelling the
+      # client chose, so one account's keys share the cap of two and a name
+      # cannot borrow another's. The record below still comes from getpwnam_r.
+      entry = accounts.entry?(username)
+      outcome = pool.call("name:#{username}", work, username.to_slice, closed: closed,
+        local: !entry.nil?, subject: entry.try &.uid.to_s)
       # Nobody has a name this long.
       return if outcome.result.too_long?
       Server::Blocking.require_done(outcome, "passwd lookup", username)

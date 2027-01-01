@@ -199,8 +199,9 @@ module AgeSh
         offset += text.bytesize + 1
       end
 
-      # A stuck home is charged to the account whose key file it holds.
-      outcome = pool.call("uid:#{target_uid}", work, input, SafeOpen::FLAGS.to_i64, (MAX_FILE_BYTES + 1).to_i64, closed, local: local)
+      # A stuck home is charged to the account whose key file it holds: the
+      # resolved uid, the same subject the account's other lookups use.
+      outcome = pool.call("uid:#{target_uid}", work, input, SafeOpen::FLAGS.to_i64, (MAX_FILE_BYTES + 1).to_i64, closed, local: local, subject: target_uid.to_s)
       Server::Blocking.require_done(outcome, "read of the key file", path)
       unless outcome.status == 0 && outcome.data.size >= sizeof(LibFetch::Header)
         raise Server::Blocking::Failure.new("the key file could not be read")

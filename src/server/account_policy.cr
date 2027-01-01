@@ -97,7 +97,7 @@ module AgeSh
         input = Bytes.new(ids.size * 4)
         ids.each_with_index { |id, index| input.to_unsafe.as(UInt32*)[index] = id.to_u32! }
         local = LocalAccounts.passwd.matches?(user_info.username, user_info.uid)
-        outcome = pool.call("uid:#{user_info.uid}", Blocking::GROUP_NAMES, input, closed: closed, local: local)
+        outcome = pool.call("uid:#{user_info.uid}", Blocking::GROUP_NAMES, input, closed: closed, local: local, subject: user_info.uid.to_s)
         begin
           Blocking.require_done(outcome, "group name lookup", user_info.username)
         rescue Blocking::Failure
@@ -230,7 +230,7 @@ module AgeSh
         # the password is locked and the expiry do.
         def self.shadow_refusal(username : String, permit_locked : Bool, uid : LibC::UidT, local : Bool,
                                 pool : Blocking::Pool = Blocking.pool, root : Bool = LibC.geteuid == 0) : String?
-          outcome = pool.call("uid:#{uid}", Blocking::SHADOW, username.to_slice, local: local)
+          outcome = pool.call("uid:#{uid}", Blocking::SHADOW, username.to_slice, local: local, subject: uid.to_s)
           begin
             Blocking.require_done(outcome, "shadow lookup", username)
           rescue Blocking::Failure
