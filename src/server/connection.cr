@@ -311,8 +311,8 @@ module AgeSh
         # channel's lock orders them with everything the pacer writes. They need
         # no `pacer.touch` either; the reader consumes them before the pump sees
         # them, so they neither open the pacer's window nor depend on it. One
-        # after the session's last record (the exit status) finds the socket
-        # closed for writing and ends quietly.
+        # after the session's last record (the exit status) is dropped by the
+        # channel: the client stops reading there, so nothing may trail it.
         rekey = server_rekey(channel, transport, socket)
 
         # Fiber 1: PTY -> Socket (shell output)
@@ -602,9 +602,9 @@ module AgeSh
       end
 
       private def hangup_watcher(channel : DataChannel, socket : TCPSocket, &on_hangup : -> Nil) : HangupWatcher
-        # Padded like the rest of the session: an empty record fits the smallest bucket.
-        heartbeat = -> { channel.send_padded(Constants::TAG_DATA, Bytes.empty) }
-        watcher = HangupWatcher.new(socket, heartbeat, on_hangup)
+        # The heartbeat is padded like the rest of the session, and dropped once
+        # the session end has gone out, like a rekey record.
+        watcher = HangupWatcher.new(socket, -> { channel.send_heartbeat }, on_hangup)
         watcher.start
         watcher
       end

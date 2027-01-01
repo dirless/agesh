@@ -32,6 +32,48 @@ private def with_tcp_pair(&block : (TCPSocket, TCPSocket ->)) : Nil
   end
 end
 
+# A socket that records everything written to it, and can park the next write
+# until the spec lets it go: a write held inside the channel's lock while other
+# writers queue up behind it, the way a write to a peer that stopped reading
+# does. The socket itself is never connected; nothing but `write` is used.
+private class SpecSocket < TCPSocket
+  getter wire = IO::Memory.new
+  # Signals that the parked write has started, and lets it go.
+  getter stalled = Channel(Nil).new(1)
+  getter release = Channel(Nil).new
+  @stall_next = false
+
+  def initialize
+    super(:inet, :stream)
+  end
+
+  # Parks the next write until `release` receives. One stall per socket.
+  def stall_next_write : Nil
+    @stall_next = true
+  end
+
+  def write(slice : Bytes) : Nil
+    if @stall_next
+      @stall_next = false
+      @stalled.send(nil)
+      @release.receive
+    end
+    @wire.write(slice)
+  end
+end
+
+# Collects the tags of the rekey records a reader consumed instead of
+# returning them, so a spec can tell whether one trailed the session's end.
+private class CollectingRekeyHandler
+  include AgeSh::Rekey::Handler
+
+  getter seen = [] of UInt8
+
+  def handle(tag : UInt8, payload : Bytes) : Nil
+    @seen << tag
+  end
+end
+
 describe AgeSh::Server::DataChannel do
   it "writes a framed record the client's reader decrypts" do
     server_transport, client_transport = data_channel_transports
@@ -165,5 +207,86 @@ describe AgeSh::Server::DataChannel do
         channel.send_frame(AgeSh::Constants::TAG_DATA, Bytes.new(AgeSh::Constants::MAX_PAYLOAD_SIZE + 1))
       end
     end
+  end
+
+  it "sends no rekey record and switches no key after the session end" do
+    server_transport, _client_transport = data_channel_transports
+    socket = SpecSocket.new
+    shell_socket = SpecSocket.new
+    channel = AgeSh::Server::DataChannel.new(server_transport, socket)
+    switched = 0
+    payload = Bytes.new(8, 0xA5_u8)
+
+    # Before the end, the record is written and the key switched.
+    channel.send_rekey(AgeSh::Constants::TAG_REKEY_REPLY, payload) { switched += 1 }
+    assert_equal 1, switched
+    before = socket.wire.size
+    assert before > 0
+
+    # The exit code is the server's session end: the client stops reading there.
+    channel.send_exec(AgeSh::Constants::TAG_EXIT_CODE, Bytes[3])
+    ended = socket.wire.size
+    assert ended > before
+
+    # After it, a rekey record is dropped and no key switched: the record
+    # would trail the exit code, unread, and a record the client never reads
+    # makes its close reset the connection instead of ending it cleanly.
+    channel.send_rekey(AgeSh::Constants::TAG_REKEY_REPLY, payload) { switched += 1 }
+    assert_equal ended, socket.wire.size
+    assert_equal 1, switched
+
+    # The shell proxy ends through the pacer's padded record: same guard.
+    shell_transport, _ = data_channel_transports
+    shell = AgeSh::Server::DataChannel.new(shell_transport, shell_socket)
+    shell.send_padded(AgeSh::Constants::TAG_EXIT_CODE, Bytes[0])
+    ended = shell_socket.wire.size
+    shell.send_rekey(AgeSh::Constants::TAG_REKEY_REPLY, payload) { switched += 1 }
+    assert_equal ended, shell_socket.wire.size
+    assert_equal 1, switched
+  ensure
+    socket.try(&.close) rescue nil
+    shell_socket.try(&.close) rescue nil
+  end
+
+  it "seals nothing after the exit code when a rekey reply waits on the lock" do
+    server_transport, client_transport = data_channel_transports
+    socket = SpecSocket.new
+    socket.stall_next_write
+    channel = AgeSh::Server::DataChannel.new(server_transport, socket)
+    switched = 0
+
+    # The exit code parks inside the lock, the way a write behind a stalled
+    # peer does, and holds it until the spec lets it go.
+    done = Channel(Nil).new(2)
+    spawn do
+      channel.send_exec(AgeSh::Constants::TAG_EXIT_CODE, Bytes[3])
+    ensure
+      done.send(nil) rescue nil
+    end
+    socket.stalled.receive
+
+    # A rekey reply that arrives meanwhile queues behind it, urgent: when the
+    # write let go, the lock hands the turn to it at once, right after the
+    # record that ended the session. It must not be sealed.
+    spawn do
+      channel.send_rekey(AgeSh::Constants::TAG_REKEY_REPLY, Bytes.new(8, 0xA5_u8)) { switched += 1 }
+    ensure
+      done.send(nil) rescue nil
+    end
+    socket.release.send(nil)
+    2.times { done.receive }
+
+    handler = CollectingRekeyHandler.new
+    socket.wire.rewind
+    reader = AgeSh::RecordReader.new(client_transport, socket.wire, handler)
+    tags = [] of UInt8
+    while record = reader.next(data_channel_dst)
+      tags << record[0]
+    end
+    assert_equal [AgeSh::Constants::TAG_EXIT_CODE], tags
+    assert_empty handler.seen, "a rekey record trailed the exit code"
+    assert_equal 0, switched, "the send key switched after the session end"
+  ensure
+    socket.try(&.close) rescue nil
   end
 end

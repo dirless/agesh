@@ -27,7 +27,8 @@ module AgeSh
   # be reading, with both directions full. The readers here only compute, and
   # the write (and with it the switch of the send key) is handed to a fiber of
   # its own. At most one exchange is in flight, so at most one such fiber lives,
-  # and it ends when its write does, which closing the socket makes fail.
+  # and it ends when its write does, which closing the socket makes fail and the
+  # session's end makes drop.
   module Rekey
     # The server refuses a request that comes sooner than this after the last.
     SERVER_MIN_GAP = 5.seconds
@@ -44,7 +45,9 @@ module AgeSh
 
     # Where the records go. `send_rekey` seals and writes one padded record and,
     # while it still holds the lock that orders the writes of the session, runs
-    # the block: that is where the sender switches its key.
+    # the block: that is where the sender switches its key. A writer whose
+    # session has ended drops the record instead, so that nothing trails the
+    # record the peer stops reading at.
     module Sink
       abstract def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Nil
     end
@@ -253,7 +256,8 @@ module AgeSh
         end
       end
 
-      # Wipes what is waiting for a done. Call it when the session is over.
+      # Wipes what is waiting for a done, and cancels a reply that has not
+      # been written yet. Call it when the session is over.
       def wipe : Nil
         @mutex.synchronize do
           @stopped = true
@@ -287,7 +291,13 @@ module AgeSh
         end
 
         spawn do
-          @sink.send_rekey(Constants::TAG_REKEY_REPLY, ct) { @transport.send.rekey(secret, binding) }
+          # A reply for a session that is already over is dropped, not
+          # written: the client stops reading at the session end, and a
+          # record it does not read makes its close reset the connection.
+          # The sink refuses one after the end too, under the lock that
+          # orders the writes; this keeps a wiped server off the socket
+          # while the end is still on its way out.
+          @sink.send_rekey(Constants::TAG_REKEY_REPLY, ct) { @transport.send.rekey(secret, binding) } unless stopped?
         rescue ex
           @on_failure.call(ex) unless stopped?
         ensure

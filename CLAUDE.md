@@ -50,7 +50,7 @@ On the data channel:
 
 **Post-fork child must use only raw LibC calls.** Crystal's GC is not fork-safe. `UserSession.spawn_with_master` builds all Crystal heap objects (strings, arrays) in the parent before `LibC.fork`, then the child only calls LibC functions (`setsid`, `ioctl`, `dup2`, `setgid`, `setgroups`, `setuid`, `chdir`, `execve`, `_exit`). The group list is resolved in the parent: `initgroups` allocates and calls the name service, so the child must not use it. Never add Crystal runtime calls in the child branch.
 
-**Nothing may be sent after the session end.** A record the server never reads makes its close reset the connection, which loses output and the exit status. `Client::Writer` therefore drops rekey records once `TAG_SESSION_END` has gone out.
+**Nothing may be sent after the session end.** A record the server never reads makes its close reset the connection, which loses output and the exit status. `Client::Writer` therefore drops rekey records once `TAG_SESSION_END` has gone out, and `Server::DataChannel` drops rekey replies and heartbeats once the exit code — the record the client stops reading at — has gone out.
 
 **Calls that can hang go through `Server::Blocking`.** Name service lookups and reads under a user's home can block for as long as a directory service or network mount does, and would stall every session. They run on a bounded pool of helper threads, which must never touch a Crystal object.
 

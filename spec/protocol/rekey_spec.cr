@@ -659,7 +659,7 @@ describe "rekeying under load" do
     end
   end
 
-  it "tolerates a rekey record after the peer finished, and reports the failed write quietly" do
+  it "drops the reply of a rekey record that arrives after the session ended" do
     key = Random::Secure.random_bytes(32)
     client_t = AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Client)
     server_t = AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Server)
@@ -673,21 +673,23 @@ describe "rekeying under load" do
       channel.send_padded(AgeSh::Constants::TAG_EXIT_CODE, Bytes[3])
       server_socket.close
 
-      # A late request still gets handled without an error; the reply cannot be
-      # written, which is reported as the socket's, not as a protocol failure.
+      # A late request still gets handled without an error, but its reply is
+      # dropped: the client stops reading at the exit code, so nothing may
+      # trail it, and a dropped reply is not a failed write to report.
       server_rekey.handle(REQUEST, fresh_encapsulation_key)
       select
       when ex = failures.receive
-        assert ex.is_a?(IO::Error), "expected an I/O error, got #{ex.class}"
-      when timeout(5.seconds)
-        flunk "the failed reply was not reported"
+        flunk "the dropped reply reported #{ex.class}"
+      when timeout(1.seconds)
       end
 
-      # What the server did write is still readable by the client.
+      # What the server wrote is still readable by the client, and the exit
+      # code is the last record.
       reader = AgeSh::RecordReader.new(client_t, client_socket)
       tag, payload = reader.next(Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE)) || flunk "expected the exit code"
       assert_equal AgeSh::Constants::TAG_EXIT_CODE, tag
       assert_equal Bytes[3], payload
+      assert_nil reader.next(Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE))
     end
   end
 end
