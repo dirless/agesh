@@ -35,6 +35,12 @@ module AgeSh
       # become part of its host name.
       BOM = "\uFEFF"
 
+      # The same cap as the server's `authorized_keys`: a stale or generated
+      # giant file costs a clean error, not a multi-gigabyte read on every
+      # connection and every pin. A pin line is about 2 KiB, so this leaves
+      # room for hundreds of hosts.
+      MAX_FILE_BYTES = 256 * 1024
+
       getter path : String
 
       # `AGESH_KNOWN_HOSTS` overrides the default so both binaries (and tests)
@@ -136,10 +142,15 @@ module AgeSh
           "malformed entry at #{@path} line #{number}; expected \"host:port key [# comment]\"")
       end
 
-      # Reads the whole file through a descriptor opened no-follow.
+      # Reads the whole file through a descriptor opened no-follow, capped at
+      # `MAX_FILE_BYTES` so a giant file cannot cost an unbounded allocation.
       private def read_verified : String
         content = IO::Memory.new
-        open_verified { |io| IO.copy(io, content) }
+        open_verified do |io|
+          if IO.copy(io, content, MAX_FILE_BYTES + 1) > MAX_FILE_BYTES
+            raise Error.new("known_hosts #{@path} is larger than #{MAX_FILE_BYTES} bytes")
+          end
+        end
         text = content.to_s.lchop(BOM)
         refuse_bare_carriage_return(text)
         text

@@ -186,6 +186,32 @@ describe AgeSh::Client::KnownHosts do
     end
   end
 
+  # A stale or generated giant pin file must cost a clean error, not a
+  # multi-gigabyte read on every connection and every pin.
+  it "refuses a pin file larger than the cap" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      cap = AgeSh::Client::KnownHosts::MAX_FILE_BYTES
+
+      # Exactly at the cap is accepted: one comment line padded to the byte.
+      File.write(path, "#{'#' + "a" * (cap - 2)}\n")
+      File.chmod(path, 0o600)
+      assert_nil known.lookup("example.com", 2202)
+
+      # One byte over the cap is a clean "too large" error, not a full read.
+      File.write(path, "#{'#' + "a" * (cap - 1)}\n")
+      File.chmod(path, 0o600)
+      error = assert_raises(AgeSh::Error) { known.lookup("example.com", 2202) }
+      assert_includes error.message.to_s, "larger than"
+      assert_includes error.message.to_s, path
+
+      # Recording refuses to rewrite an over-cap file either, and leaves it as it is.
+      error = assert_raises(AgeSh::Error) { known.record("example.com", 2202, "age1new") }
+      assert_includes error.message.to_s, "larger than"
+      assert_equal cap + 1, File.size(path)
+    end
+  end
+
   # Another local user who can write the pin file, or the directory holding it,
   # can choose which server key this client trusts, so both are refused instead
   # of quietly used.

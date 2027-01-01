@@ -187,7 +187,8 @@ updated.
 ### known_hosts
 
 - Created 0600 at `~/.age/known_hosts`; `AGESH_KNOWN_HOSTS` overrides the path.
-  A group or world writable file is refused.
+  A group or world writable file is refused. The file is capped at 256 KiB, the
+  same limit as `authorized_keys`; a larger one is an error, not read.
 - Each line is `host:port key` (`[host]:port` for IPv6), with an optional
   `# comment`. Host matching ignores ASCII case and a trailing dot. Any other
   non-blank, non-comment line, or a stray carriage return, is an error.
