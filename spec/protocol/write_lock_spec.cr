@@ -34,6 +34,43 @@ describe AgeSh::WriteLock do
     assert entry <= 13, "the urgent writer waited for #{entry - 10} turns"
   end
 
+  # The handoff must not depend on the scheduler: an urgent writer counts
+  # itself in before it queues for the lock, and a bulk writer that arrives
+  # after that point must wait for it even when it wins the race for the
+  # mutex itself, as it can on the multi-threaded runtime.
+  it "lets no bulk writer in ahead of an urgent writer already waiting" do
+    lock = AgeSh::WriteLock.new
+    order = Channel(String).new(2)
+    hold = Channel(Nil).new
+
+    spawn do
+      lock.urgent do
+        order.send("urgent")
+        hold.receive
+      end
+    end
+
+    # Wait until the urgent writer has counted itself in, so the bulk writer
+    # below arrives strictly after it.
+    committed = false
+    100_000.times do
+      if lock.@urgent.get > 0
+        committed = true
+        break
+      end
+      sleep 0
+    end
+    assert committed, "the urgent writer never counted itself in"
+
+    spawn do
+      lock.synchronize { order.send("bulk") }
+    end
+    hold.send(nil)
+
+    assert_equal "urgent", order.receive
+    assert_equal "bulk", order.receive
+  end
+
   it "returns what the block does and releases the lock when it raises" do
     lock = AgeSh::WriteLock.new
     assert_equal 1, lock.synchronize { 1 }
