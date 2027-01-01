@@ -42,8 +42,9 @@ there is no negotiation and no classical mode.
   key). The server answers with a keyed proof only after the opened plaintext
   equals H1 in constant time. Only the holder of the host key can answer, and a
   relay that splices two connections fails because each leg has its own H1.
-- H2 = SHA-256(label, H1, host challenge ciphertext, host proof). The auth
-  challenge, auth proof and key confirmation all bind H2.
+- H2 = SHA-256(label, H1, the host challenge's encapsulation key, its sealed
+  challenge and the host proof). The auth challenge, auth proof and key
+  confirmation all bind H2.
 - The transport key is HKDF over `ss_ephemeral || ss_host` with H2 as the salt,
   so the two ends agree only if every step agreed. A raw KEM secret is never
   used as a key.
@@ -148,8 +149,9 @@ rate for as long as it keeps sending.
 - Records are padded to the buckets above, then in 4 KiB steps up to 64 KiB.
   This hides the exact size of small files, the last piece of large ones, stderr,
   the exit status and the end of the session.
-- Full 64 KiB reads (and the three largest payload sizes, 65517 to 65519 bytes)
-  are not padded.
+- A read fills at most 65519 bytes (`MAX_PAYLOAD_SIZE`), so a full record
+  still seals into one 64 KiB frame. Payloads of the three largest sizes
+  (65517 to 65519 bytes) fit no bucket and are not padded.
 - There is no pacing or chaff, so a copy's approximate volume, timing and
   duration are visible.
 - The session setup and ready messages are not padded, so the length of the
@@ -207,8 +209,9 @@ updated.
 - The whole key is pinned and compared. The `SHA256:` fingerprint is for display
   only.
 - Strict mode is `--strict-host-keys`, or `AGESH_STRICT_HOST_KEYS` set to
-  anything except empty, `0`, `false`, `no` or `off`. It refuses a server with no
-  pin before authentication. `age-cp` honours both.
+  anything except empty, `0`, `false`, `no` or `off`; the comparison is
+  case-insensitive and ignores surrounding whitespace. It refuses a server
+  with no pin before authentication. `age-cp` honours both.
 
 ## Who gets a session
 
@@ -282,10 +285,13 @@ files do not apply to commands.
   terminal from raw mode and exits non-zero. A slow child never cuts off a live
   client. A command sees end of input only if the client ends it.
 - **Background processes.** A command that exits normally leaves detached
-  processes alone, as with `ssh`. Processes still holding its output, or running
-  at disconnect, get SIGTERM then SIGKILL through the process group. After the
-  command itself has exited, this needs Linux 6.9. A process that starts its own
-  session or group is out of reach.
+  processes alone, as with `ssh`. In a command session, processes still holding
+  the command's output, or running at disconnect, get SIGTERM then SIGKILL
+  through its process group, and the session's pidfd handle keeps reaching the
+  group after the command has exited — which needs Linux 6.9, and without it
+  such processes are left running. Shell sessions have no such handle: they
+  signal their group only while the shell itself is alive. A process that
+  starts its own session or group is out of reach either way.
 - **Exit status.** `agesh` and `age-cp` exit with the remote status. `agesh`
   exits 255 if the connection ends before the status arrives.
 - **Login records.** Root servers on glibc x86_64 record shell sessions (not
@@ -293,7 +299,11 @@ files do not apply to commands.
 - **Logs.** A command is logged by program name and argument count only.
 - **Secrets in memory.** On Linux all three programs are non-dumpable
   (`PR_SET_DUMPABLE`). Ephemeral keys, shared secrets, challenges and session
-  keys are wiped after use; copies made by the runtime are not.
+  keys are wiped after use. Long-term keys are not: loading an identity or host
+  key makes deliberate String copies of its file text, and the decode
+  transforms them again, which are never wiped — only the decoded seed bytes
+  are zeroized, after the key is expanded. Copies made by the runtime are not
+  wiped either.
 
 ## Resource limits
 
@@ -318,20 +328,25 @@ victim only with the base penalty, never an escalated one.
 
 ### Penalties
 
-A source whose connection ends without authenticating is refused for 5 s (30 s
-after a timeout), doubling up to 10 minutes and forgotten after 10 quiet minutes.
-An eviction counts only if the connection was open for 2 s or more, and its
-penalty is the base one: it neither doubles nor raises the doubling streak, so
-arranged evictions cannot walk a source to the cap. Loopback is exempt. The
-table holds 65536 sources; when full, expired entries are swept and a new
-offence is not recorded rather than dropping an active penalty of another
-source, so a flood of new sources cannot mass-forgive the penalties held.
+A source whose connection ends without authenticating is refused for 5 s, or
+30 s if it ran into a timeout. Each penalty is that event's base doubled once
+per earlier offence still remembered, up to 10 minutes, so a later penalty can
+be shorter than an earlier one — a 30 s timeout followed by 10 s — and an
+offence is forgotten after 10 quiet minutes. An eviction counts only if the
+connection was open for 2 s or more, and its penalty is the base one: it
+neither doubles nor raises the doubling streak, so arranged evictions cannot
+walk a source to the cap. Loopback is exempt unless the server sets
+`penalize_loopback`. The table holds 65536 sources; when full, expired entries
+are swept and a new offence is not recorded rather than dropping an active
+penalty of another source, so a flood of new sources cannot mass-forgive the
+penalties held.
 
 ### Sessions
 
-Each session is hard-limited to 4 GiB of address space, 24 h of CPU time and
-1024 processes. At teardown, the process group gets SIGTERM then SIGKILL, with
-2 s waits, and an unresponsive one is abandoned.
+Each session is hard-limited to 4 GiB of address space (Linux only,
+`RLIMIT_AS`), 24 h of CPU time and 1024 processes. At teardown, the process
+group gets SIGTERM then SIGKILL, with 2 s waits, and an unresponsive one is
+abandoned.
 
 ### Blocking lookups
 
@@ -382,10 +397,12 @@ attempt.
 
 ## File copy
 
-`age-cp` carries the rsync protocol (version 31) over an
-authenticated command session. Nothing changes on the wire for it: the session
-is an ordinary command session whose argv is a server command line, and the
-data is the rsync protocol's own bytes in data records.
+`age-cp` carries the rsync protocol over an authenticated command session. It
+announces version 31, and the two ends settle on the lower of the two
+announcements with a floor of 27: a stock peer runs at the version it would
+have used, and anything older than 27 is refused. Nothing changes on the wire
+for it: the session is an ordinary command session whose argv is a server
+command line, and the data is the rsync protocol's own bytes in data records.
 
 - Direct mode (`age-cp [options] source [user@]host:dest` and the reverse for a
   pull) runs the rsync core in the `age-cp` process. The far end is started as

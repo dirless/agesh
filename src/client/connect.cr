@@ -44,10 +44,12 @@ module AgeSh
         {result.transport, result.transcript}
       end
 
-      # Strict mode ends here, before authentication: nothing was sent yet. The
-      # fingerprint is printed so the user can compare it with the one the
-      # server printed at startup over another channel before pinning it. It is
-      # display only; the pin itself is the full public key.
+      # Strict mode ends here, before authentication: the handshake has run
+      # (version, ephemeral key, nonce and the H1 host challenge were sent),
+      # but the username and the identity have not. The fingerprint is printed
+      # so the user can compare it with the one the server printed at startup
+      # over another channel before pinning it. It is display only; the pin
+      # itself is the full public key.
       private def self.unknown_host_message(host : String, port : Int32, fingerprint : String) : String
         label = Sanitize.text("#{host}:#{port}", LOG_LIMIT)
         "the host key of #{label} is not known and strict host key checking is on " \

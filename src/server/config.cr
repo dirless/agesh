@@ -12,9 +12,11 @@ module AgeSh
       PROTOCOL_DEADLINE = 120.seconds
 
       # The same two limits for the phase before authentication. Nothing in it
-      # waits for a human (the client needs three round trips), so it gets far
-      # less time than the rest: a silent peer must not hold an unauthenticated
-      # slot for long. Authenticating switches to the limits above.
+      # waits for a human (the client needs five round trips: version, key
+      # exchange, host challenge, auth request and auth response), so it gets
+      # far less time than the rest: a silent peer must not hold an
+      # unauthenticated slot for long. Authenticating switches to the limits
+      # above.
       PREAUTH_TIMEOUT  = 10.seconds
       PREAUTH_DEADLINE = 15.seconds
 
