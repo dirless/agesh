@@ -380,7 +380,8 @@ data is the rsync protocol's own bytes in data records.
   is a usage error. A leading `~/` in a remote path is resolved relative to the
   home directory, since no shell runs on the far end. `~user` is not resolved.
 - Direct copies use `-az` unless a `--no-...` option such as `--no-compress`
-  takes a part away.
+  takes a part away. Device nodes and fifos (`-D`) are opt-in and not part of
+  the default, so a pull cannot plant them from what the far end sent.
 - Two `age-cp` ends always use xxHash (`xxh128`) checksums and zstd compression.
   With a stock rsync the methods are negotiated.
 - Options the core does not carry, such as `-e`, `--rsh` and `--protect-args`,

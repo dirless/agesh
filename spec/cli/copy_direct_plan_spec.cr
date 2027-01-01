@@ -33,10 +33,24 @@ describe "age-cp direct switches" do
     assert core.preserve_times
     assert core.preserve_gids
     assert core.preserve_uids
-    assert core.devices
-    assert core.specials
+    refute core.devices
+    refute core.specials
     assert core.compress
     assert_equal core, direct_options(["-az", "src", "host:dst"]).core
+  end
+
+  it "makes device nodes and fifos opt-in: -D sets them, --no-D takes them away" do
+    core = direct_options(["-D", "src", "host:dst"]).core
+    assert core.devices
+    assert core.specials
+
+    off = direct_options(["-D", "--no-D", "src", "host:dst"]).core
+    refute off.devices
+    refute off.specials
+
+    defaults = direct_options(["src", "host:dst"]).core
+    refute defaults.devices
+    refute defaults.specials
   end
 
   it "takes a part of the default away with --no-..., and the last switch wins" do
@@ -264,5 +278,16 @@ describe "age-cp direct far-end argv" do
     assert AgeSh::CopyCLI.server_mode?([AgeSh::CopyServer::MODE, "--server", "--sender", "."])
     refute AgeSh::CopyCLI.server_mode?(["src", AgeSh::CopyServer::MODE])
     refute AgeSh::CopyCLI.server_mode?([] of String)
+  end
+end
+
+describe "age-cp copy docs" do
+  it "states the device and fifo choice in SECURITY.md" do
+    text = File.read(File.expand_path("../../SECURITY.md", __DIR__))
+    section = text[/### File copy.*\z/m] || ""
+
+    assert_includes section, "device nodes"
+    assert_includes section, "fifo"
+    assert_includes section, "-D"
   end
 end

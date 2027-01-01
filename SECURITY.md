@@ -50,3 +50,10 @@ session, but the copy still trusts its bytes as little as the protocol allows:
   as stock rsync. A link that points outside the destination can be created, and
   a name below it is never written through it. Pass `--safe-links` when the
   source is not trusted: it drops a link whose target could leave the tree.
+- Device nodes, fifos and sockets are created only with `-D`
+  (`--devices`/`--specials`), unlike stock rsync, whose `-a` carries them. The
+  default leaves them out, so a pull from a server that is not trusted cannot
+  plant device nodes that persist or fifos whose predictable name wedges a
+  later `open(O_WRONLY)` by other tools. Pass `-D` when the source is trusted
+  and the nodes must come through; creating a device node needs the receiving
+  end to be root anyway.

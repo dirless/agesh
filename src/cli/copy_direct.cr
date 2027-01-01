@@ -62,7 +62,9 @@ module AgeSh
       # Only missed when neither -l nor the destination names a user.
       options = DirectOptions.new(ENV["USER"]? || "", Constants::DEFAULT_PORT,
         File.expand_path(Constants::DEFAULT_IDENTITY_FILE, home: true))
-      # A direct copy is `-az` unless a `--no-...` switch takes a part away.
+      # A direct copy is `-az` plus `-rlptgo` unless a `--no-...` switch takes a
+      # part away; `-D` (devices and specials) is opt-in, so a pull cannot plant
+      # device nodes or fifos from what the far end sent.
       apply_preserve_switch("a", options)
       options.core = options.core.copy_with(compress: true)
 
@@ -163,7 +165,7 @@ module AgeSh
       when "a", "archive"
         options.core = options.core.copy_with(recursive: true, preserve_links: true,
           preserve_perms: true, preserve_times: true, preserve_gids: true,
-          preserve_uids: true, devices: true, specials: true)
+          preserve_uids: true)
       when "r", "recursive"
         options.core = options.core.copy_with(recursive: true)
       when "links"

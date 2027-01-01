@@ -527,13 +527,15 @@ module AgeSh
           -h, --help         Show this help
 
         Direct copies use -az by default; --no-OPTION takes a part away, e.g.
-        --no-compress or --no-owner.
+        --no-compress or --no-owner. Device nodes and fifos are copied only
+        with -D, unlike stock rsync's -a.
 
         Transfer options (as in rsync; -l, -p and -i are age-cp's own):
-          -a, --archive      -rlptgoD: recursive, links, perms, times, group,
-                             owner, devices and specials
-          -r, --recursive    --links, --perms, -t/--times, -g/--group,
-          -o/--owner, -D     --devices and --specials, one by one
+          -a, --archive      -rlptgo: recursive, links, perms, times, group,
+                             owner
+          -r, --recursive    --links, --perms, -t/--times, -g/--group and
+          -o/--owner         --owner, one by one
+          -D                 --devices and --specials (opt-in)
           -z, --compress     -c, --checksum     -u, --update
           -n, --dry-run      --delete           --bwlimit=RATE (KiB/s)
           -P                 --partial and --progress

@@ -58,6 +58,49 @@ describe "age-cp direct copies over a real session" do
     end
   end
 
+  it "leaves device nodes and fifos out unless -D is given" do
+    skip copy_spec_far_end_skip_reason.to_s if copy_spec_far_end_skip_reason
+    with_copy_server do |port, client|
+      user = copy_spec_username
+      src = File.tempname("agesh-copy-specials")
+      sinks = [] of String
+      begin
+        Dir.mkdir_p(src)
+        assert_equal 0, LibC.mkfifo(File.join(src, "pipe"), 0o600)
+        chardev = File.join(src, "zero")
+        major, minor = 1, 5
+        dev = (minor & 0xff) | ((major & 0xff) << 8) | ((minor & ~0xff) << 12)
+        chardev_possible = 0 == LibC.mknod(chardev, LibC::S_IFCHR | 0o666, dev)
+
+        pull_into = ->(args : Array(String)) do
+          sink = File.tempname("agesh-copy-sink")
+          Dir.mkdir_p(sink)
+          sinks << sink
+          plan = AgeSh::CopyCLI::DirectPlan.new(false, "127.0.0.1", port, user, sink, "#{src}/")
+          assert_equal 0, AgeSh::CopyCLI.run_direct_copy(copy_spec_options(user, port, args), plan, client.identity)
+          sink
+        end
+
+        # The default flags create neither the fifo nor a device node.
+        plain = pull_into.call([] of String)
+        refute File.exists?(File.join(plain, "pipe"))
+        refute File.exists?(File.join(plain, "zero"))
+
+        # An explicit -D still creates them.
+        devices = pull_into.call(["-D"])
+        assert File.exists?(File.join(devices, "pipe"))
+        assert File.exists?(File.join(devices, "zero")) if chardev_possible
+
+        # --no-D takes -D away again.
+        off = pull_into.call(["-D", "--no-D"])
+        refute File.exists?(File.join(off, "pipe"))
+      ensure
+        FileUtils.rm_rf(src) rescue nil
+        sinks.each { |sink| FileUtils.rm_rf(sink) rescue nil }
+      end
+    end
+  end
+
   it "refuses a source the far end does not hold, with a failure status" do
     skip copy_spec_far_end_skip_reason.to_s if copy_spec_far_end_skip_reason
     with_copy_server do |port, client|
