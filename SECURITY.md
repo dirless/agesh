@@ -35,6 +35,15 @@ does not protect against one who already controls the client or server host,
 the user's shell, or `~/.age/authorized_keys`. See [PROTOCOL.md](PROTOCOL.md)
 for the design and its known limitations.
 
+A connection that is partitioned silently — a NAT timeout, a pulled cable, a
+black-holed route — delivers no FIN or RST, so both ends run TCP keepalive.
+The server gives up on a client that went quiet after about two minutes of
+probes; the client gives up on a black-holed server after about thirty seconds
+(15 s idle, then 3 probes 5 s apart), restores the terminal from raw mode and
+exits non-zero. An idle session therefore cannot hold the client's tty raw
+indefinitely, and a live but idle peer's kernel answers the probes, so it is
+never cut off.
+
 ### File copy
 
 `age-cp` parses the peer's rsync protocol with the `openrsync-crystal-core`

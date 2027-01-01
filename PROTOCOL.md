@@ -263,9 +263,12 @@ files do not apply to commands.
   `LibC`. It dies with the server (`PR_SET_PDEATHSIG`), closes inherited
   descriptors and resets signals before `execve`.
 - **Disconnects.** A vanished client ends its session, even if the child is not
-  reading input. A network partition on an idle connection is detected after
-  about two minutes of TCP keepalive. A slow child never cuts off a live client.
-  A command sees end of input only if the client ends it.
+  reading input. A network partition on an idle connection is detected by TCP
+  keepalive on both ends: the server gives up on a client that went quiet after
+  about two minutes of probes, and the client on a black-holed server after
+  about thirty seconds (15 s idle, then 3 probes 5 s apart), which restores the
+  terminal from raw mode and exits non-zero. A slow child never cuts off a live
+  client. A command sees end of input only if the client ends it.
 - **Background processes.** A command that exits normally leaves detached
   processes alone, as with `ssh`. Processes still holding its output, or running
   at disconnect, get SIGTERM then SIGKILL through the process group. After the

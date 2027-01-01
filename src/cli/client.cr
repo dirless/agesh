@@ -53,6 +53,9 @@ module AgeSh
       begin
         socket = TCPSocket.new(config.host, config.port, connect_timeout: CONNECT_TIMEOUT)
         socket.tcp_nodelay = true
+        # Dead-peer detection from here on: a silently partitioned peer would
+        # otherwise keep the tty raw and swallow keystrokes into a dead socket.
+        Client::Keepalive.apply(socket)
         socket.read_timeout = PROTOCOL_TIMEOUT
 
         # Phases 1-3 run under one absolute deadline: a peer that dribbles bytes
