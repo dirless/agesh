@@ -663,11 +663,35 @@ module AgeSh
         error
       end
 
+      # The collected group-name buffer stops growing here. Growing past it
+      # refuses with ENOMEM instead of wrapping: the old `needed &* 2` wrapped
+      # negative past ~1 GiB and LibC::SizeT.new raised inside the helper. No
+      # real set of group names comes near this.
+      MAX_NAMES_BYTES = 64 * 1024 * 1024
+
+      # One name is at most this long in the buffers these lookups use:
+      # getgrgid_r caps a group entry at 1 MiB. c_length saturates there rather
+      # than let a longer string overflow the Int32 lengths or raise.
+      MAX_NAME_LEN = 1_048_576
+
+      # The capacity to grow the names buffer to when `needed` bytes must fit,
+      # or 0 when that is past MAX_NAMES_BYTES and the caller must refuse with
+      # ENOMEM. The growth doubles but stops at MAX_NAMES_BYTES, so the result
+      # is never negative (the old `needed &* 2` wrapped past ~1 GiB and
+      # LibC::SizeT.new raised inside the helper). `needed` is at most
+      # MAX_NAMES_BYTES + MAX_NAME_LEN here, well under Int32::MAX, so even the
+      # doubled value cannot overflow.
+      def self.grow_capacity(needed : Int32) : Int32
+        return 0 if needed > MAX_NAMES_BYTES
+        needed > (MAX_NAMES_BYTES >> 1) ? MAX_NAMES_BYTES : needed &* 2
+      end
+
       private def self.push_name(names : Pointer(LibBlocking::Names), name : Pointer(UInt8)) : Int32
         length = c_length(name)
         needed = names.value.used &+ length &+ 1
         if needed > names.value.capacity
-          capacity = needed &* 2
+          capacity = grow_capacity(needed)
+          return Errno::ENOMEM.value if capacity == 0
           grown = LibC.realloc(names.value.text.as(Void*), LibC::SizeT.new(capacity)).as(UInt8*)
           return Errno::ENOMEM.value if grown.null?
           names.value.text = grown
@@ -763,8 +787,15 @@ module AgeSh
         job.value.status = 0
       end
 
-      private def self.c_length(text : Pointer(UInt8)) : Int32
-        text.null? ? 0 : LibC.strlen(text.as(LibC::Char*)).to_i32!
+      # The length of a NUL-terminated string as an Int32, saturating at
+      # MAX_NAME_LEN so a length past it cannot overflow the Int32 lengths the
+      # work functions add up, nor raise (the old `to_i32!` would). No name
+      # these lookups return is this long: getgrgid_r caps a group entry at
+      # 1 MiB, passwd fields live in a 16 KiB buffer, realpath in its own.
+      def self.c_length(text : Pointer(UInt8)) : Int32
+        return 0 if text.null?
+        length = LibC.strlen(text.as(LibC::Char*))
+        length > MAX_NAME_LEN ? MAX_NAME_LEN : length.to_i32
       end
 
       # Copies `length` bytes and a NUL; returns where the next string goes.

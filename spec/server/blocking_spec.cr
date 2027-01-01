@@ -657,4 +657,48 @@ describe AgeSh::Server::Blocking do
       end
     {% end %}
   end
+
+  # PR-3: the group-name buffer of work_group_names grows by doubling, but it
+  # must saturate and refuse instead of wrapping Int32. A helper's body cannot
+  # let an exception unwind, so the OverflowError the old `needed &* 2` plus
+  # LibC::SizeT.new raised would abort the process or poison a pool slot.
+  describe "the group name buffer saturation" do
+    it "doubles the capacity while there is room, and stops at the cap" do
+      cap = AgeSh::Server::Blocking::MAX_NAMES_BYTES
+      assert_equal 512, AgeSh::Server::Blocking.grow_capacity(256)
+      assert_equal cap, AgeSh::Server::Blocking.grow_capacity(cap >> 1)
+      assert_equal cap, AgeSh::Server::Blocking.grow_capacity(cap - 1)
+    end
+
+    it "refuses instead of wrapping once the buffer would outgrow the cap" do
+      cap = AgeSh::Server::Blocking::MAX_NAMES_BYTES
+      # Past the cap there is no capacity to hand back: the caller refuses with
+      # ENOMEM before allocating anything.
+      assert_equal 0, AgeSh::Server::Blocking.grow_capacity(cap + 1)
+      # The values that made the old `needed &* 2` wrap negative and raise in
+      # LibC::SizeT.new are refused too, not wrapped.
+      assert_equal 0, AgeSh::Server::Blocking.grow_capacity((Int32::MAX // 2) + 1)
+      assert_equal 0, AgeSh::Server::Blocking.grow_capacity(Int32::MAX)
+    end
+
+    it "never hands back a capacity that could wrap or raise in SizeT.new" do
+      cap = AgeSh::Server::Blocking::MAX_NAMES_BYTES
+      (1..26).each do |shift|
+        needed = (cap >> shift) + 1
+        capacity = AgeSh::Server::Blocking.grow_capacity(needed)
+        assert capacity > 0, "needed=#{needed} gave #{capacity}"
+        assert capacity >= needed, "needed=#{needed} gave #{capacity}"
+        assert capacity <= cap, "needed=#{needed} gave #{capacity}"
+        # The conversion that raised inside the helper when the capacity wrapped.
+        assert_equal capacity.to_u64, LibC::SizeT.new(capacity).to_u64
+      end
+    end
+
+    it "saturates a group name's length at the cap instead of raising" do
+      len = AgeSh::Server::Blocking::MAX_NAME_LEN
+      text = Bytes.new(len + 16, 'a'.ord.to_u8)
+      text[len + 8] = 0_u8 # NUL-terminated; strlen is len + 8, past the cap
+      assert_equal len, AgeSh::Server::Blocking.c_length(text.to_unsafe)
+    end
+  end
 end
