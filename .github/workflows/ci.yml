@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+env:
+  # Pinned to the compiler the release is built with (the crystallang/crystal
+  # image in the justfile's build-static-with-docker), so test and lint results
+  # correspond to the shipped toolchain. Bump it together with that image.
+  CRYSTAL_VERSION: "1.22.3"
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -18,7 +24,7 @@ jobs:
           persist-credentials: false
       - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
         with:
-          crystal: latest
+          crystal: ${{ env.CRYSTAL_VERSION }}
       - run: shards install --frozen
       - run: crystal tool format --check src/ spec/
       - run: crystal run lib/ameba/bin/ameba.cr
@@ -50,16 +56,13 @@ jobs:
 
   spec:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        crystal: [latest, nightly]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
         with:
-          crystal: ${{ matrix.crystal }}
+          crystal: ${{ env.CRYSTAL_VERSION }}
       - run: shards install --frozen
       - run: crystal spec
 
