@@ -84,7 +84,7 @@ module AgeSh
         # The address is read first, so that a failure after it can name it.
         client_addr = client.remote_address
         raw_address = client_addr.address
-        address = SourceKey.of(raw_address)
+        address = SourceKey.of(raw_address, @config.source_ipv6_prefix)
 
         if @penalties.penalized?(address)
           refuse(client, client_addr, "penalized", "source #{address} is penalized after failed attempts")

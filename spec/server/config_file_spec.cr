@@ -132,10 +132,12 @@ describe AgeSh::Server::ConfigFile do
         deny_groups = []
         root_login = false
         locked_logins = false
+        source_ipv6_prefix = 56
         TOML
         config = AgeSh::Server::ArgParser.parse(["-c", path])
         assert_equal "::1", config.bind_address
         assert_equal 2300, config.port
+        assert_equal 56, config.source_ipv6_prefix
         assert_equal ["a", "b"], config.access.allow_users
         refute config.access.permit_root?
         refute config.access.permit_locked?
@@ -296,6 +298,7 @@ describe AgeSh::Server::ConfigFile do
         %(ipv6 = "yes"),
         %(root_login = 1),
         %(locked_logins = 1),
+        %(source_ipv6_prefix = "48"),
         %(allow_users = "alice"),
         %(deny_groups = [1, 2]),
         %(deny_users = {a = 1}),
@@ -310,6 +313,7 @@ describe AgeSh::Server::ConfigFile do
 
     it "refuses invalid values" do
       {"port = 0", "port = 65536", "port = -1", %(bind = ""), %(host_key = ""),
+       "source_ipv6_prefix = 0", "source_ipv6_prefix = 129",
        %(allow_users = [""]), %(allow_users = ["a,b"]), %(deny_users = ["a b"]),
        %(deny_groups = ["a\\nb"])}.each do |line|
         refused(line + "\n") { |message| assert_includes message, ":1:" }

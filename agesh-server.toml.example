@@ -54,3 +54,10 @@
 # "!" and only a key are refused too. Linux only; the server reads the shadow
 # entry, so it has to run as root.
 #locked_logins = true
+
+# How an IPv6 address is grouped into a source: its first bits. Connection
+# limits and penalties count one source per IPv4 address or per IPv6 prefix.
+# The default /48 covers a typical ISP delegation (/56 or /48); a narrower
+# prefix would let one holder of a /56 or /48 present many independent sources
+# and defeat the per-source limits. 1 to 128.
+#source_ipv6_prefix = 48

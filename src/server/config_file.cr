@@ -36,7 +36,7 @@ module AgeSh
       # than this is refused before the parser sees it.
       MAX_NESTING = 16
 
-      KEYS = %w[bind ipv6 port host_key allow_users allow_groups deny_users deny_groups root_login locked_logins]
+      KEYS = %w[bind ipv6 port host_key allow_users allow_groups deny_users deny_groups root_login locked_logins source_ipv6_prefix]
 
       # What the file sets; nil is a key the file leaves out.
       struct Settings
@@ -50,6 +50,7 @@ module AgeSh
         getter deny_groups : Array(String)?
         getter root_login : Bool?
         getter locked_logins : Bool?
+        getter source_ipv6_prefix : Int32?
         # The file these came from and the line of each key in it, so a rule
         # that fails on the merged settings can still name its source.
         getter path : String?
@@ -73,6 +74,7 @@ module AgeSh
           @deny_groups : Array(String)? = nil,
           @root_login : Bool? = nil,
           @locked_logins : Bool? = nil,
+          @source_ipv6_prefix : Int32? = nil,
           @path : String? = nil,
           @lines = {} of String => Int32,
         )
@@ -127,6 +129,7 @@ module AgeSh
           deny_groups: attempt(errors, lines, "deny_groups") { names(table, "deny_groups", contents, path) },
           root_login: attempt(errors, lines, "root_login") { bool(table, "root_login", contents, path) },
           locked_logins: attempt(errors, lines, "locked_logins") { bool(table, "locked_logins", contents, path) },
+          source_ipv6_prefix: attempt(errors, lines, "source_ipv6_prefix") { source_prefix(table, contents, path) },
           path: path, lines: lines,
         )
         raise ConfigError.new(errors.sort_by(&.[0]).map(&.[1])) unless errors.empty?
@@ -166,6 +169,16 @@ module AgeSh
         number = value.as_i64? || raise error(path, contents, "port", "must be an integer")
         unless Args::MIN_PORT <= number <= Args::MAX_PORT
           raise error(path, contents, "port", "#{number} is outside #{Args::MIN_PORT}..#{Args::MAX_PORT}")
+        end
+        number.to_i32
+      end
+
+      # The IPv6 source prefix, 1 to 128 bits (see SourceKey).
+      private def self.source_prefix(table : TOML::Table, contents : String, path : String) : Int32?
+        return unless value = table["source_ipv6_prefix"]?
+        number = value.as_i64? || raise error(path, contents, "source_ipv6_prefix", "must be an integer")
+        unless SourceKey::MIN_PREFIX <= number <= SourceKey::MAX_PREFIX
+          raise error(path, contents, "source_ipv6_prefix", "#{number} is outside #{SourceKey::MIN_PREFIX}..#{SourceKey::MAX_PREFIX}")
         end
         number.to_i32
       end

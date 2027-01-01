@@ -15,6 +15,12 @@ describe AgeSh::Server::Config do
     assert_equal 8, config.max_connections_per_address
     assert_equal 32, config.max_unauthenticated
     assert_equal 3, config.max_unauthenticated_per_address
+    assert_equal 48, config.source_ipv6_prefix
+  end
+
+  it "refuses an IPv6 source prefix outside 1..128" do
+    assert_raises(ArgumentError) { AgeSh::Server::Config.new(source_ipv6_prefix: 0) }
+    assert_raises(ArgumentError) { AgeSh::Server::Config.new(source_ipv6_prefix: 129) }
   end
 
   it "takes its own bind address, deadline and limit" do
@@ -90,6 +96,25 @@ describe AgeSh::Server::AddressLimiter do
 
   it "rejects a limit that would never let a connection in" do
     assert_raises(ArgumentError) { AgeSh::Server::AddressLimiter.new(0) }
+  end
+
+  it "counts one address-limiter slot per IPv6 source prefix" do
+    limiter = AgeSh::Server::AddressLimiter.new(1)
+    # Two addresses of one /48 are one source and share the single slot; a
+    # different /48 is its own source.
+    first = AgeSh::Server::SourceKey.of("2001:db8:1:2::1")
+    same = AgeSh::Server::SourceKey.of("2001:db8:1:2::2")
+    other = AgeSh::Server::SourceKey.of("2001:db8:2::1")
+    first.must_equal same
+    first.wont_equal other
+
+    assert limiter.try_acquire(first)
+    refute limiter.try_acquire(same)
+    # A different /48 is its own source and gets its own slot.
+    assert limiter.try_acquire(other)
+    refute limiter.try_acquire(other)
+    limiter.release(first)
+    assert limiter.try_acquire(same)
   end
 end
 

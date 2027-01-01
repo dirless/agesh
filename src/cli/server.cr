@@ -110,9 +110,9 @@ module AgeSh
         Configuration:
           With -c, the keys bind, ipv6, port, host_key, allow_users,
           allow_groups, deny_users, deny_groups, root_login (false is the
-          same as --no-root-login) and locked_logins (false is the same as
-          --no-locked-logins) are read from a TOML file; see
-          agesh-server.toml.example. A command-line option overrides the file's
+          same as --no-root-login), locked_logins (false is the same as
+          --no-locked-logins) and source_ipv6_prefix are read from a TOML
+          file; see agesh-server.toml.example. A command-line option overrides the file's
           value for the same setting, and a list option replaces the file's
           list rather than adding to it. --ipv6, --no-root-login and
           --no-locked-logins can only turn a setting on. Each override of a
@@ -130,7 +130,8 @@ module AgeSh
           start. Clients pin its public half in ~/.age/known_hosts and refuse
           a server that presents a different one.
 
-          Connection limits count a source by its IPv4 address or IPv6 /64.
+          Connection limits count a source by its IPv4 address or IPv6 prefix
+          (source_ipv6_prefix in the config file, /48 by default).
           A source whose connection ends without authenticating is refused
           for a while (5 s, or 30 s after a timeout, doubling up to 10 min).
         HELP

@@ -145,7 +145,8 @@ module AgeSh
           flags.list("--deny-users", file.deny_users), flags.list("--deny-groups", file.deny_groups),
           permit_root, permit_locked)
         Config.new(bind_address(flags.bind, file, ipv6), flags.port || file.port || Constants::DEFAULT_PORT,
-          host_key_path: flags.host_key || file.host_key || HostKey.default_path, ipv6: ipv6, access: access)
+          host_key_path: flags.host_key || file.host_key || HostKey.default_path, ipv6: ipv6, access: access,
+          source_ipv6_prefix: file.source_ipv6_prefix || Config::SOURCE_IPV6_PREFIX)
       end
 
       # Refusing locked accounts needs shadow(5). Where there is none the option

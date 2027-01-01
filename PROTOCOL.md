@@ -292,7 +292,9 @@ files do not apply to commands.
 | Connections | 64, at most 8 per source |
 | Unauthenticated connections | 32, at most 3 per source |
 
-A source is an IPv4 address or an IPv6 /64.
+A source is an IPv4 address or an IPv6 prefix (`source_ipv6_prefix`, /48 by
+default: a typical ISP delegation is a /56 or a /48, and a group narrower than
+the delegation would let one holder present many independent sources).
 
 When slots are full, a new connection evicts the oldest unauthenticated
 connection of the heaviest source, so silent peers cannot lock out logins.
@@ -306,7 +308,9 @@ after a timeout), doubling up to 10 minutes and forgotten after 10 quiet minutes
 An eviction counts only if the connection was open for 2 s or more, and its
 penalty is the base one: it neither doubles nor raises the doubling streak, so
 arranged evictions cannot walk a source to the cap. Loopback is exempt. The
-table holds 65536 sources; when full, the sixteenth ending soonest is dropped.
+table holds 65536 sources; when full, expired entries are swept and a new
+offence is not recorded rather than dropping an active penalty of another
+source, so a flood of new sources cannot mass-forgive the penalties held.
 
 ### Sessions
 

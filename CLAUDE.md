@@ -91,7 +91,7 @@ On the data channel:
 | `Server::ProcessGroup` | The child's process group, signallable through a pidfd after the child was reaped. |
 | `Server::Config` | Limits, deadlines and paths, plus `ConnectionLimiter` and `AddressLimiter`. |
 | `Server::ConfigFile` / `Server::ArgParser` | The TOML config file (`-c`), read and parsed strictly, and the command line that overrides it. |
-| `Server::SourceKey` / `Server::PenaltyBox` | Source grouping (IPv4 address, IPv6 /64) and per-source penalties for connections that end unauthenticated; the `Listener` refuses penalized sources at accept. |
+| `Server::SourceKey` / `Server::PenaltyBox` | Source grouping (IPv4 address, IPv6 prefix, /48 by default) and per-source penalties for connections that end unauthenticated; the `Listener` refuses penalized sources at accept. A full penalty table refuses new offences rather than dropping active penalties. |
 | `Server::LogThrottle` | Rate-limits repeated log lines (listener refusals, refused `authorized_keys` files). |
 | `Server::AccessPolicy` | `--allow-users`/`--allow-groups`/`--deny-users`/`--deny-groups`/`--no-root-login`, checked after authentication next to `AccountPolicy`. |
 | `Server::Utmp` | utmp/wtmp records for PTY sessions (root, glibc x86_64 only; no-op elsewhere). |

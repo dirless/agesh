@@ -35,6 +35,13 @@ module AgeSh
       # cap above; an honest client only occupies a slot while it authenticates.
       MAX_UNAUTHENTICATED_PER_ADDRESS = 3
 
+      # How an IPv6 address is grouped into a source: by its first bits. The
+      # default covers a typical ISP delegation (/56 at home, /48 at business);
+      # a narrower group would let one holder of a /56 or /48 present many
+      # independent sources and defeat the per-source limits and the penalty
+      # box. See SourceKey.
+      SOURCE_IPV6_PREFIX = SourceKey::DEFAULT_PREFIX
+
       # Per-source penalties (see PenaltyBox): the first penalty for a failed
       # authentication and for a connection that timed out, doubling per
       # repeat up to the cap; how long a quiet source is remembered; the table
@@ -65,6 +72,8 @@ module AgeSh
       getter max_connections_per_address : Int32
       getter max_unauthenticated : Int32
       getter max_unauthenticated_per_address : Int32
+      # The first bits of an IPv6 address that identify a source (SourceKey).
+      getter source_ipv6_prefix : Int32
       # The long-term key a client pins to recognise this server.
       getter host_key_path : String
       # Whether the server may listen on an IPv6 address.
@@ -87,6 +96,7 @@ module AgeSh
         @host_key_path : String = HostKey.default_path,
         @max_unauthenticated : Int32 = MAX_UNAUTHENTICATED,
         @max_unauthenticated_per_address : Int32 = MAX_UNAUTHENTICATED_PER_ADDRESS,
+        @source_ipv6_prefix : Int32 = SOURCE_IPV6_PREFIX,
         @ipv6 : Bool = false,
         @nologin_path : String = AccountPolicy::NOLOGIN_PATH,
         @penalty_auth_failure : Time::Span = PENALTY_AUTH_FAILURE,
@@ -101,6 +111,9 @@ module AgeSh
         @preauth_deadline : Time::Span = PREAUTH_DEADLINE,
         @rekey_min_gap : Time::Span = Rekey::SERVER_MIN_GAP,
       )
+        unless SourceKey::MIN_PREFIX <= @source_ipv6_prefix <= SourceKey::MAX_PREFIX
+          raise ArgumentError.new("IPv6 source prefix must be in #{SourceKey::MIN_PREFIX}..#{SourceKey::MAX_PREFIX}")
+        end
       end
     end
 
