@@ -61,6 +61,41 @@ describe AgeSh::Crypto::PQKey do
     assert_raises(AgeSh::Error) { PQ.parse_secret("AGE-SECRET-KEY-PQ-1" + "Q" * 3000) }
   end
 
+  it "bounds decoding at the exact encoded key length" do
+    assert_equal Age::Bech32.encoded_length(PQ::PUBLIC_HRP, PQ::PUBLIC_KEY_SIZE), PQ::MAX_PUBLIC_KEY_CHARS
+    assert_equal Age::Bech32.encoded_length(PQ::SECRET_HRP, PQ::SECRET_KEY_SIZE), PQ::MAX_SECRET_KEY_CHARS
+  end
+
+  it "refuses strings past the encoded bound even when the character count fits" do
+    # 1959 characters but 1960 bytes: the decoder's byte bound (the
+    # max_length agesh passes) refuses it before any decoding work, so the
+    # character-count pre-check never fires.
+    wide = "age1pq1" + "q" * 1951 + "\u00e9"
+    assert_equal PQ::MAX_PUBLIC_KEY_CHARS, wide.size
+    err = assert_raises(AgeSh::Error) { PQ.parse_public(wide) }
+    refute_match(/Public key is too long/, err.message.to_s)
+
+    # Same shape for the secret key: 77 characters, 78 bytes.
+    wide_secret = "AGE-SECRET-KEY-PQ-1" + "Q" * 57 + "\u00e9"
+    assert_equal PQ::MAX_SECRET_KEY_CHARS, wide_secret.size
+    err = assert_raises(AgeSh::Error) { PQ.parse_secret(wide_secret) }
+    refute_match(/Invalid secret key: too long/, err.message.to_s)
+  end
+
+  it "refuses tagged identity encodings in either case" do
+    # A payload short enough to pass the length pre-check, so the refusal is
+    # the HRP check, not a side effect of the tagged HRPs being longer than
+    # the secret key cap.
+    seed = Random::Secure.random_bytes(16)
+    ["age-secret-key-tag-", "age-secret-key-tagpq-"].each do |hrp|
+      upper = Age::Bech32.encode(hrp, seed).upcase
+      [upper, upper.downcase].each do |text|
+        err = assert_raises(AgeSh::Error) { PQ.parse_secret(text) }
+        assert_match(/expected an/, err.message.to_s)
+      end
+    end
+  end
+
   it "turns garbage and bad checksums into AgeSh::Error" do
     _, public = PQ.generate
     secret, _ = PQ.generate

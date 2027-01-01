@@ -418,7 +418,7 @@ data is the rsync protocol's own bytes in data records.
 
 ## Known limitations
 
-- **No independent audit**, of agesh or of `age-crystal` (pinned at 0.9.0).
+- **No independent audit**, of agesh or of `age-crystal` (pinned at 0.9.2).
   `age-crystal` does not guarantee constant-time behaviour. It is tested against
   Project Wycheproof vectors and with ctgrind-style checks, which is not proof.
 - **Quantum attackers.** X25519 only helps against classical attackers. Against a

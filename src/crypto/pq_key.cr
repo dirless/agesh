@@ -15,10 +15,12 @@ module AgeSh
       SECRET_KEY_SIZE         =   32
       CIPHERTEXT_SIZE         = 1120
       SHARED_SECRET_SIZE      =   32
-      # HRP (6) + "1" + 1946 data characters + 6 checksum characters.
-      MAX_PUBLIC_KEY_CHARS = 1959
-      # HRP (18) + "1" + 52 data characters + 6 checksum characters.
-      MAX_SECRET_KEY_CHARS = 77
+      # Exact encoded lengths: HRP + "1" + data characters + 6 checksum
+      # characters. They double as the `max_length` bound handed to the
+      # decoder, so an over-long string is refused before any decoding work
+      # runs (age-crystal 0.9.1 bounds parsing this way).
+      MAX_PUBLIC_KEY_CHARS = Age::Bech32.encoded_length(PUBLIC_HRP, PUBLIC_KEY_SIZE)
+      MAX_SECRET_KEY_CHARS = Age::Bech32.encoded_length(SECRET_HRP, SECRET_KEY_SIZE)
 
       REJECTED = "X-Wing key exchange rejected"
 
@@ -43,7 +45,7 @@ module AgeSh
           raise AgeSh::Error.new("Public key is too long (an age1pq key is #{MAX_PUBLIC_KEY_CHARS} characters)")
         end
         hrp, bytes = begin
-          Age::Bech32.decode(text, max_length: nil)
+          Age::Bech32.decode(text, max_length: MAX_PUBLIC_KEY_CHARS)
         rescue ex : Age::Error
           raise AgeSh::Error.new("Invalid public key: #{ex.message}")
         end
@@ -63,7 +65,7 @@ module AgeSh
           raise AgeSh::Error.new("Invalid secret key: too long")
         end
         hrp, bytes = begin
-          Age::Bech32.decode(text, max_length: nil)
+          Age::Bech32.decode(text, max_length: MAX_SECRET_KEY_CHARS)
         rescue Age::Error
           # The decoder's message can quote a character of the input, and the
           # input is a secret, so it is not passed on.
