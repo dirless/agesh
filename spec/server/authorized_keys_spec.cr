@@ -199,6 +199,24 @@ describe AgeSh::AuthorizedKeys do
       end
     end
 
+    it "refuses a home directory owned by another account" do
+      # The home is the root of the key file's path: whoever owns it can plant
+      # a .age of their own there, so it must belong to the account the session
+      # is for or to root. Changing an owner needs root.
+      skip "needs root to own the home as another account" unless LibC.geteuid == 0
+      key = age_recipient(0_u8)
+      with_authorized_keys("#{key}\n") do |path|
+        home = File.dirname(File.dirname(path))
+        File.chown(home, 65534)
+        begin
+          assert AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
+          refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+        ensure
+          File.chown(home, spec_uid)
+        end
+      end
+    end
+
     it "says a key file that does not exist is not a permission problem" do
       path = File.join(Dir.tempdir, "agesh-authorized-keys-absent-#{Random.rand(1_000_000)}")
       assert_nil AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
@@ -236,6 +254,32 @@ describe AgeSh::AuthorizedKeys do
         ensure
           File.delete(path)
           File.rename(target, path)
+        end
+      end
+    end
+
+    it "refuses a .age directory that is a symlink, even when the target holds a valid key" do
+      # The finding's attack: ~user/.age links to a directory elsewhere — root
+      # owned when the suite runs as root — whose authorized_keys is valid, so
+      # the link would hand the session over to whoever planted it.
+      key = age_recipient(0_u8)
+      with_authorized_keys("#{key}\n") do |path|
+        home = File.dirname(File.dirname(path))
+        dir = File.dirname(path)
+        target = File.join(home, ".age-elsewhere")
+        Dir.mkdir(target, 0o700)
+        File.write(File.join(target, "authorized_keys"), "#{key}\n")
+        File.chmod(File.join(target, "authorized_keys"), 0o600)
+        File.rename(dir, "#{dir}-real")
+        File.symlink(target, dir)
+        begin
+          refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+          assert AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
+        ensure
+          File.delete(dir)
+          File.rename("#{dir}-real", dir)
+          File.delete(File.join(target, "authorized_keys"))
+          Dir.delete(target)
         end
       end
     end
