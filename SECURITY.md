@@ -57,3 +57,6 @@ session, but the copy still trusts its bytes as little as the protocol allows:
   later `open(O_WRONLY)` by other tools. Pass `-D` when the source is trusted
   and the nodes must come through; creating a device node needs the receiving
   end to be root anyway.
+- Native compression and checksum libraries (`liblz4`, `libxxhash`) are not
+  loaded by default: the copy path uses pure-Crystal implementations, and a
+  build that wants the host libraries must opt in with `-Dallow_native_dlopen`.
