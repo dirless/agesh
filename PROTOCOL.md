@@ -290,15 +290,17 @@ A source is an IPv4 address or an IPv6 /64.
 
 When slots are full, a new connection evicts the oldest unauthenticated
 connection of the heaviest source, so silent peers cannot lock out logins.
-Authenticated connections are never evicted.
+Authenticated connections are never evicted, and an eviction penalizes its
+victim only with the base penalty, never an escalated one.
 
 ### Penalties
 
 A source whose connection ends without authenticating is refused for 5 s (30 s
 after a timeout), doubling up to 10 minutes and forgotten after 10 quiet minutes.
-An eviction counts only if the connection was open for 2 s or more. Loopback is
-exempt. The table holds 65536 sources; when full, the sixteenth ending soonest is
-dropped.
+An eviction counts only if the connection was open for 2 s or more, and its
+penalty is the base one: it neither doubles nor raises the doubling streak, so
+arranged evictions cannot walk a source to the cap. Loopback is exempt. The
+table holds 65536 sources; when full, the sixteenth ending soonest is dropped.
 
 ### Sessions
 

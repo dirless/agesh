@@ -70,7 +70,10 @@ module AgeSh
 
       # Records an offense: the penalty is `base` doubled once per earlier
       # offense still remembered, capped at the maximum. Returns its length.
-      def penalize(source : String, base : Time::Span) : Time::Span
+      # With `escalating` false the offense neither counts toward the streak
+      # nor doubles from it, so its wait is `base` itself: an eviction victim
+      # is penalized, but arranged evictions cannot walk a source to the cap.
+      def penalize(source : String, base : Time::Span, escalating : Bool = true) : Time::Span
         now = @clock.call
         @mutex.synchronize do
           entry = @entries[source]?
@@ -83,12 +86,14 @@ module AgeSh
           end
 
           duration = base
-          offenses.times do
-            duration *= 2
-            break if duration >= @max_penalty
+          if escalating
+            offenses.times do
+              duration *= 2
+              break if duration >= @max_penalty
+            end
           end
           duration = @max_penalty if duration > @max_penalty
-          @entries[source] = Entry.new(offenses + 1, now + duration)
+          @entries[source] = Entry.new(escalating ? offenses + 1 : offenses, now + duration)
           duration
         end
       end

@@ -209,6 +209,50 @@ describe "pre-authentication eviction" do
       assert held_open?(harness.connect("127.0.0.3")), "the young victim was penalized"
     end
   end
+
+  # An attacker with many source identities can arrange evictions of one chosen
+  # victim. The eviction penalty must not double per arranged eviction, or the
+  # victim walks to the sticky cap and stays locked out.
+  it "does not let arranged evictions escalate a victim toward the cap" do
+    clock = EvictionClock.new
+    config = AgeSh::Server::Config.new(
+      max_unauthenticated: 4, max_unauthenticated_per_address: 1, penalize_loopback: true,
+      penalty_auth_failure: 1.minute, penalty_timeout: 1.minute)
+    with_harness(config, clock.proc) do |harness|
+      # Round one: the victim starts first, three younger single-slot sources
+      # fill the pool, and one more connection evicts the oldest of them all.
+      victim = harness.connect("127.0.0.2")
+      clock.advance(3.seconds)
+      fillers = (3..5).map { |i| harness.connect("127.0.0.#{i}") }
+      newcomer = harness.connect("127.0.0.6")
+      assert closed_by_server?(victim)
+      sleep 300.milliseconds
+      [newcomer, *fillers].each(&.close)
+      sleep 300.milliseconds
+      # Past the first penalty, but well inside the window that remembers the
+      # offense, as an attacker retrying would be.
+      clock.advance(1.minute + 1.second)
+
+      # Round two: the same victim, arranged the same way from fresh sources.
+      victim = harness.connect("127.0.0.2")
+      clock.advance(3.seconds)
+      fillers = (7..9).map { |i| harness.connect("127.0.0.#{i}") }
+      newcomer = harness.connect("127.0.0.10")
+      assert closed_by_server?(victim)
+      sleep 300.milliseconds
+      # The eviction still penalizes its victim.
+      assert closed_by_server?(harness.connect("127.0.0.2"), 500.milliseconds),
+        "the evicted victim was not penalized at all"
+      [newcomer, *fillers].each(&.close)
+      sleep 300.milliseconds
+
+      # One base penalty after the second eviction, the source may connect
+      # again: the arranged eviction did not double the wait.
+      clock.advance(1.minute + 1.second)
+      retrying = harness.connect("127.0.0.2")
+      assert held_open?(retrying), "the arranged evictions escalated the victim's penalty"
+    end
+  end
 end
 
 describe "pre-authentication deadline" do

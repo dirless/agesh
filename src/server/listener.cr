@@ -173,13 +173,15 @@ module AgeSh
       # deadline, the shorter one for any other failure (malformed messages, a
       # bad proof, an unauthorized key, or a drop before finishing; a bare
       # connect-and-close is not told apart, its first penalty is only the
-      # short one).
-      private def penalize(source : String, started : Time::Instant?) : Nil
+      # short one). An eviction victim gets the base penalty without the
+      # doubling streak, so arranged evictions cannot escalate a chosen source
+      # to the cap.
+      private def penalize(source : String, started : Time::Instant?, escalating : Bool = true) : Nil
         elapsed = @clock.call - (started || @clock.call)
         timed_out = elapsed >= {@config.preauth_timeout, @config.preauth_deadline}.min
         base = timed_out ? @config.penalty_timeout : @config.penalty_auth_failure
         return unless base > Time::Span.zero
-        if duration = @penalties.penalize(source, base)
+        if duration = @penalties.penalize(source, base, escalating: escalating)
           Logger.info("Penalizing #{source} for #{duration.total_seconds.to_i}s")
         end
       end
@@ -210,10 +212,10 @@ module AgeSh
 
           conn.run
           Logger.info("Connection closed from #{label}")
-          penalize(address, started) unless authenticated || exempt || preauth.forgiven?
+          penalize(address, started, escalating: !preauth.evicted?) unless authenticated || exempt || preauth.forgiven?
         rescue ex
           Logger.error("Connection handler error from #{label}: #{Sanitize.text(ex.message || "")}")
-          penalize(address, started) unless authenticated || exempt || preauth.forgiven?
+          penalize(address, started, escalating: !preauth.evicted?) unless authenticated || exempt || preauth.forgiven?
           client.close rescue nil
         ensure
           # Deregistering here is what keeps the watchdog's list bounded by the
