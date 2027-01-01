@@ -228,8 +228,8 @@ module AgeSh
         # thread: the lookup can block on the name service. The hash is wiped
         # there before the call ends and never reaches this thread; only whether
         # the password is locked and the expiry do.
-        private def self.shadow_refusal(username : String, permit_locked : Bool, uid : LibC::UidT, local : Bool,
-                                        pool : Blocking::Pool = Blocking.pool) : String?
+        def self.shadow_refusal(username : String, permit_locked : Bool, uid : LibC::UidT, local : Bool,
+                                pool : Blocking::Pool = Blocking.pool, root : Bool = LibC.geteuid == 0) : String?
           outcome = pool.call("uid:#{uid}", Blocking::SHADOW, username.to_slice, local: local)
           begin
             Blocking.require_done(outcome, "shadow lookup", username)
@@ -248,7 +248,6 @@ module AgeSh
             end
             return refusal
           end
-          error = 0 if error == -1
 
           # Locked accounts are refused on the strength of this entry, so
           # when it is wanted for that, not being able to read it is a refusal.
@@ -257,12 +256,15 @@ module AgeSh
             return AccessPolicy::REFUSAL
           end
 
-          # No shadow entry: there is no expiry to enforce.
-          return if {0, Errno::ENOENT.value, Errno::ESRCH.value}.includes?(error)
-          # Only root can read /etc/shadow. A server without it can only start
-          # sessions as itself, so it carries on; root refuses when libc reports
-          # the failure (some NSS setups report "no entry" instead).
-          return if LibC.geteuid != 0
+          # Only root can read /etc/shadow, and only a root server enforces the
+          # expiry (PROTOCOL.md). A server that is not root cannot read the entry
+          # for any account, so it has no expiry to enforce and carries on: it
+          # can only start sessions as itself. A root server must enforce the
+          # expiry, so an entry it cannot read is a refusal — including ENOENT or
+          # ESRCH, which a degraded name service or an entry that transiently
+          # disappeared also reports. An account expired with `chage -E 0` must
+          # not slip in because its entry could not be read at that moment.
+          return if !root
 
           Logger.error("Cannot read the shadow entry for user=#{Sanitize.text(username)}: #{Errno.new(error)}")
           UNKNOWN_REFUSAL

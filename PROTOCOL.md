@@ -220,7 +220,12 @@ or remove its `authorized_keys`.
 ### Accounts that are always refused
 
 - A shell named `nologin` or `false`.
-- Past the shadow expiry date (Linux, when the server runs as root).
+- Past the shadow expiry date (Linux, when the server runs as root). A root
+  server also refuses an account whose shadow entry cannot be read at all —
+  missing, or a name service that reports "no entry" — because its expiry
+  cannot be checked, so `chage -E 0` cannot be bypassed by making the entry
+  unreadable. A server that is not root cannot read shadow(5), so it does not
+  enforce expiry.
 - Any non-root account while `/etc/nologin` exists.
 
 `/etc/shells` is not consulted, an empty shell field means `/bin/sh`, and

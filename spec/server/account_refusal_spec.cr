@@ -209,6 +209,53 @@ describe AgeSh::Server::AccountPolicy do
     end
   end
 
+  {% if flag?(:linux) %}
+    # A pool that answers every lookup with a fixed status, so the shadow
+    # decision can be driven without reading the real /etc/shadow.
+    private class StubShadowPool < AgeSh::Server::Blocking::Pool
+      @status : Int32
+
+      def initialize(@status : Int32)
+        super(1, 1.second, 1)
+      end
+
+      def call(key : String, work : LibBlocking::Work, input : Bytes = Bytes.empty,
+               arg : Int64 = 0_i64, arg2 : Int64 = 0_i64,
+               closed : Proc(Bool) = AgeSh::Server::Blocking::NEVER_CLOSED,
+               timeout : Time::Span = 1.second, local : Bool = false) : AgeSh::Server::Blocking::Outcome
+        AgeSh::Server::Blocking::Outcome.new(AgeSh::Server::Blocking::Result::Done, @status)
+      end
+    end
+
+    # PROTOCOL.md: an account past its shadow expiry is always refused, and only
+    # a root server enforces the expiry. When the entry cannot be read at all —
+    # ENOENT or ESRCH from a degraded name service, or an entry that transiently
+    # disappeared — a root server must fail closed rather than let an account
+    # expired with `chage -E 0` slip in.
+    describe "an account whose shadow entry cannot be read" do
+      it "refuses when the entry is missing (ENOENT) and the server runs as root" do
+        refusal = AgeSh::Server::AccountPolicy.shadow_refusal(
+          "aged-account", true, LibC::UidT.new(1000), false,
+          pool: StubShadowPool.new(Errno::ENOENT.value), root: true)
+        assert_equal AgeSh::Server::AccountPolicy::UNKNOWN_REFUSAL, refusal
+      end
+
+      it "refuses on ESRCH too when the server runs as root" do
+        refusal = AgeSh::Server::AccountPolicy.shadow_refusal(
+          "aged-account", true, LibC::UidT.new(1000), false,
+          pool: StubShadowPool.new(Errno::ESRCH.value), root: true)
+        assert_equal AgeSh::Server::AccountPolicy::UNKNOWN_REFUSAL, refusal
+      end
+
+      it "carries on for a server that is not root, which cannot read shadow anyway" do
+        refusal = AgeSh::Server::AccountPolicy.shadow_refusal(
+          "aged-account", true, LibC::UidT.new(1000), false,
+          pool: StubShadowPool.new(Errno::ENOENT.value), root: false)
+        assert_nil refusal
+      end
+    end
+  {% end %}
+
   describe ".refusal with a nologin file" do
     it "refuses non-root accounts only, and only while the file exists" do
       with_nologin do |path|
