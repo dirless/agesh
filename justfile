@@ -46,24 +46,13 @@ lint:
 
 # --- Statically linked binaries ---
 #
-# Requires libzstd.a in .local/lib (Debian doesn't ship a static zstd library).
-# Build from source:
-#   git clone --depth 1 https://github.com/facebook/zstd.git /tmp/zstd
-#   cd /tmp/zstd && make lib-release
-#   mkdir -p .local/lib && cp lib/libzstd.a .local/lib/
-#
-# Note: intentionally omits --mcpu native for portable releases.
+# Every shard is pure Crystal (zstd compression is zstd.cr, MD5 comes from
+# beryl), so no static C libraries are needed. Note: intentionally omits
+# --mcpu native for portable releases.
 build-static:
   #!/usr/bin/env bash
   set -euo pipefail
   mkdir -p {{bin_dir}}
-  if [[ ! -f .local/lib/libzstd.a ]]; then
-    echo "  ⚠ .local/lib/libzstd.a not found — see justfile header for build instructions"
-    exit 1
-  fi
-  # Use LIBRARY_PATH so the linker resolves -lzstd from our local static lib.
-  # age-crystal v0.3.0+ is pure Crystal — no OpenSSL static libs required.
-  export LIBRARY_PATH="$PWD/.local/lib"
   static_flags="--release --no-debug --static"
   crystal build src/cli/server.cr  -o {{bin_dir}}/agesh-server $static_flags --threads {{ncpus}}
   crystal build src/cli/client.cr  -o {{bin_dir}}/agesh         $static_flags --threads {{ncpus}}
@@ -77,11 +66,11 @@ build-static:
 # architecture of the host (x86_64 or aarch64). The release workflow uses this.
 #
 # Supply chain: the image is pinned to a version tag *and* its manifest digest,
-# so a moved tag cannot change what goes into the binaries. The pin is updated
-# by hand when versions move.
+# so a moved tag cannot change what goes into the binaries, and nothing is
+# installed into the image at build time — every shard is pure Crystal, so the
+# only code the binaries link beyond the shards is the pinned image's own
+# toolchain. The pin is updated by hand when versions move.
 #
-# The image ships every static library the link needs except zstd, which only
-# age-cp uses and which is installed first.
 # Skips development dependencies (ameba) during shards install.
 build-static-with-docker:
   #!/usr/bin/env bash
@@ -94,8 +83,7 @@ build-static-with-docker:
     -v "$PWD":/src \
     -w /src \
     "$crystal_image" \
-    sh -ec 'apk add --no-cache zstd-static
-            shards install --without-development --frozen
+    sh -ec 'shards install --without-development --frozen
             for target in server:agesh-server client:agesh copy_main:age-cp; do
               out="{{bin_dir}}/${target#*:}"
               crystal build "src/cli/${target%:*}.cr" -o "$out" --release --no-debug --static

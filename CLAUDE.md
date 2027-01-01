@@ -14,7 +14,7 @@ just spec
 # Lint: format check + ameba static analysis
 just lint
 
-# Statically linked binaries (requires .local/lib/libzstd.a — see justfile)
+# Statically linked binaries (all shards are pure Crystal; no static C libs needed)
 just build-static
 
 # Run a single spec file
@@ -23,7 +23,7 @@ crystal spec spec/protocol/handshake_spec.cr
 # Debug build (faster compile, includes debug info)
 crystal build src/cli/server.cr -o bin/agesh-server
 crystal build src/cli/client.cr -o bin/agesh
-crystal build src/cli/copy_main.cr -o bin/age-cp  # links libzstd and zlib (openrsync-crystal-core)
+crystal build src/cli/copy_main.cr -o bin/age-cp  # links zlib (openrsync-crystal-core)
 ```
 
 ## Architecture

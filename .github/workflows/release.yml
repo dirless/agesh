@@ -58,11 +58,15 @@ jobs:
       # The specs run against musl on each architecture, in the image the
       # binaries are built with. They run as an unprivileged user on a copy of
       # the tree, and expect /bin/sh to be a shell of its own, not busybox.
+      # dash is installed unpinned on purpose: it only shapes the test
+      # environment of this throwaway container and is never linked into the
+      # released binaries, which link nothing beyond the pinned image and the
+      # pure-Crystal shards.
       - name: Specs
         run: |
           image=$(sed -n 's/^ *crystal_image="\(.*\)"$/\1/p' justfile)
           docker run --rm -v "$PWD":/src:ro "$image" sh -ec '
-            apk add --no-cache dash zstd-static
+            apk add --no-cache dash
             ln -sf "$(command -v dash)" /bin/sh
             adduser -D spec
             cp -r /src /tmp/agesh
