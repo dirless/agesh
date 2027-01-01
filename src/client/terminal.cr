@@ -1,12 +1,17 @@
 module AgeSh
   module Client
-    # Manages the local terminal: raw mode, winsize, SIGWINCH handling.
+    # Manages the local terminal: raw mode, winsize, and handing the tty back
+    # across an external SIGTSTP so a suspended client never leaves it raw.
     module Terminal
       @@winsize_rows : UInt32 = 24
       @@winsize_cols : UInt32 = 80
       @@saved_termios : LibC::Termios = LibC::Termios.new
       @@saved_fd : Int32 = 0
       @@termios_saved : Bool = false
+
+      # Set while the client is suspended in raw mode, so the SIGCONT trap
+      # knows to put the terminal back into raw once the process continues.
+      @@suspended : Bool = false
 
       # Signals that would otherwise kill the client with the terminal in raw
       # mode. Process.on_terminate leaves SIGQUIT out and reports no exit
@@ -26,7 +31,9 @@ module AgeSh
 
       # Save current terminal state and enter raw mode on `fd`.
       # Yields to the block, then restores the terminal on exit.
-      # Also traps TERM/HUP/INT/QUIT so the terminal is always restored.
+      # Also traps TERM/HUP/INT/QUIT so the terminal is always restored, and
+      # TSTP/CONT so an external suspend hands the tty back instead of
+      # leaving it raw while the client is stopped.
       def self.raw(fd : Int32 = 0, &)
         original = LibC::Termios.new
         if LibC.tcgetattr(fd, pointerof(original)) != 0
@@ -43,6 +50,7 @@ module AgeSh
         # Traps before the switch: a fatal signal landing in between would
         # otherwise leave the terminal raw with no handler left to fix it.
         trap_termination_signals
+        trap_suspend_signals
         step(:traps)
 
         raw = raw_flags(original)
@@ -94,14 +102,48 @@ module AgeSh
         LibC._exit(signal_exit_code(signal.value))
       end
 
+      # An external SIGTSTP while raw: hand the terminal back to the shell that
+      # is about to take it over, then stop the process for real. ISIG is
+      # cleared in raw mode, so the user cannot Ctrl-Z the client, but another
+      # process can still `kill -TSTP` it. Restoring first means the shell
+      # never inherits a raw tty; SIGSTOP is untrappable and stops the whole
+      # process, and the SIGCONT trap below re-enters raw on `fg`. The SIGTSTP
+      # trap is left armed, so a second suspend behaves the same way.
+      private def self.suspend : Nil
+        restore
+        @@suspended = true
+        LibC.kill(LibC.getpid, LibC::SIGSTOP)
+        # Reached only once the process has been continued. The SIGCONT trap
+        # re-enters raw and clears @@suspended, so there is nothing to redo.
+        nil
+      end
+
+      # SIGCONT after a suspend: the terminal was cooked for the shell while
+      # stopped, so put it back into raw before the session carries on.
+      private def self.continue_raw : Nil
+        return unless @@suspended
+        @@suspended = false
+        raw = raw_flags(@@saved_termios)
+        if LibC.tcsetattr(@@saved_fd, LibC::TCSANOW, pointerof(raw)) == 0
+          @@termios_saved = true
+        end
+      end
+
       private def self.trap_termination_signals : Nil
         TRAPPED_SIGNALS.each do |signal|
           signal.trap { terminate(signal) }
         end
       end
 
+      private def self.trap_suspend_signals : Nil
+        Signal::TSTP.trap { suspend }
+        Signal::CONT.trap { continue_raw }
+      end
+
       private def self.reset_traps : Nil
         TRAPPED_SIGNALS.each(&.reset)
+        Signal::TSTP.reset
+        Signal::CONT.reset
       end
 
       # Runs the block with step recording on and returns the steps `raw` took,

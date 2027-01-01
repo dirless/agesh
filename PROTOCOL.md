@@ -284,6 +284,12 @@ files do not apply to commands.
   about thirty seconds (15 s idle, then 3 probes 5 s apart), which restores the
   terminal from raw mode and exits non-zero. A slow child never cuts off a live
   client. A command sees end of input only if the client ends it.
+- **Suspension.** Raw mode clears `ISIG`, so the user cannot Ctrl-Z the client,
+  but another process can still send it SIGTSTP. That is trapped: the terminal is
+  handed back to the shell (cooked) before the process stops, and raw mode is
+  re-entered when it is continued, as `ssh` does. SIGSTOP cannot be trapped or
+  blocked by any program, so a `kill -STOP` still leaves the tty raw until the
+  process is resumed; this is the one suspend path that cannot be fixed here.
 - **Background processes.** A command that exits normally leaves detached
   processes alone, as with `ssh`. In a command session, processes still holding
   the command's output, or running at disconnect, get SIGTERM then SIGKILL
