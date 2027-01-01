@@ -149,4 +149,37 @@ describe AgeSh::CopyCLI::TunnelReader do
     reader = AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new(wire[0, wire.size - 5]))
     assert_raises(AgeSh::Error) { reader.next_payload(tunnel_reader_dst) }
   end
+
+  it "escapes the far end's stderr records in a direct copy" do
+    client, server = tunnel_transport_pair
+    io = IO::Memory.new
+    AgeSh::Framer.write_frame(io, server.send_frame(AgeSh::Constants::TAG_STDERR, "\e[2Jdone".to_slice))
+    AgeSh::Framer.write_frame(io, server.send_frame(AgeSh::Constants::TAG_EXIT_CODE, Bytes[0]))
+    io.rewind
+
+    sink = IO::Memory.new
+    reader = AgeSh::CopyCLI::TunnelReader.new(client, io, escape_stderr: true, stderr: sink)
+
+    assert_nil reader.next_payload(tunnel_reader_dst)
+
+    assert_equal 0, reader.exit_code
+    text = sink.to_s
+    refute text.to_slice.includes?(0x1b_u8), "the escape byte reached the output raw: #{text.inspect}"
+    assert_includes text, "?"
+  end
+
+  it "proxies the remote command's stderr as it is in tunnel mode" do
+    client, server = tunnel_transport_pair
+    io = IO::Memory.new
+    AgeSh::Framer.write_frame(io, server.send_frame(AgeSh::Constants::TAG_STDERR, "\e[2Jdone".to_slice))
+    AgeSh::Framer.write_frame(io, server.send_frame(AgeSh::Constants::TAG_EXIT_CODE, Bytes[0]))
+    io.rewind
+
+    sink = IO::Memory.new
+    reader = AgeSh::CopyCLI::TunnelReader.new(client, io, stderr: sink)
+
+    assert_nil reader.next_payload(tunnel_reader_dst)
+
+    assert_equal "\e[2Jdone", sink.to_s
+  end
 end

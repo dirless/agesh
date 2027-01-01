@@ -22,6 +22,41 @@ module AgeSh
     # share one absolute deadline instead.
     HANDSHAKE_TIMEOUT = 60.seconds
 
+    # Where the copy path prints the output a peer can influence: the "Error:"
+    # lines of a failed copy and, in a direct copy, the far end's own stderr.
+    # Production leaves it on STDERR; a spec points it at a buffer to read back
+    # what a hostile peer could otherwise have printed, as `Logger.io` does.
+    class_property error_io : IO = STDERR
+
+    # Peer text in a printed line is clipped at this many characters, so a
+    # hostile name cannot make age-cp print an unbounded line. It is generous
+    # enough that an honest diagnostic — one quoting a path of the full length
+    # the protocol allows — is not cut.
+    PEER_TEXT_LIMIT = 4096
+
+    # Prints one "Error:" line. `message` can hold peer-supplied text — a name
+    # from the far end's list, an error the core raised over one — so it goes
+    # through `Sanitize.text` first: control characters become `?` and the line
+    # is clipped, so a name cannot move a cursor, spoof a colour, write a
+    # clipboard or forge a log line. Error lines are single-line reports, so
+    # newlines are folded like any other control character.
+    def self.report_error(message : String) : Nil
+      error_io.puts "Error: #{Sanitize.text(message, PEER_TEXT_LIMIT)}"
+    end
+
+    # One TAG_STDERR record of a direct copy, as it is printed. The far end's
+    # stderr is diagnostic, line-oriented output, so the line breaks are kept
+    # and each line is sanitized on its own: control characters — the escape
+    # sequences that move a cursor or start an OSC — become `?`, while the text
+    # stays readable across lines. A tab is kept, as `Sanitize` keeps it. Tunnel
+    # mode does not come through here: the remote command's own stderr is
+    # proxied as it is, the way a shell session carries its output.
+    def self.sanitize_stderr(payload : Bytes) : String
+      String.new(payload).split('\n')
+        .map { |line| Sanitize.text(line, PEER_TEXT_LIMIT) }
+        .join('\n')
+    end
+
     def self.run(args : Array(String)) : Nil
       Dumpable.disable || Logger.warn("could not make the process non-dumpable")
       # The far end of a direct copy. Checked before anything else, so no other
@@ -63,7 +98,7 @@ module AgeSh
           run_direct(head)
         end
       rescue ex : UsageError
-        STDERR.puts "Error: #{ex.message}"
+        report_error(ex.message || "")
         print_help(STDERR)
         LibC.exit(1)
       end
@@ -123,13 +158,13 @@ module AgeSh
 
         LibC.exit(exit_code)
       rescue ex : IO::TimeoutError
-        STDERR.puts "Error: connection to #{host}:#{port} timed out (#{ex.message})"
+        report_error("connection to #{host}:#{port} timed out (#{ex.message})")
         LibC.exit(1)
       rescue ex : AgeSh::Error
-        STDERR.puts "Error: #{ex.message}"
+        report_error(ex.message || "")
         LibC.exit(1)
       rescue ex : Socket::Error
-        STDERR.puts "Error: #{ex.message}"
+        report_error(ex.message || "")
         LibC.exit(1)
       ensure
         socket.try(&.close) rescue nil
@@ -266,7 +301,7 @@ module AgeSh
       end, rekey_policy)
       stop_rekey = Channel(Nil).new
       rekey.start(stop_rekey)
-      reader = TunnelReader.new(transport, socket, rekey)
+      reader = TunnelReader.new(transport, socket, rekey, stderr: error_io)
 
       # close_on_finalize: false - these wrap the process's own stdio; a
       # finalizer closing them would hand fd 0/1 back to the OS.
@@ -304,7 +339,7 @@ module AgeSh
       failure ||= rekey_failure
 
       if failure
-        STDERR.puts "Error: #{failure.message}"
+        report_error(failure.message || "")
       elsif !reader.exit_code_reported?
         STDERR.puts "Warning: the remote command ended without reporting an exit status"
       end
@@ -335,8 +370,16 @@ module AgeSh
 
       getter exit_code : Int32
 
-      def initialize(transport : Transport::Session, io : IO, rekey : Rekey::Handler? = nil)
+      # `stderr` is where a TAG_STDERR record is printed. `escape_stderr` marks
+      # a direct copy, where the record carries the far end's copy diagnostics —
+      # peer text, so `CopyCLI.sanitize_stderr` goes between the wire and the
+      # terminal. Tunnel mode leaves the remote command's stderr as it is, the
+      # way a shell session carries its output.
+      def initialize(transport : Transport::Session, io : IO, rekey : Rekey::Handler? = nil,
+                     *, stderr : IO = STDERR, escape_stderr : Bool = false)
         @reader = RecordReader.new(transport, io, rekey)
+        @stderr = stderr
+        @escape_stderr = escape_stderr
         @exit_code = NO_EXIT_CODE
         @done = false
       end
@@ -357,8 +400,12 @@ module AgeSh
           when Constants::TAG_DATA
             return payload
           when Constants::TAG_STDERR
-            STDERR.write(payload)
-            STDERR.flush
+            if @escape_stderr
+              @stderr.print CopyCLI.sanitize_stderr(payload)
+            else
+              @stderr.write(payload)
+            end
+            @stderr.flush
           when Constants::TAG_CHAFF
             # Cover traffic: nothing to show.
           when Constants::TAG_EXIT_CODE

@@ -338,13 +338,13 @@ module AgeSh
       socket, transport = open_tunnel(plan.host, plan.port, plan.username, identity, options.strict?, argv)
       copy_over(transport, socket, options, plan, argv.first)
     rescue ex : IO::TimeoutError
-      STDERR.puts "Error: connection to #{plan.host}:#{plan.port} timed out (#{ex.message})"
+      report_error("connection to #{plan.host}:#{plan.port} timed out (#{ex.message})")
       1
     rescue ex : AgeSh::Error
-      STDERR.puts "Error: #{ex.message}"
+      report_error(ex.message || "")
       1
     rescue ex : Socket::Error
-      STDERR.puts "Error: #{ex.message}"
+      report_error(ex.message || "")
       1
     end
 
@@ -367,7 +367,7 @@ module AgeSh
       end)
       stop_rekey = Channel(Nil).new
       rekey.start(stop_rekey)
-      reader = TunnelReader.new(transport, socket, rekey)
+      reader = TunnelReader.new(transport, socket, rekey, stderr: error_io, escape_stderr: true)
       stream = SessionStream.new(reader, writer)
 
       begin
@@ -481,14 +481,14 @@ module AgeSh
       remote = reader.exit_code_reported? ? reader.exit_code : nil
       if !stream.received_data?
         program_name = program || REMOTE_PROGRAM
-        STDERR.puts "Error: #{plan.host} did not start the copy with #{program_name}" \
-                    "#{remote ? " (exit status #{remote})" : ""}: #{ex.message}"
-        STDERR.puts "The remote program must be installed on #{plan.host} and be this version of age-cp. " \
-                    "For a host that has only the stock rsync, use --rsync-path=rsync."
+        report_error("#{plan.host} did not start the copy with #{program_name}" \
+                     "#{remote ? " (exit status #{remote})" : ""}: #{ex.message}")
+        error_io.puts "The remote program must be installed on #{plan.host} and be this version of age-cp. " \
+                      "For a host that has only the stock rsync, use --rsync-path=rsync."
         return remote && remote != 0 ? remote : 1
       end
 
-      STDERR.puts "Error: #{ex.message}"
+      report_error(ex.message || "")
       return remote if remote && remote != 0
       ex.is_a?(OpenRsyncCrystalCore::ProtocolError) ? 2 : 12
     end

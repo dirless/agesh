@@ -69,3 +69,14 @@ session, but the copy still trusts its bytes as little as the protocol allows:
 - Native compression and checksum libraries (`liblz4`, `libxxhash`) are not
   loaded by default: the copy path uses pure-Crystal implementations, and a
   build that wants the host libraries must opt in with `-Dallow_native_dlopen`.
+- Peer text the copy prints — a name the far end listed, an error the core
+  raises over one, and in a direct copy the far end's own stderr records —
+  goes through `Sanitize` before it reaches a terminal: control characters
+  become `?` and text past 4096 characters is clipped, so a hostile name
+  cannot move a cursor, spoof a colour, write to a clipboard or forge a log
+  line. Error lines are single-line reports, so a newline folds like any
+  other control character; a direct copy's stderr records keep their line
+  breaks — each line is sanitized on its own — because those are the far
+  end's diagnostics. Tunnel mode is the exception: `age-cp host -- command`
+  proxies the remote command's stderr as it is, the way a shell session
+  carries its output, because that command is the one the user ran.
