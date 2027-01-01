@@ -166,6 +166,12 @@ The host key is sent in the clear, so an observer can recognise a server.
 identity. Keys from `age-keygen -pq` (age 1.3 or later) also work. Only plain
 `age1pq1...` recipients are accepted: no classical, plugin or other types.
 
+Loading reads the identity through a descriptor opened with `O_NOFOLLOW`, so it
+must be a regular file owned by this user or root, in a directory owned by this
+user or root that group and others cannot write to; a symbolic link, FIFO or
+device is refused without blocking. A file readable by other users is tightened
+to 0600 through that descriptor after a warning on stderr.
+
 ### authorized_keys
 
 One public key per line; `#` comments are allowed and either bech32 case

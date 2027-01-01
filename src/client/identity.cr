@@ -87,6 +87,13 @@ module AgeSh
 
       # Reads the identity file at `path` and decodes its secret key.
       #
+      # The file is opened no-follow and checked on the open descriptor, like
+      # every other secret or pin file: a symbolic link, FIFO or device, or one
+      # owned by another local user, is refused without blocking, and the
+      # directory must be one no other local user can write to. A file
+      # readable by other users is tightened to 0600 after a warning rather
+      # than refused, so a loose mode never locks the user out of their own key.
+      #
       # AGE keys are bech32, whose canonical form is upper case but which is
       # valid in either case; the line may also be indented or carry trailing
       # whitespace, and comment and blank lines are skipped. Anything else
@@ -94,18 +101,8 @@ module AgeSh
       # secret key line (a classical key gets a message of its own), or a key
       # that does not decode.
       def self.load(path : String) : Identity
-        raise Error.new("identity file not found: #{path}") unless File.exists?(path)
-
-        # Warn and tighten rather than refuse: locking a user out of their own
-        # key is worse than a readable one, but a warning alone leaves the
-        # secret readable by every local user for the life of the session.
-        if warning = permissions_warning(path)
-          STDERR.puts "Warning: #{warning}"
-          tighten(path)
-        end
-
         line = Crypto::PQKey.secret_key_line(
-          read_contents(path), "identity", path,
+          read_verified(path), "identity", path,
           "Classical identities are no longer supported: run `agesh keygen -f` to create a post-quantum identity, then register the new public key in the server's ~/.age/authorized_keys")
         seed = begin
           Crypto::PQKey.parse_secret(line)
@@ -124,8 +121,9 @@ module AgeSh
       end
 
       # One line of advice about the identity file and its directory, or nil
-      # when both are private. Split out from `load` so the check is testable
-      # without capturing stderr and so a caller can print it its own way.
+      # when both are private. `load` refuses an exposed directory outright and
+      # warns about an exposed file itself; this composes both warnings for a
+      # caller that only wants to advise, testably and without printing.
       #
       # The file itself only has to be unreadable by other users (0600). The
       # directory matters as well, because a group or world writable one lets
@@ -168,16 +166,54 @@ module AgeSh
         LibC.exit(1)
       end
 
-      private def self.read_contents(path : String) : String
-        File.open(path) do |io|
-          buffer = IO::Memory.new
-          if IO.copy(io, buffer, MAX_FILE_BYTES + 1) > MAX_FILE_BYTES
-            raise Error.new("identity file #{path} is larger than #{MAX_FILE_BYTES} bytes")
-          end
-          buffer.to_s
+      # The file is opened once, and the checks, the warning, the chmod and
+      # the read all use that descriptor, so nothing planted at the path
+      # afterwards — a link, a FIFO, another user's file — can be read through
+      # or written to. See `SafeOpen` for what the open itself refuses.
+      private def self.read_verified(path : String) : String
+        io = SafeOpen.read_only(path)
+        if io.is_a?(Errno)
+          raise Error.new("identity file not found: #{path}") if io == Errno::ENOENT
+          reason = io == Errno::ELOOP ? "is a symbolic link" : io.message
+          raise Error.new("cannot read identity file #{path}: #{reason}")
+        end
+
+        begin
+          info = io.info
+          SafePath.check_file(info, path, "identity file")
+          SafePath.check_directory(File.dirname(path), "identity directory")
+          warn_and_tighten(io, info, path)
+          read_capped(io, path)
+        ensure
+          io.close
         end
       rescue ex : File::Error | IO::Error
         raise Error.new("cannot read identity file #{path}: #{ex.message}")
+      end
+
+      # Warn and tighten rather than refuse: locking a user out of their own
+      # key is worse than a readable one, but a warning alone leaves the secret
+      # readable by every local user for the life of the session. The chmod
+      # goes through the checked descriptor, so it can only touch the file that
+      # was verified; a failure is an error because continuing would load a key
+      # every local user can read.
+      private def self.warn_and_tighten(io : IO::FileDescriptor, info : File::Info, path : String) : Nil
+        mode = info.permissions.value.to_i32
+        return if (mode & EXPOSED_FILE_BITS) == 0
+
+        STDERR.puts "Warning: identity file #{path} is readable by other users (mode #{mode.to_s(8)}); fix with: chmod 600 #{path}"
+        if LibC.fchmod(io.fd, PRIVATE_MODE) != 0
+          raise Error.new("cannot tighten permissions on #{path}: #{Errno.value.message}")
+        end
+      end
+
+      # Bounded by the bytes read, so a file growing under us is refused too.
+      private def self.read_capped(io : IO, path : String) : String
+        buffer = IO::Memory.new
+        if IO.copy(io, buffer, MAX_FILE_BYTES + 1) > MAX_FILE_BYTES
+          raise Error.new("identity file #{path} is larger than #{MAX_FILE_BYTES} bytes")
+        end
+        buffer.to_s
       end
 
       # Creates a key directory 0700 when it is missing, and refuses one another
@@ -233,15 +269,6 @@ module AgeSh
         ensure
           File.delete(temp_path) if File.exists?(temp_path)
         end
-      end
-
-      # The warning is advice; this makes it true. A failure is an error because
-      # continuing would load a key every local user can read.
-      private def self.tighten(path : String) : Nil
-        return unless (File.info(path).permissions.value.to_i32 & EXPOSED_FILE_BITS) != 0
-        File.chmod(path, PRIVATE_MODE)
-      rescue ex : File::Error
-        raise Error.new("cannot tighten permissions on #{path}: #{ex.message}")
       end
     end
   end

@@ -287,6 +287,48 @@ describe AgeSh::Client::Identity do
     end
   end
 
+  # A local attacker who can write the identity directory can plant a FIFO or a
+  # link at the identity path. The load must refuse both without blocking, and
+  # must never touch the target of a link.
+  it "refuses an identity file that is a symlink and leaves its target alone" do
+    with_temp_dir do |dir|
+      secret = AgeSh::Crypto::PQKey.generate[0]
+      target = File.join(dir, "target")
+      write_identity(target, "#{secret}\n")
+      # Exposed on purpose: tightening through the link would chmod this file.
+      File.chmod(target, 0o644)
+      path = File.join(dir, "identity")
+      File.symlink(target, path)
+
+      error = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.load(path) }
+      assert_includes error.message.to_s, "symbolic link"
+      assert_includes error.message.to_s, path
+      assert_equal 0o644, File.info(target).permissions.value & 0o777
+      assert_equal "#{secret}\n", File.read(target)
+    end
+  end
+
+  it "refuses an identity inside a group or world writable directory" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "identity")
+      write_identity(path, "#{AgeSh::Crypto::PQKey.generate[0]}\n")
+      File.chmod(dir, 0o777)
+
+      error = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.load(path) }
+      assert_includes error.message.to_s, "writable"
+    end
+  end
+
+  it "refuses a FIFO at the identity path without waiting for a writer" do
+    with_temp_dir do |dir|
+      path = File.join(dir, "identity")
+      assert_equal 0, LibC.mkfifo(path, 0o600)
+
+      error = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.load(path) }
+      assert_includes error.message.to_s, "not a regular file"
+    end
+  end
+
   it "prints nothing at all for a private identity file" do
     with_temp_dir do |dir|
       path = File.join(dir, "identity")
