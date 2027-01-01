@@ -329,6 +329,10 @@ module AgeSh
       # report an unfinished transfer as a success.
       NO_EXIT_CODE = 255
 
+      # An authenticated server can send unknown tags at line rate, so the
+      # warning is rate-limited like the server's own: one line a minute.
+      UNKNOWN_TAG_LOG = Server::LogThrottle.new(60.seconds)
+
       getter exit_code : Int32
 
       def initialize(transport : Transport::Session, io : IO, rekey : Rekey::Handler? = nil)
@@ -366,7 +370,7 @@ module AgeSh
           when Constants::TAG_SESSION_END
             break
           else
-            Logger.warn("Unknown data channel tag: #{tag}")
+            Server::DataTags.warn_unknown(tag, UNKNOWN_TAG_LOG)
           end
         end
 

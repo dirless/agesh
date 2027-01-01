@@ -159,4 +159,25 @@ describe AgeSh::Client::SessionProxy do
 
     assert_nil result.status
   end
+
+  it "logs a flood of unknown tags once, not once per record" do
+    log = IO::Memory.new
+    previous = AgeSh::Logger.io
+    AgeSh::Logger.io = log
+    begin
+      result, _output = run_proxy(nil) do |server|
+        server.send(0x7F_u8, Bytes.empty)
+        sleep 1.second
+        server.send(0x7E_u8, Bytes.empty)
+        server.send(AgeSh::Constants::TAG_EXIT_CODE, Bytes[0])
+      end
+    ensure
+      AgeSh::Logger.io = previous
+    end
+
+    assert_equal 0, result.status
+    warnings = log.to_s.lines.select(&.includes?("Unknown data channel tag"))
+    assert_equal 1, warnings.size
+    assert_includes warnings.first, "127"
+  end
 end

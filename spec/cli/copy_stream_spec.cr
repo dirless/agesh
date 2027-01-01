@@ -160,6 +160,33 @@ describe AgeSh::CopyCLI::SessionStream do
   end
 end
 
+describe AgeSh::CopyCLI::TunnelReader do
+  it "logs a flood of unknown tags once, not once per record" do
+    client, server = stream_transport_pair
+    wire = IO::Memory.new
+    wire.write(stream_frame(server, 0x7F_u8, Bytes.empty))
+    wire.write(stream_frame(server, 0x7E_u8, Bytes.empty))
+    wire.write(stream_frame(server, AgeSh::Constants::TAG_EXIT_CODE, Bytes[0]))
+    wire.rewind
+
+    log = IO::Memory.new
+    previous = AgeSh::Logger.io
+    AgeSh::Logger.io = log
+    begin
+      reader = AgeSh::CopyCLI::TunnelReader.new(client, wire)
+      dst = Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE)
+      while reader.next_payload(dst)
+      end
+    ensure
+      AgeSh::Logger.io = previous
+    end
+
+    warnings = log.to_s.lines.select(&.includes?("Unknown data channel tag"))
+    assert_equal 1, warnings.size
+    assert_includes warnings.first, "127"
+  end
+end
+
 describe AgeSh::CopyCLI::CopyProgress do
   it "redraws one line while a single file is still moving" do
     client, _server = stream_transport_pair

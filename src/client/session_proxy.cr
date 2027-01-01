@@ -10,6 +10,10 @@ module AgeSh
       # ended. Longer than its own teardown escalation.
       END_TIMEOUT = 10.seconds
 
+      # An authenticated server can send unknown tags at line rate, so the
+      # warning is rate-limited like the server's own: one line a minute.
+      UNKNOWN_TAG_LOG = Server::LogThrottle.new(60.seconds)
+
       # `status` is nil when the stream stopped without TAG_EXIT_CODE; `error`
       # is the first failure a pump ran into, if any.
       record Result, status : Int32?, error : Exception?
@@ -123,7 +127,7 @@ module AgeSh
           when Constants::TAG_SESSION_END
             break
           else
-            Logger.warn("Unknown data channel tag: #{tag}")
+            Server::DataTags.warn_unknown(tag, UNKNOWN_TAG_LOG)
           end
         end
         nil
