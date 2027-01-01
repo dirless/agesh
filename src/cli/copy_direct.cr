@@ -71,6 +71,7 @@ module AgeSh
         i = consume_direct_arg(args, i, options)
         i += 1
       end
+      options.strict = true if Client::Connect.strict_from_env?
       options
     end
 

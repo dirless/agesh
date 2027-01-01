@@ -240,6 +240,26 @@ describe "age-cp strict host keys" do
     assert_equal ["a", "b"], AgeSh::CopyCLI.parse_direct_args(["--strict-host-keys", "a", "b"]).positional
   end
 
+  it "honours the strict environment variable in direct mode" do
+    ENV["AGESH_STRICT_HOST_KEYS"] = "1"
+    begin
+      assert AgeSh::CopyCLI.parse_direct_args(["a", "b"]).strict?
+    ensure
+      ENV.delete("AGESH_STRICT_HOST_KEYS")
+    end
+  end
+
+  it "leaves direct mode off when the strict environment variable says off" do
+    ["", "0", "false", "no", "off"].each do |value|
+      ENV["AGESH_STRICT_HOST_KEYS"] = value
+      begin
+        refute AgeSh::CopyCLI.parse_direct_args(["a", "b"]).strict?
+      ensure
+        ENV.delete("AGESH_STRICT_HOST_KEYS")
+      end
+    end
+  end
+
   it "reads the flag or the environment in tunnel mode" do
     assert AgeSh::CopyCLI.strict_host_keys?(["--strict-host-keys", "host"])
     refute AgeSh::CopyCLI.strict_host_keys?(["host"])
