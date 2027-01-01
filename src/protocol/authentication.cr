@@ -93,9 +93,11 @@ module AgeSh
     # the proof has verified. A peer without the secret key therefore sees the
     # same thing whether the key is listed, unlisted or the user does not exist,
     # so it cannot test which public keys an account accepts. The refusals that
-    # follow a valid proof are also sent at the same moment (`refusal_step`), so
-    # the time they take does not tell them apart either. A lookup that fails or
-    # takes too long (`Server::Blocking::Failure`) is refused like any of them.
+    # follow a valid proof are also sent at a multiple of `refusal_step` after
+    # the proof, so causes closer together than that step do not tell apart
+    # either; which multiple the lookup fell into is still observable. A lookup
+    # that fails or takes too long (`Server::Blocking::Failure`) is refused like
+    # any of them.
     def self.server(
       transport : Transport::Session,
       io : IO,

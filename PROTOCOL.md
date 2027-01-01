@@ -59,7 +59,8 @@ there is no negotiation and no classical mode.
   after the proof verifies, so nobody can probe which keys are authorized.
 - All refusals after a valid proof (unknown user, no key file, refused key file,
   unlisted key, failed lookup) are sent at a multiple of 300 ms after the proof,
-  so their timing reveals nothing. Success is not delayed.
+  so differences between causes below 300 ms are hidden, but which 300 ms
+  multiple the lookup fell into is still observable. Success is not delayed.
 
 ### Hardening
 
