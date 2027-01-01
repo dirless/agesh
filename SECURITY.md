@@ -69,6 +69,8 @@ session, but the copy still trusts its bytes as little as the protocol allows:
 - Native compression and checksum libraries (`liblz4`, `libxxhash`) are not
   loaded by default: the copy path uses pure-Crystal implementations, and a
   build that wants the host libraries must opt in with `-Dallow_native_dlopen`.
+  The opt-in loads them only from absolute system paths (`/lib`, `/usr/lib`,
+  multiarch directories), never by bare soname through `LD_LIBRARY_PATH`.
 - Peer text the copy prints — a name the far end listed, an error the core
   raises over one, and in a direct copy the far end's own stderr records —
   goes through `Sanitize` before it reaches a terminal: control characters
