@@ -335,7 +335,10 @@ threads:
   fallback is never used for `--allow-groups` or `--deny-groups`.
 
 Refusal log lines are rate-limited to one per reason per minute (per path for
-`authorized_keys`).
+`authorized_keys`). The per-connection lines (new, closed, errored, penalized,
+dropped) are rate-limited the same way, and auth attempt lines one per source
+per minute, so a peer churning failed connections cannot raise a line per
+attempt.
 
 ## Server configuration
 

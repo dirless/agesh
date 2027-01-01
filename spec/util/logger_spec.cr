@@ -30,6 +30,23 @@ describe AgeSh::Logger do
     end
   end
 
+  it "respects the configured level, error lines included" do
+    io = IO::Memory.new
+    previous_level = AgeSh::Logger.level
+    begin
+      with_log(io) do
+        # Any level above ERROR mutes the log entirely, as for the other levels.
+        AgeSh::Logger.level = AgeSh::Logger::ERROR + 1
+        AgeSh::Logger.error("muted")
+        AgeSh::Logger.level = AgeSh::Logger::ERROR
+        AgeSh::Logger.error("kept")
+      end
+    ensure
+      AgeSh::Logger.level = previous_level
+    end
+    assert_equal "[ERROR] kept\n", io.to_s
+  end
+
   # One connection used to end the accept loop, and the process with it.
   it "does not end the accept loop when the log cannot be written" do
     server = TCPServer.new("127.0.0.1", 0)

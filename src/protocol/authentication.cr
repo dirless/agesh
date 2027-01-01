@@ -17,6 +17,12 @@ module AgeSh
     # difference would tell a peer with any throwaway key which accounts exist.
     REFUSAL_STEP = 300.milliseconds
 
+    # The "Auth attempt" line is rate-limited per source: one line per source
+    # per interval, with a count, so a flood of attempts from one address costs
+    # one line while attempts from other sources are still logged. The caller
+    # that serves connections hands every attempt the throttle of its listener.
+    ATTEMPT_LOG = Server::LogThrottle.new(60.seconds)
+
     # Client-side authentication. Proves possession of the identity's secret
     # key. `transcript` is H2. Raises Error on auth failure.
     def self.client(
@@ -87,6 +93,9 @@ module AgeSh
     # path to check together with the uid that must own it, which is the uid the
     # session would run as. A nil result denies authentication.
     # `peer` is the client's address, quoted in the log lines.
+    # `source` is the source key the attempt line is throttled under (the
+    # listener's per-source key); it defaults to `peer`. `attempt_log` limits
+    # how often an attempt from one source is logged.
     # Raises Error on auth failure.
     #
     # Every usable key is challenged, and authorization is only looked up once
@@ -105,6 +114,8 @@ module AgeSh
       key_resolver : Proc(String, {String, LibC::UidT}?),
       peer : String = "unknown",
       refusal_step : Time::Span = REFUSAL_STEP,
+      attempt_log : Server::LogThrottle = ATTEMPT_LOG,
+      source : String? = nil,
     ) : String
       # Read auth request
       encrypted_request = Framer.read_message(io, Messages::MAX_AUTH_REQUEST_FRAME)
@@ -121,12 +132,12 @@ module AgeSh
       pub_bytes = begin
         Crypto::PQKey.parse_public(pubkey_str)
       rescue ex : Error
-        Logger.info("Auth attempt from #{Sanitize.text(peer)}: user=#{Sanitize.text(username)} key=#{Sanitize.text(pubkey_prefix(pubkey_str))}")
+        log_attempt(attempt_log, source, peer, "Auth attempt from #{Sanitize.text(peer)}: user=#{Sanitize.text(username)} key=#{Sanitize.text(pubkey_prefix(pubkey_str))}")
         send_auth_result(transport, io, false, "Invalid public key format")
         raise Error.new("Invalid public key from #{Sanitize.text(username)}: #{Sanitize.text(ex.message || "")}")
       end
       fingerprint = Crypto::PQKey.fingerprint(pub_bytes)
-      Logger.info("Auth attempt from #{Sanitize.text(peer)}: user=#{Sanitize.text(username)} key=#{fingerprint}")
+      log_attempt(attempt_log, source, peer, "Auth attempt from #{Sanitize.text(peer)}: user=#{Sanitize.text(username)} key=#{fingerprint}")
 
       # Generate the challenge and seal it together with H2. The shared secret
       # is not used by authentication; only the proof key is kept.
@@ -205,6 +216,21 @@ module AgeSh
     # prefix is quoted and a short one does not raise.
     private def self.pubkey_prefix(pubkey : String) : String
       pubkey.size > 20 ? "#{pubkey[0, 20]}..." : pubkey
+    end
+
+    # One "Auth attempt" line per source per interval: `attempt_log` says
+    # whether it may be written now, and the line that gets through carries how
+    # many were swallowed since. The key is the source when the caller knows it,
+    # the peer address otherwise.
+    private def self.log_attempt(
+      attempt_log : Server::LogThrottle,
+      source : String?,
+      peer : String,
+      message : String,
+    ) : Nil
+      if line = attempt_log.line("auth-attempt:#{source || peer}", message)
+        Logger.info(line)
+      end
     end
 
     private def self.send_auth_result(

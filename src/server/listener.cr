@@ -51,6 +51,11 @@ module AgeSh
         # kept them (and their sockets) reachable.
         @penalties = PenaltyBox.new(@config.penalty_max, @config.penalty_forget, @config.penalty_max_entries, @clock)
         @refusal_log = LogThrottle.new(@config.log_interval, clock: @clock)
+        # The per-connection and per-auth-attempt lines, rate-limited per reason
+        # (and per source for auth attempts) like the refusal lines, so a peer
+        # churning failed handshakes costs a bounded number of lines per
+        # interval instead of one per connection.
+        @connection_log = LogThrottle.new(@config.log_interval, clock: @clock)
         @watchdog = PreSessionWatchdog.new(@config.preauth_deadline)
       end
 
@@ -104,7 +109,7 @@ module AgeSh
         # The slots are the connection fiber's to release once it exists, and
         # this method's until then.
         begin
-          Logger.info("New connection from #{client_addr}")
+          log_connection_line("new-connection", "New connection from #{client_addr}")
           watch_connection(client, client_addr.to_s, address, preauth, exempt: !@config.penalize_loopback? && SourceKey.loopback?(raw_address))
         rescue ex
           @preauth.release(preauth)
@@ -114,7 +119,7 @@ module AgeSh
         end
       rescue ex
         from = client_addr ? " from #{client_addr}" : ""
-        Logger.warn("Dropping connection#{from}: #{ex.message}")
+        log_connection_line("dropped-connection", "Dropping connection#{from}: #{ex.message}", :warn)
         client.close rescue nil
       end
 
@@ -168,6 +173,21 @@ module AgeSh
         client.close rescue nil
       end
 
+      # Writes a per-connection line unless `key` was logged within the
+      # interval; the line that gets through says how many similar ones were
+      # swallowed. `level` picks the log level, as in `Logger`.
+      private def log_connection_line(key : String, message : String, level : Symbol = :info) : Nil
+        return unless line = @connection_log.line(key, message)
+        case level
+        when :warn
+          Logger.warn(line)
+        when :error
+          Logger.error(line)
+        else
+          Logger.info(line)
+        end
+      end
+
       # A connection that ended without authenticating costs its source a
       # penalty: the longer one if it ran into the read timeout or the
       # deadline, the shorter one for any other failure (malformed messages, a
@@ -182,7 +202,7 @@ module AgeSh
         base = timed_out ? @config.penalty_timeout : @config.penalty_auth_failure
         return unless base > Time::Span.zero
         if duration = @penalties.penalize(source, base, escalating: escalating)
-          Logger.info("Penalizing #{source} for #{duration.total_seconds.to_i}s")
+          log_connection_line("penalize", "Penalizing #{source} for #{duration.total_seconds.to_i}s")
         end
       end
 
@@ -198,7 +218,7 @@ module AgeSh
             # longer limits apply from here, counted from the connection's start.
             client.read_timeout = @config.protocol_timeout
             @watchdog.rearm(client, @config.protocol_deadline)
-          }, peer: label)
+          }, peer: label, source: address, error_log: @connection_log, attempt_log: @connection_log)
 
           # A peer that stops talking mid-handshake would otherwise hold a fiber
           # and an fd for as long as it likes; the connection clears this once
@@ -211,10 +231,10 @@ module AgeSh
           @watchdog.watch(conn, client, label)
 
           conn.run
-          Logger.info("Connection closed from #{label}")
+          log_connection_line("connection-closed", "Connection closed from #{label}")
           penalize(address, started, escalating: !preauth.evicted?) unless authenticated || exempt || preauth.forgiven?
         rescue ex
-          Logger.error("Connection handler error from #{label}: #{Sanitize.text(ex.message || "")}")
+          log_connection_line("handler-error", "Connection handler error from #{label}: #{Sanitize.text(ex.message || "")}", :error)
           penalize(address, started, escalating: !preauth.evicted?) unless authenticated || exempt || preauth.forgiven?
           client.close rescue nil
         ensure

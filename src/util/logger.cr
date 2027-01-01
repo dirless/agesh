@@ -42,6 +42,7 @@ module AgeSh
     end
 
     def self.error(msg : String)
+      return if @@level > ERROR
       write "[ERROR] #{msg}"
     end
 

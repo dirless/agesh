@@ -6,6 +6,12 @@ module AgeSh
       # How long a session may take to go away once it has been told to.
       TEARDOWN_GRACE = 2.seconds
 
+      # The connection error line is rate-limited per reason like the listener's
+      # refusal lines, so a flood of failed handshakes costs one line per
+      # interval, with a count. The listener hands every connection the throttle
+      # of its own; a connection built without one falls back to this one.
+      ERROR_LOG = LogThrottle.new(60.seconds)
+
       @session_started = Atomic(Int32).new(0)
 
       # `key_paths` overrides where a user's authorized_keys is looked up. The
@@ -16,7 +22,10 @@ module AgeSh
       # spec can give its own account another shell. The default asks a helper
       # thread, and gives up when the connection is closed. `peer` is the client's
       # address for the log lines; by default it is read here, while the socket
-      # is still open.
+      # is still open. `source` is the source key the auth attempt line is
+      # throttled under; the listener knows it, a bare connection has only the
+      # peer address. `error_log` and `attempt_log` rate-limit the per-connection
+      # and per-auth-attempt lines.
       def initialize(
         @socket : TCPSocket,
         @config : Config,
@@ -25,8 +34,14 @@ module AgeSh
         @on_authenticated : Proc(Nil)? = nil,
         @user_lookup : Proc(String, UserInfo?)? = nil,
         peer : String? = nil,
+        source : String? = nil,
+        error_log : LogThrottle = ERROR_LOG,
+        attempt_log : LogThrottle = Authentication::ATTEMPT_LOG,
       )
         @peer = Sanitize.text(peer || Connection.peer_of(@socket))
+        @source = source
+        @error_log = error_log
+        @attempt_log = attempt_log
       end
 
       # A peer that has already reset its connection has no address to report.
@@ -78,7 +93,7 @@ module AgeSh
           account = lookup.call(name)
           (paths = @key_paths) ? paths.call(name) : key_file(account)
         end
-        claimed = Authentication.server(transport, @socket, transcript, resolver, @peer)
+        claimed = Authentication.server(transport, @socket, transcript, resolver, @peer, source: @source, attempt_log: @attempt_log)
         @on_authenticated.try(&.call)
 
         user_info = account
@@ -120,12 +135,20 @@ module AgeSh
           raise Error.new("Unknown session setup type: #{msg_type ? "0x#{msg_type.to_s(16)}" : "empty"}")
         end
       rescue ex : Exception
-        Logger.error("Connection error from #{@peer}: #{Sanitize.text(ex.message || "")}")
+        log_connection_error("Connection error from #{@peer}: #{Sanitize.text(ex.message || "")}")
       ensure
         @socket.close rescue nil
         # The session keys go with the session, so that a later compromise of
         # this long-lived process does not open traffic recorded earlier.
         transport.try(&.wipe)
+      end
+
+      # Writes the connection error line unless this reason was logged within
+      # the interval; the line that gets through says how many similar ones
+      # were swallowed, so a flood of failed handshakes stays cheap to log.
+      private def log_connection_error(message : String) : Nil
+        return unless line = @error_log.line("connection-error", message)
+        Logger.error(line)
       end
 
       # Interactive shell session: PTY + forked shell.

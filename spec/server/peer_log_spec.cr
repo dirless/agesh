@@ -77,7 +77,11 @@ describe "peer address in log lines" do
     host_key = spec_host_key
 
     begin
-      connection = AgeSh::Server::Connection.new(socket, AgeSh::Server::Config.new, host_key)
+      # A fresh throttle: the default one is shared process-wide, and an
+      # earlier spec may already have spent its window for this reason.
+      connection = AgeSh::Server::Connection.new(
+        socket, AgeSh::Server::Config.new, host_key,
+        error_log: AgeSh::Server::LogThrottle.new)
       client.close
 
       log = captured_log { connection.run }
