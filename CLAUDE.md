@@ -54,7 +54,7 @@ On the data channel:
 
 **Calls that can hang go through `Server::Blocking`.** Name service lookups and reads under a user's home can block for as long as a directory service or network mount does, and would stall every session. They run on a bounded pool of helper threads, which must never touch a Crystal object.
 
-**A wire change needs a new protocol version.** Bump `PROTOCOL_VERSION` and the `age-terminal.org/vN/` labels in `src/util/constants.cr` together, and update README.md, PROTOCOL.md and SECURITY.md.
+**A wire change needs a new protocol version, unless that version has not been released yet.** Bump `PROTOCOL_VERSION` and the `age-terminal.org/vN/` labels in `src/util/constants.cr` together, and update README.md, PROTOCOL.md and SECURITY.md. An unreleased protocol version may absorb wire changes without a further bump; v11 was frozen at the `v0.8.0` release (commit `16d8979`), the first release speaking v11, so every wire change after that point needs v12.
 
 **No shelling out.** `src/` never uses `system()`, backticks, or `Process.run`. Specs may start the stock rsync, and `crystal build`, through `Process`. The server uses `LibC.execve` directly.
 
