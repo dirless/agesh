@@ -123,7 +123,11 @@ describe AgeSh::Client::Connect do
       end
     end
 
-    it "keeps control characters out of the first-contact warning" do
+    # A host whose label would not round-trip through the pin parser — control
+    # characters included — would poison every later lookup or bind no pin at
+    # all, so first contact refuses the pin cleanly: nothing is written to the
+    # pin file, and nothing carrying the control characters is logged.
+    it "refuses first contact with a host whose label would not round-trip" do
       host_key = connection_host_key
 
       with_connection_known_hosts do |path|
@@ -131,12 +135,15 @@ describe AgeSh::Client::Connect do
         log = IO::Memory.new
 
         with_connection(host_key) do |io, results|
-          AgeSh::Client::Connect.establish(io, "evil\e[2J.example", 2202, known_hosts, log)
+          error = assert_raises(AgeSh::Client::KnownHosts::Error) do
+            AgeSh::Client::Connect.establish(io, "evil\e[2J.example", 2202, known_hosts, log)
+          end
+          assert_includes error.message.to_s, "cannot be recorded"
           connection_server_result(results)
         end
 
-        assert_includes log.to_s, "evil?[2J.example:2202"
-        refute_includes log.to_s, "\e"
+        refute File.exists?(path)
+        assert_equal "", log.to_s
       end
     end
 

@@ -75,11 +75,13 @@ module AgeSh
       # the file is checked again under the lock. The same key leaves it as it
       # is; a different one is an `Error`, and the first pin stays.
       def record(host : String, port : Int32, public_key : String) : Nil
+        label = label_for(host, port)
+        check_label(label)
+
         dir = File.dirname(@path)
         Dir.mkdir_p(dir, mode: DIR_MODE) unless Dir.exists?(dir)
         SafePath.check_directory(dir, "known_hosts directory")
 
-        label = label_for(host, port)
         with_lock do
           content = File.info?(@path, follow_symlinks: false) ? read_verified : ""
           if pinned = find_pin(content, label)
@@ -213,6 +215,30 @@ module AgeSh
         ensure
           File.delete(temp_path) if File.exists?(temp_path)
         end
+      end
+
+      # A label that does not round-trip through `parse_line` would poison every
+      # later lookup — whitespace splits the pin line into fields that no longer
+      # parse — or bind nothing at all, when a leading `#` turns the line into a
+      # comment. Such a write is refused before the file is touched.
+      private def check_label(label : String) : Nil
+        if label.starts_with?('#') || label.each_char.any? { |char| char.control? || char.whitespace? }
+          raise Error.new(
+            "host #{label.inspect} cannot be recorded in known_hosts #{@path}: " \
+            "it contains whitespace, control characters or a leading '#' " \
+            "that would not survive a pin line")
+        end
+
+        parsed =
+          begin
+            parse_line("#{label} age1key", 1)
+          rescue Error
+            nil
+          end
+        return if parsed && parsed[0] == label
+        raise Error.new(
+          "host #{label.inspect} cannot be recorded in known_hosts #{@path}: " \
+          "the pin line it would write does not parse back")
       end
 
       # A bracketed IPv6 host keeps the port separator unambiguous.

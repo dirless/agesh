@@ -309,6 +309,50 @@ describe AgeSh::Client::KnownHosts do
     end
   end
 
+  # A label that does not round-trip through the parser would poison every
+  # later lookup — whitespace splits the pin line into fields that no longer
+  # parse — or bind nothing at all, when a leading `#` turns the line into a
+  # comment. Both are refused at record time, before anything is written.
+  it "refuses a host whose label would not round-trip through the parser" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      known.record("example.com", 2202, "age1first")
+      before = File.read(path)
+
+      ["a b", "#x", "tab\there", "new\nline", "ctrl\u0001", "a]b"].each do |host|
+        error = assert_raises(AgeSh::Client::KnownHosts::Error) do
+          known.record(host, 2202, "age1bad")
+        end
+        assert_includes error.message.to_s, "cannot be recorded"
+      end
+
+      # The refused writes left the file alone, and unrelated lookups still work.
+      assert_equal before, File.read(path)
+      assert_equal "age1first", known.lookup("example.com", 2202)
+    end
+  end
+
+  it "refuses an unrecordable host without creating the pin file" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      assert_raises(AgeSh::Client::KnownHosts::Error) do
+        known.record("a b", 2202, "age1bad")
+      end
+      refute File.exists?(path)
+    end
+  end
+
+  # The bracketed IPv6 label must survive the round-trip check like any other.
+  it "records and looks up a bracketed IPv6 label with a zone" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      known.record("fe80::a%Eth0", 2202, "age1v6")
+
+      assert_equal "[fe80::a%Eth0]:2202 age1v6\n", File.read(path)
+      assert_equal "age1v6", known.lookup("fe80::a%Eth0", 2202)
+    end
+  end
+
   it "defaults to ~/.age/known_hosts unless the environment overrides it" do
     original = ENV["AGESH_KNOWN_HOSTS"]?
     begin

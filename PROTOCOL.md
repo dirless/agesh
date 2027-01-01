@@ -200,7 +200,9 @@ updated.
   same limit as `authorized_keys`; a larger one is an error, not read.
 - Each line is `host:port key` (`[host]:port` for IPv6), with an optional
   `# comment`. Host matching ignores ASCII case and a trailing dot. Any other
-  non-blank, non-comment line, or a stray carriage return, is an error.
+  non-blank, non-comment line, or a stray carriage return, is an error. A host
+  whose label would not round-trip — whitespace, control characters, a leading
+  `#` — is refused at record time, before anything is written.
 - Clients adding pins take turns through a lock on `known_hosts.lock`.
 - The whole key is pinned and compared. The `SHA256:` fingerprint is for display
   only.
