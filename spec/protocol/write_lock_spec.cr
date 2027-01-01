@@ -58,7 +58,7 @@ describe AgeSh::WriteLock do
         committed = true
         break
       end
-      sleep 0
+      Fiber.yield
     end
     assert committed, "the urgent writer never counted itself in"
 
