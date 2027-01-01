@@ -36,6 +36,10 @@ module AgeSh
         )
         pacer.start
         failure = Failure.new
+        # The exit status crosses fibers like the failure does: on the timeout
+        # path the main fiber reads it while the output fiber may still be
+        # recording it, so under `--threads` the hand-off needs a guard too.
+        status_lock = Mutex.new
         status : Int32? = nil
 
         # Fresh key material from time to time. Its records go through the
@@ -59,7 +63,8 @@ module AgeSh
 
         # Fiber 2: socket -> stdout
         spawn do
-          status = pump_output(RecordReader.new(transport, socket, rekey), stdout)
+          reported = pump_output(RecordReader.new(transport, socket, rekey), stdout)
+          status_lock.synchronize { status = reported }
         rescue ex
           failure.record(ex) unless ex.is_a?(IO::Error)
         ensure
@@ -79,7 +84,8 @@ module AgeSh
         end
 
         Logger.debug("Proxy ended")
-        Result.new(status, failure.get)
+        reported = status_lock.synchronize { status }
+        Result.new(reported, failure.get)
       end
 
       # A rekey fiber that failed. A closed socket is the session ending and

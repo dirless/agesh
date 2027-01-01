@@ -139,6 +139,21 @@ describe AgeSh::Client::SessionProxy do
     assert_equal 4, result.status
   end
 
+  it "reports the recorded status when the end-timeout races the output fiber" do
+    # The exit code arrives just before the timeout, so both select branches
+    # can be ready at once and the timeout branch may win. The status the
+    # output fiber recorded must still be the one reported. Stress it: under
+    # --threads the two fibers can run on different threads, so the hand-off
+    # has to survive concurrent reads and writes.
+    30.times do
+      result, _ = run_proxy("", end_timeout: 200.milliseconds) do |server|
+        sleep 50.milliseconds
+        server.send(AgeSh::Constants::TAG_EXIT_CODE, Bytes[5])
+      end
+      assert_equal 5, result.status
+    end
+  end
+
   it "gives up on a server that says nothing after local input has ended" do
     result, _ = run_proxy("", end_timeout: 100.milliseconds) { |_server| }
 
