@@ -116,13 +116,14 @@ module AgeSh
         # A refusal is the answer to the setup. Command sessions are held to
         # more than shell sessions, since they bypass the account's shell.
         command = msg_type == Constants::MSG_EXEC_SETUP
-        if reason = @config.access.denial(user_info) { AccessPolicy.group_names(user_info) }
+        closed = -> { @socket.closed? }
+        if reason = @config.access.denial(user_info) { AccessPolicy.group_names(user_info, closed) }
           ready = Messages.write_session_ready(false, AccessPolicy::REFUSAL)
           DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
           log_session_line("session-denied", "Session rejected from #{@peer}: user=#{Sanitize.text(username)}: #{reason}", :warn)
           return
         end
-        if refusal = AccountPolicy.refusal(user_info, command, @config.nologin_path, @config.access.permit_locked?)
+        if refusal = AccountPolicy.refusal(user_info, command, @config.nologin_path, @config.access.permit_locked?, closed)
           ready = Messages.write_session_ready(false, refusal)
           DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
           log_session_line("session-refused", "Session rejected from #{@peer}: user=#{Sanitize.text(username)} shell=#{Sanitize.text(user_info.shell || "")}: #{refusal}", :warn)

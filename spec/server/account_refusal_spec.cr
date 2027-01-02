@@ -222,7 +222,8 @@ describe AgeSh::Server::AccountPolicy do
       def call(key : String, work : LibBlocking::Work, input : Bytes = Bytes.empty,
                arg : Int64 = 0_i64, arg2 : Int64 = 0_i64,
                closed : Proc(Bool) = AgeSh::Server::Blocking::NEVER_CLOSED,
-               timeout : Time::Span = 1.second, local : Bool = false) : AgeSh::Server::Blocking::Outcome
+               timeout : Time::Span = 1.second, local : Bool = false,
+               subject : String? = nil) : AgeSh::Server::Blocking::Outcome
         AgeSh::Server::Blocking::Outcome.new(AgeSh::Server::Blocking::Result::Done, @status)
       end
     end
