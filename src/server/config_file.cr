@@ -242,7 +242,7 @@ module AgeSh
         begin
           info = io.info
           check_file(info, path, uid)
-          Client::SafePath.check_directory(File.dirname(path), "config file directory", uid)
+          Client::SafePath.check_directory_tree(File.dirname(path), "config file directory", uid)
           read_capped(io, path)
         ensure
           io.close

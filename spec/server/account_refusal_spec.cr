@@ -97,6 +97,93 @@ private def with_shell_link(name : String, target : String, &)
   end
 end
 
+# The refusal writes in `Connection#run` are rescued locally, so the forensic
+# line goes out even when the peer is gone before the refusal reaches it.
+# These specs authenticate, shut the server's write side off, then send
+# `setup`: the refusal write fails with EPIPE whichever way the fibers
+# interleave, and the server's log is captured and returned. Fresh throttles
+# keep the lines of one spec from being swallowed by another's.
+private def refusal_log_when_peer_gone(setup : Bytes,
+                                       shell : String? = "/bin/sh",
+                                       access : AgeSh::Server::AccessPolicy = AgeSh::Server::AccessPolicy.new) : IO::Memory
+  host_key = refusal_host_key
+  username = System::User.find_by(id: LibC.getuid.to_s).username
+  identity = spec_identity
+
+  key_dir = File.tempname("agesh-refusal-keys")
+  Dir.mkdir(key_dir, 0o700)
+  key_path = File.join(key_dir, "authorized_keys")
+  File.write(key_path, "#{identity.public_key}\n", perm: 0o600)
+  listener = TCPServer.new("127.0.0.1", 0)
+  socket = TCPSocket.new("127.0.0.1", listener.local_address.port)
+  server_socket = listener.accept
+  log = IO::Memory.new
+  previous_io, previous_level = AgeSh::Logger.io, AgeSh::Logger.level
+  begin
+    resolver = Proc(String, {String, LibC::UidT}?).new { |_name| {key_path, LibC.getuid} }
+    lookup = Proc(String, AgeSh::UserInfo?).new do |name|
+      AgeSh::UserInfo.new(name, LibC.getuid, LibC.getgid, "/", shell)
+    end
+    connection = AgeSh::Server::Connection.new(
+      server_socket,
+      AgeSh::Server::Config.new(nologin_path: NO_NOLOGIN, access: access),
+      host_key, resolver, user_lookup: lookup,
+      error_log: AgeSh::Server::LogThrottle.new(60.seconds),
+      attempt_log: AgeSh::Server::LogThrottle.new(60.seconds))
+    finished = Channel(Nil).new(1)
+    spawn do
+      connection.run
+      finished.send(nil)
+    end
+
+    AgeSh::Logger.io = log
+    AgeSh::Logger.level = AgeSh::Logger::INFO
+    result = AgeSh::Handshake.client(socket, host_key.public_bytes)
+    transcript = result.transcript
+    AgeSh::Authentication.client(
+      result.transport, socket, transcript, username, identity
+    )
+    # The server's write side goes off before the setup is sent, so the
+    # refusal write fails with EPIPE whichever way the fibers interleave.
+    LibC.shutdown(server_socket.fd, LibC::SHUT_WR)
+    AgeSh::Framer.write_frame(socket, result.transport.send_frame(AgeSh::Constants::TAG_DATA, setup))
+    select
+    when finished.receive
+    when timeout(10.seconds)
+      raise "the connection did not end"
+    end
+    log
+  ensure
+    AgeSh::Logger.io = previous_io
+    AgeSh::Logger.level = previous_level
+    socket.close rescue nil
+    server_socket.close rescue nil
+    listener.close rescue nil
+    File.delete(key_path) rescue nil
+    Dir.delete(key_dir) rescue nil
+  end
+end
+
+describe "refusal lines when the peer is gone before the refusal is sent" do
+  it "logs the access denial" do
+    username = System::User.find_by(id: LibC.getuid.to_s).username
+    log = refusal_log_when_peer_gone(shell_setup, access: AgeSh::Server::AccessPolicy.new(deny_users: [username]))
+    assert_includes log.to_s, "Session rejected"
+    assert_includes log.to_s, "DenyUsers"
+  end
+
+  it "logs the account refusal" do
+    log = refusal_log_when_peer_gone(exec_setup, shell: "/usr/sbin/nologin")
+    assert_includes log.to_s, "Session rejected"
+    assert_includes log.to_s, "shell=/usr/sbin/nologin"
+  end
+
+  it "logs the malformed exec setup" do
+    log = refusal_log_when_peer_gone(Bytes[AgeSh::Constants::MSG_EXEC_SETUP])
+    assert_includes log.to_s, "Exec rejected: malformed setup"
+  end
+end
+
 private def exec_setup : Bytes
   AgeSh::Messages.write_exec_setup(["true"])
 end

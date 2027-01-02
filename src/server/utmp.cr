@@ -15,7 +15,7 @@
       ut_exit_termination : Short
       ut_exit_exit : Short
       ut_session : Int32
-      ut_tv_sec : Int32
+      ut_tv_sec : UInt32
       ut_tv_usec : Int32
       ut_addr_v6 : StaticArray(Int32, 4)
       reserved : StaticArray(UInt8, 20)
@@ -111,9 +111,16 @@ module AgeSh
           entry.ut_pid = accounting.pid
           copy(pointerof(entry.@ut_line).as(UInt8*), 32, accounting.line)
           copy(pointerof(entry.@ut_id).as(UInt8*), 4, accounting.id)
-          copy(pointerof(entry.@ut_user).as(UInt8*), 32, accounting.user)
-          copy(pointerof(entry.@ut_host).as(UInt8*), 256, accounting.host)
-          entry.ut_tv_sec = time.to_unix.to_i32
+          # A DEAD_PROCESS record names the line, id and pid only: an entry
+          # that has ended does not keep naming the account and the peer.
+          if type != DEAD_PROCESS
+            copy(pointerof(entry.@ut_user).as(UInt8*), 32, accounting.user)
+            copy(pointerof(entry.@ut_host).as(UInt8*), 256, accounting.host)
+          end
+          # The compat32 layout keeps ut_tv_sec at 32 bits, as glibc's own
+          # writes do: past 2038 the seconds wrap rather than the record
+          # being dropped by a conversion that would raise.
+          entry.ut_tv_sec = (time.to_unix & 0xFFFF_FFFF_i64).to_u32
           entry.ut_tv_usec = (time.nanosecond // 1000).to_i32
           entry
         end

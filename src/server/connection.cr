@@ -117,18 +117,7 @@ module AgeSh
         # more than shell sessions, since they bypass the account's shell.
         command = msg_type == Constants::MSG_EXEC_SETUP
         closed = -> { @socket.closed? }
-        if reason = @config.access.denial(user_info) { AccessPolicy.group_names(user_info, closed) }
-          ready = Messages.write_session_ready(false, AccessPolicy::REFUSAL)
-          DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
-          log_session_line("session-denied", "Session rejected from #{@peer}: user=#{Sanitize.text(username)}: #{reason}", :warn)
-          return
-        end
-        if refusal = AccountPolicy.refusal(user_info, command, @config.nologin_path, @config.access.permit_locked?, closed)
-          ready = Messages.write_session_ready(false, refusal)
-          DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
-          log_session_line("session-refused", "Session rejected from #{@peer}: user=#{Sanitize.text(username)} shell=#{Sanitize.text(user_info.shell || "")}: #{refusal}", :warn)
-          return
-        end
+        return if refuse_session(transport, user_info, username, command, closed)
 
         case msg_type
         when Constants::MSG_SESSION_SETUP
@@ -145,6 +134,31 @@ module AgeSh
         # The session keys go with the session, so that a later compromise of
         # this long-lived process does not open traffic recorded earlier.
         transport.try(&.wipe)
+      end
+
+      # Refuses the session over the protocol and logs the reason when the
+      # account may not have one, or false when it may. The refusal write is
+      # rescued locally: a peer that left before the refusal reaches it must
+      # not skip the forensic line.
+      private def refuse_session(transport : Transport::Session, user_info : UserInfo,
+                                 username : String, command : Bool, closed : Proc(Bool)) : Bool
+        if reason = @config.access.denial(user_info) { AccessPolicy.group_names(user_info, closed) }
+          send_refusal(transport, Messages.write_session_ready(false, AccessPolicy::REFUSAL))
+          log_session_line("session-denied", "Session rejected from #{@peer}: user=#{Sanitize.text(username)}: #{reason}", :warn)
+          return true
+        end
+        if reason = AccountPolicy.refusal(user_info, command, @config.nologin_path, @config.access.permit_locked?, closed)
+          send_refusal(transport, Messages.write_session_ready(false, reason))
+          log_session_line("session-refused", "Session rejected from #{@peer}: user=#{Sanitize.text(username)} shell=#{Sanitize.text(user_info.shell || "")}: #{reason}", :warn)
+          return true
+        end
+        false
+      end
+
+      # The refusal reaches the peer while it is still there; the caller
+      # writes the forensic line either way.
+      private def send_refusal(transport : Transport::Session, ready : Bytes) : Nil
+        DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready) rescue nil
       end
 
       # Writes the connection error line unless this reason was logged within
@@ -273,7 +287,7 @@ module AgeSh
           Messages.read_exec_setup(setup_data)
         rescue ex : Error
           ready = Messages.write_session_ready(false, "Malformed exec setup")
-          channel.send_frame(Constants::TAG_DATA, ready)
+          channel.send_frame(Constants::TAG_DATA, ready) rescue nil
           log_session_line("exec-malformed-setup", "Exec rejected: malformed setup for user=#{Sanitize.text(username)}: #{Sanitize.text(ex.message || "")}")
           return
         end

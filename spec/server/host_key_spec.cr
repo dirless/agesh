@@ -290,6 +290,32 @@ describe AgeSh::Server::HostKey do
     end
   end
 
+  it "refuses a directory other users can write to above the key directory" do
+    with_temp_dir do |dir|
+      inner = File.join(dir, "age")
+      Dir.mkdir(inner, 0o700)
+      path = File.join(inner, "host_key")
+      AgeSh::Server::HostKey.load_or_generate(path)
+      File.chmod(dir, 0o770)
+
+      error = assert_raises(AgeSh::Error) { AgeSh::Server::HostKey.load(path) }
+      assert_includes error.message.to_s, "writable"
+    end
+  end
+
+  it "allows a sticky directory on the way up, as /tmp does" do
+    with_temp_dir do |dir|
+      sticky = File.join(dir, "sticky")
+      Dir.mkdir(sticky, 0o700)
+      File.chmod(sticky, 0o1777)
+      inner = File.join(sticky, "age")
+      Dir.mkdir(inner, 0o700)
+      path = File.join(inner, "host_key")
+      AgeSh::Server::HostKey.load_or_generate(path)
+      AgeSh::Server::HostKey.load(path)
+    end
+  end
+
   it "refuses a symbolic link as the key directory" do
     with_temp_dir do |dir|
       real = File.join(dir, "real")

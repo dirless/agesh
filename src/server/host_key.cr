@@ -160,7 +160,7 @@ module AgeSh
       end
 
       private def self.check_directory(dir : String, uid : Int32) : Nil
-        Client::SafePath.check_directory(dir, "host key directory", uid)
+        Client::SafePath.check_directory_tree(dir, "host key directory", uid)
       end
 
       # An existing key left readable by other users is tightened to 0600, and

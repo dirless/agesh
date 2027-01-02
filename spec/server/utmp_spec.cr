@@ -52,6 +52,23 @@ describe AgeSh::Server::Utmp do
       assert_equal 0, entry.ut_user[31]
     end
 
+    it "zeroes user and host on a DEAD_PROCESS record" do
+      accounting = AgeSh::Server::Utmp::Accounting.new("pts/3", "ts/3", 42, "alice", "1.2.3.4")
+      dead = AgeSh::Server::Utmp.build_record(accounting, AgeSh::Server::Utmp::DEAD_PROCESS)
+      assert_equal 8, dead.ut_type
+      assert_equal 0, dead.ut_user[0]
+      assert_equal 0, dead.ut_host[0]
+      alive = AgeSh::Server::Utmp.build_record(accounting, AgeSh::Server::Utmp::USER_PROCESS)
+      assert_equal "alice", String.new(alive.ut_user.to_unsafe)
+      assert_equal "1.2.3.4", String.new(alive.ut_host.to_unsafe)
+    end
+
+    it "wraps seconds past 2038 instead of dropping the record" do
+      accounting = AgeSh::Server::Utmp::Accounting.new("pts/3", "ts/3", 42, "alice", "1.2.3.4")
+      entry = AgeSh::Server::Utmp.build_record(accounting, AgeSh::Server::Utmp::USER_PROCESS, Time.unix(4_000_000_000))
+      assert_equal 4_000_000_000_u64, entry.ut_tv_sec
+    end
+
     it "appends start and end records to a wtmp file" do
       dir = File.tempname("agesh-utmp")
       Dir.mkdir_p(dir)

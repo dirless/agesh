@@ -376,6 +376,20 @@ describe AgeSh::Server::ConfigFile do
       end
     end
 
+    it "refuses a group or world writable directory above the config directory" do
+      with_dir do |dir|
+        inner = File.join(dir, "etc")
+        Dir.mkdir(inner, 0o700)
+        path = File.join(inner, "agesh-server.toml")
+        File.write(path, "port = 2300\n")
+        File.chmod(path, 0o644)
+        File.chmod(dir, 0o775)
+
+        error = assert_raises(AgeSh::Server::ConfigError) { AgeSh::Server::ConfigFile.load(path) }
+        assert_includes error.message.to_s, "writable"
+      end
+    end
+
     it "refuses a file owned by someone else" do
       skip "root owns the file and is trusted" if LibC.geteuid == 0
       with_config("port = 2300\n") do |path|
