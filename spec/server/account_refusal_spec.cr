@@ -222,8 +222,55 @@ describe AgeSh::Server::AccountPolicy do
       def call(key : String, work : LibBlocking::Work, input : Bytes = Bytes.empty,
                arg : Int64 = 0_i64, arg2 : Int64 = 0_i64,
                closed : Proc(Bool) = AgeSh::Server::Blocking::NEVER_CLOSED,
-               timeout : Time::Span = 1.second, local : Bool = false) : AgeSh::Server::Blocking::Outcome
+               timeout : Time::Span = 1.second, local : Bool = false,
+               subject : String? = nil) : AgeSh::Server::Blocking::Outcome
         AgeSh::Server::Blocking::Outcome.new(AgeSh::Server::Blocking::Result::Done, @status)
+      end
+    end
+
+    # A pool that answers with a fixed status and payload, so a shadow
+    # helper answer of any shape, however short, can be driven.
+    private class StubShadowEntryPool < AgeSh::Server::Blocking::Pool
+      @status : Int32
+      @data : Bytes
+
+      def initialize(@status : Int32, @data : Bytes)
+        super(1, 1.second, 1)
+      end
+
+      def call(key : String, work : LibBlocking::Work, input : Bytes = Bytes.empty,
+               arg : Int64 = 0_i64, arg2 : Int64 = 0_i64,
+               closed : Proc(Bool) = AgeSh::Server::Blocking::NEVER_CLOSED,
+               timeout : Time::Span = 1.second, local : Bool = false,
+               subject : String? = nil) : AgeSh::Server::Blocking::Outcome
+        AgeSh::Server::Blocking::Outcome.new(AgeSh::Server::Blocking::Result::Done, @status, @data)
+      end
+    end
+
+    # The helper's answer is the expiry as an Int64 and the lock flag as a
+    # byte, nine bytes in all. A shorter one is a broken lookup, and must
+    # fail closed the way a lookup that could not be made does.
+    describe "an account whose shadow helper answers with a truncated entry" do
+      it "fails closed with the unknown refusal when locked logins are permitted" do
+        refusal = AgeSh::Server::AccountPolicy.shadow_refusal(
+          "aged-account", true, LibC::UidT.new(1000), false,
+          pool: StubShadowEntryPool.new(0, Bytes.new(8)), root: true)
+        assert_equal AgeSh::Server::AccountPolicy::UNKNOWN_REFUSAL, refusal
+      end
+
+      it "fails closed with the policy refusal when the lock has to be checked" do
+        refusal = AgeSh::Server::AccountPolicy.shadow_refusal(
+          "aged-account", false, LibC::UidT.new(1000), false,
+          pool: StubShadowEntryPool.new(0, Bytes.new(4)), root: false)
+        assert_equal AgeSh::Server::AccessPolicy::REFUSAL, refusal
+      end
+
+      it "carries on for a whole entry, unset expiry and no lock" do
+        whole = Bytes.new(8) { 0xFF_u8 } + Bytes[0_u8]
+        refusal = AgeSh::Server::AccountPolicy.shadow_refusal(
+          "aged-account", true, LibC::UidT.new(1000), false,
+          pool: StubShadowEntryPool.new(0, whole), root: true)
+        assert_nil refusal
       end
     end
 
