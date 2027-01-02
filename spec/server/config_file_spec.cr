@@ -313,7 +313,8 @@ describe AgeSh::Server::ConfigFile do
 
     it "refuses invalid values" do
       {"port = 0", "port = 65536", "port = -1", %(bind = ""), %(host_key = ""),
-       "source_ipv6_prefix = 0", "source_ipv6_prefix = 129",
+       "source_ipv6_prefix = 0", "source_ipv6_prefix = 3", "source_ipv6_prefix = 128",
+       "source_ipv6_prefix = 129",
        %(allow_users = [""]), %(allow_users = ["a,b"]), %(deny_users = ["a b"]),
        %(deny_groups = ["a\\nb"])}.each do |line|
         refused(line + "\n") { |message| assert_includes message, ":1:" }

@@ -18,9 +18,14 @@ describe AgeSh::Server::Config do
     assert_equal 48, config.source_ipv6_prefix
   end
 
-  it "refuses an IPv6 source prefix outside 1..128" do
+  it "refuses an IPv6 source prefix outside 32..127" do
     assert_raises(ArgumentError) { AgeSh::Server::Config.new(source_ipv6_prefix: 0) }
+    assert_raises(ArgumentError) { AgeSh::Server::Config.new(source_ipv6_prefix: 3) }
+    assert_raises(ArgumentError) { AgeSh::Server::Config.new(source_ipv6_prefix: 31) }
+    assert_raises(ArgumentError) { AgeSh::Server::Config.new(source_ipv6_prefix: 128) }
     assert_raises(ArgumentError) { AgeSh::Server::Config.new(source_ipv6_prefix: 129) }
+    assert_equal 32, AgeSh::Server::Config.new(source_ipv6_prefix: 32).source_ipv6_prefix
+    assert_equal 127, AgeSh::Server::Config.new(source_ipv6_prefix: 127).source_ipv6_prefix
   end
 
   it "takes its own bind address, deadline and limit" do

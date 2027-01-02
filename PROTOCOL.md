@@ -325,7 +325,10 @@ files do not apply to commands.
 
 A source is an IPv4 address or an IPv6 prefix (`source_ipv6_prefix`, /48 by
 default: a typical ISP delegation is a /56 or a /48, and a group narrower than
-the delegation would let one holder present many independent sources).
+the delegation would let one holder present many independent sources). The
+prefix must be 32..127: narrower than /32 would pool whole IPv6 allocations
+into one source, whose failures could refuse unrelated clients at accept, and
+/128 names a single address, which groups nothing.
 
 When slots are full, a new connection evicts the oldest unauthenticated
 connection of the heaviest source, so silent peers cannot lock out logins.
