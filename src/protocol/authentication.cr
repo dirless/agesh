@@ -85,6 +85,13 @@ module AgeSh
         raise Error.new("Auth failed: the server could not confirm the session keys")
       end
 
+      # The confirmation verifies: the initial transport keys have served the
+      # authentication records and nothing else must be sealed or opened under
+      # them. Ratchet both directions now, wiping the confirmation keys; the
+      # nonce counters keep counting. The server ratchets when its result goes
+      # out, so the two ends stay in step.
+      transport.ratchet_post_auth
+
       Logger.debug("Client authentication successful")
     end
 
@@ -201,6 +208,11 @@ module AgeSh
 
       confirmation = Crypto::Transcript.confirmation(transport.send, transcript)
       send_auth_result(transport, io, true, confirmation: confirmation)
+      # The result above is the last record under the initial keys. The client
+      # ratchets its directions once it verifies the confirmation, and this end
+      # does the same now, so neither end seals or opens another record under
+      # them. The nonce counters keep counting.
+      transport.ratchet_post_auth
       Logger.info("Auth success from #{Sanitize.text(peer)}: user=#{Sanitize.text(username)} key=#{fingerprint}")
       username
     end

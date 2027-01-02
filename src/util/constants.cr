@@ -1,7 +1,7 @@
 module AgeSh
   module Constants
     VERSION          = "0.8.2"
-    PROTOCOL_VERSION = 11_u8
+    PROTOCOL_VERSION = 12_u8
     DEFAULT_PORT     =  2202
 
     # Message types
@@ -75,20 +75,20 @@ module AgeSh
 
     # Every label lives in one namespace, distinct from each other and from
     # age's "age-encryption.org/..." labels.
-    H1_INFO             = "age-terminal.org/v11/relay-binding"
-    H2_INFO             = "age-terminal.org/v11/transcript"
-    TRANSPORT_INFO      = "age-terminal.org/v11/transport"
-    HOST_WRAP_KEY_INFO  = "age-terminal.org/v11/host-wrap-key"
-    HOST_PROOF_KEY_INFO = "age-terminal.org/v11/host-proof-key"
-    AUTH_WRAP_KEY_INFO  = "age-terminal.org/v11/auth-wrap-key"
-    AUTH_PROOF_KEY_INFO = "age-terminal.org/v11/auth-proof-key"
-    AUTH_PROOF_INFO     = "age-terminal.org/v11/auth-proof"
-    KEY_CONFIRM_INFO    = "age-terminal.org/v11/key-confirm"
-    SEND_INFO           = "age-terminal.org/v11/send"
-    RECV_INFO           = "age-terminal.org/v11/recv"
-    CONFIRM_KEY_INFO    = "age-terminal.org/v11/confirm-key"
-    RATCHET_INFO        = "age-terminal.org/v11/ratchet"
-    REKEY_INFO          = "age-terminal.org/v11/rekey"
+    H1_INFO             = "age-terminal.org/v12/relay-binding"
+    H2_INFO             = "age-terminal.org/v12/transcript"
+    TRANSPORT_INFO      = "age-terminal.org/v12/transport"
+    HOST_WRAP_KEY_INFO  = "age-terminal.org/v12/host-wrap-key"
+    HOST_PROOF_KEY_INFO = "age-terminal.org/v12/host-proof-key"
+    AUTH_WRAP_KEY_INFO  = "age-terminal.org/v12/auth-wrap-key"
+    AUTH_PROOF_KEY_INFO = "age-terminal.org/v12/auth-proof-key"
+    AUTH_PROOF_INFO     = "age-terminal.org/v12/auth-proof"
+    KEY_CONFIRM_INFO    = "age-terminal.org/v12/key-confirm"
+    SEND_INFO           = "age-terminal.org/v12/send"
+    RECV_INFO           = "age-terminal.org/v12/recv"
+    CONFIRM_KEY_INFO    = "age-terminal.org/v12/confirm-key"
+    RATCHET_INFO        = "age-terminal.org/v12/ratchet"
+    REKEY_INFO          = "age-terminal.org/v12/rekey"
 
     # Paths. "~/" is what File.expand_path(..., home: true) expands; a path
     # without it would resolve against the current directory instead of $HOME.

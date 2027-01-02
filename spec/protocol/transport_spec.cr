@@ -305,6 +305,45 @@ describe "Transport key ratchet" do
     direction.encrypt("x".to_slice)
   end
 
+  it "ratchets on demand, keeping the counter and wiping the confirmation key" do
+    key = Random::Secure.random_bytes(32)
+    original = key.dup
+    direction = AgeSh::Transport::Direction.new(key, 7_u32)
+    direction.mac("confirm".to_slice)
+
+    direction.ratchet
+
+    expected = Age::HKDF.sha256(original, Bytes.new(0), AgeSh::Constants::RATCHET_INFO.to_slice, 32)
+    refute_equal original, key
+    assert_equal expected, key
+    assert_raises_message(AgeSh::Error, /Confirmation key/) { direction.mac("confirm".to_slice) }
+    # The next record seals under the new key with the counter it had, not a
+    # reset one: the nonce is [8 zero bytes][4-byte BE counter].
+    nonce = Bytes.new(AgeSh::Transport::NONCE_SIZE)
+    IO::ByteFormat::BigEndian.encode(7_u32, nonce[8, 4])
+    assert_equal Age::ChaCha20Poly1305.encrypt(expected, nonce, "payload".to_slice),
+      direction.encrypt("payload".to_slice)
+  end
+
+  it "restarts the batch after an on-demand ratchet" do
+    key = Random::Secure.random_bytes(32)
+    direction = AgeSh::Transport::Direction.new(key)
+    direction.ratchet
+    after = key.dup
+
+    (ratchet_interval - 1).times { direction.encrypt("x".to_slice) }
+    assert_equal after, key
+    direction.encrypt("x".to_slice)
+    expected = Age::HKDF.sha256(after, Bytes.new(0), AgeSh::Constants::RATCHET_INFO.to_slice, 32)
+    assert_equal expected, key
+  end
+
+  it "refuses to ratchet a wiped direction" do
+    direction = AgeSh::Transport::Direction.new(Random::Secure.random_bytes(32))
+    direction.wipe
+    assert_raises_message(AgeSh::Error, "Transport keys have been wiped") { direction.ratchet }
+  end
+
   it "ends the direction when a record does not open" do
     key = Random::Secure.random_bytes(32)
     sender = AgeSh::Transport::Direction.new(key.dup)

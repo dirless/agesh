@@ -309,6 +309,74 @@ describe AgeSh::Authentication do
     end
   end
 
+  it "ratchets both directions as soon as the key confirmation succeeds" do
+    identity = spec_identity
+    client_io, server_io = AuthFlow.pair
+    key = Random::Secure.random_bytes(32)
+    client_transport = AuthFlow.client_transport(key)
+    server_transport = AuthFlow.server_transport(key)
+    transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+
+    AuthFlow.authorized_keys_file(identity.public_key) do |path|
+      server_side = Channel(AuthFlow::Side(String)).new(1)
+      resolver = AuthFlow.fixed_resolver(path)
+      AuthFlow.in_fiber(server_side) do
+        AgeSh::Authentication.server(server_transport, server_io, transcript, resolver)
+      end
+
+      AgeSh::Authentication.client(client_transport, client_io, transcript, "testuser", identity)
+
+      side = server_side.receive
+      assert_equal "testuser", side.value
+    end
+
+    # The confirmation keys are wiped on both ends, and the record keys have
+    # moved forward by the same step on both.
+    [client_transport, server_transport].each do |transport|
+      assert_raises_message(AgeSh::Error, /Confirmation key/) { transport.send.mac("x".to_slice) }
+      assert_raises_message(AgeSh::Error, /Confirmation key/) { transport.recv.mac("x".to_slice) }
+    end
+
+    # The records after the ratchet go through in step on both ends...
+    AgeSh::Framer.write_frame(client_io, client_transport.send_frame(AgeSh::Constants::TAG_DATA, "after the ratchet".to_slice))
+    record = AgeSh::Framer.read_message(server_io)
+    tag, payload = server_transport.recv_record(record)
+    assert_equal AgeSh::Constants::TAG_DATA, tag
+    assert_equal "after the ratchet", String.new(payload)
+
+    # ...which a transport still holding the pre-authentication keys, as a leak
+    # of the authentication records would give, cannot open.
+    stale = AuthFlow.server_transport(key)
+    assert_raises(AgeSh::Error) { stale.recv_record(record) }
+  end
+
+  it "leaves the keys un-ratcheted when authentication is refused" do
+    identity = spec_identity
+    client_io, server_io = AuthFlow.pair
+    key = Random::Secure.random_bytes(32)
+    client_transport = AuthFlow.client_transport(key)
+    server_transport = AuthFlow.server_transport(key)
+    transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+
+    server_side = Channel(AuthFlow::Side(String)).new(1)
+    resolver = Proc(String, {String, LibC::UidT}?).new { |_username| nil }
+    AuthFlow.in_fiber(server_side) do
+      AgeSh::Authentication.server(server_transport, server_io, transcript, resolver)
+    end
+
+    assert_raises_message(AgeSh::Error, "Auth failed") do
+      AgeSh::Authentication.client(client_transport, client_io, transcript, "testuser", identity)
+    end
+    assert_nil server_side.receive.value
+
+    # The refusal went out under the initial keys and no ratchet fired, so both
+    # ends still seal and open with them.
+    AgeSh::Framer.write_frame(client_io, client_transport.send_frame(AgeSh::Constants::TAG_DATA, "refused".to_slice))
+    tag, payload = server_transport.recv_record(AgeSh::Framer.read_message(server_io))
+    assert_equal AgeSh::Constants::TAG_DATA, tag
+    assert_equal "refused", String.new(payload)
+  end
+
   it "rejects a client that does not hold the AGE secret key" do
     identity = spec_identity
     wrong = spec_identity

@@ -21,7 +21,7 @@ X-Wing (ML-KEM-768 + X25519), HKDF-SHA256 and ChaCha20-Poly1305 from the
 `age-crystal` shard, plus SHA-256 and HMAC-SHA256 for handshake hashes, proofs
 and key confirmation. No OpenSSL and no certificates.
 
-The protocol version is 11. A peer announcing any other version is refused;
+The protocol version is 12. A peer announcing any other version is refused;
 there is no negotiation and no classical mode.
 
 ## Connection phases
@@ -69,7 +69,7 @@ there is no negotiation and no classical mode.
   recipient key), shared secret)`, then HKDF-Expand under distinct labels gives
   a wrap key and a separate proof key. A wrap uses a zero nonce, once per key.
   Nothing derived from a secret is sent unless the AEAD opened.
-- **Labels.** All are in the `age-terminal.org/v11/` namespace, distinct from
+- **Labels.** All are in the `age-terminal.org/v12/` namespace, distinct from
   age's, so an age file stanza cannot be presented as a challenge. The host and
   auth wraps do not open as each other.
 - **Exact sizes.** Every handshake and auth message has an exact length (2 to
@@ -89,13 +89,22 @@ fails to open ends the session.
 
 ### Key ratchet
 
-After every 32 records, each direction replaces its key with HKDF-SHA256 of the
-old one (empty salt, label `age-terminal.org/v11/ratchet`) and overwrites the old
-key. The nonce counter is not reset. The first ratchet also wipes the
-confirmation key.
+Immediately after the key confirmation of authentication succeeds, both ends
+replace both direction keys with HKDF-SHA256 of the old ones (empty salt,
+label `age-terminal.org/v12/ratchet`) and wipe the confirmation key. The
+nonce counters are not reset. The initial keys therefore live only for the
+authentication records.
 
-A leaked session key therefore opens the current batch of at most 32 records and
-everything after it until the next rekey, but nothing earlier.
+After every 32 records each direction repeats that step on its own: it
+replaces its key with HKDF-SHA256 of the old one (empty salt, label
+`age-terminal.org/v12/ratchet`) and overwrites the old key. The nonce counter
+is not reset. The first ratchet also wipes the confirmation key.
+
+A leaked session key therefore opens the current batch of at most 32 records
+and everything after it until the next rekey, but nothing earlier. A leak of
+the transport key as it stood before authentication opens only the
+authentication records, which the ratchet above retires as soon as the key
+confirmation succeeds.
 
 ### Rekey
 
@@ -106,7 +115,7 @@ The client starts a new X-Wing exchange inside the channel after one hour or
   `0x08` (done) are always padded, to 2048 or 128 bytes.
 - Each direction derives its new key with HKDF-SHA256 (shared secret as input,
   old key as salt, hash of the exchange as context, label
-  `age-terminal.org/v11/rekey`), switching at a defined record.
+  `age-terminal.org/v12/rekey`), switching at a defined record.
 - The server refuses a request within 5 s of the previous one or while one is in
   flight, and ends the session on a malformed or unexpected rekey record.
 - Once the client's input has ended there are no more exchanges. This affects
@@ -493,8 +502,10 @@ command line, and the data is the rsync protocol's own bytes in data records.
 - **Trust on first use.** An attacker controlling the network during the first
   connection can get their own key pinned. Compare fingerprints out of band, or
   use `--strict-host-keys`.
-- **Early records.** A leaked transport key opens the first 32 records, which
-  hold the authentication.
+- **Early records.** A leaked transport key opens only the authentication
+  records: both ends ratchet their keys as soon as the key confirmation
+  succeeds, so the initial keys seal nothing else. A leaked session key still
+  opens its current batch of at most 32 records.
 - **Flooding.** A flood from many addresses can evict a login in progress, or
   fill the penalty table. 64 authenticated connections refuse newcomers. Restrict
   who can reach the port if this matters.

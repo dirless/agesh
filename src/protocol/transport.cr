@@ -7,8 +7,10 @@ module AgeSh
   # transport key, with a 4-byte counter in the last 4 bytes of a 12-byte nonce.
   # This gives 2^32 - 1 records per direction (256 TiB at 64 KiB per record).
   # After every RATCHET_INTERVAL records a direction replaces its key by a
-  # one-way function of it, in step on both ends; the counter is not reset. A
-  # rekey (see Rekey) mixes fresh key material into a direction's key.
+  # one-way function of it, in step on both ends; the counter is not reset.
+  # Authentication ratchets both directions once its key confirmation succeeds,
+  # so the initial keys live only for the authentication records. A rekey (see
+  # Rekey) mixes fresh key material into a direction's key.
   module Transport
     NONCE_SIZE = 12
     TAG_SIZE   = 16 # Poly1305 tag
@@ -63,7 +65,16 @@ module AgeSh
       private def record_done : Nil
         @used += 1
         return if @used < Constants::RATCHET_INTERVAL
-        @used = 0
+        ratchet
+      end
+
+      # Replaces the key by a one-way function of it and wipes the confirmation
+      # key, restarting the batch. The nonce counter keeps counting. Beside the
+      # ratchet boundary, `Session#ratchet_post_auth` calls it on both directions
+      # once authentication's key confirmation has gone out and been verified,
+      # so the initial keys live only for the authentication records.
+      def ratchet : Nil
+        raise Error.new("Transport keys have been wiped") if @wiped
         # The confirmation key came from the first record key and has done its
         # job by now; leaving it would keep a secret of the old key around.
         unless @mac_wiped
@@ -73,6 +84,7 @@ module AgeSh
         next_key = Age::HKDF.sha256(@key, Bytes.new(0), Constants::RATCHET_INFO.to_slice, 32)
         next_key.copy_to(@key)
         Age::Secure.zeroize(next_key)
+        @used = 0
       end
 
       # Mixes the shared secret of a fresh X-Wing exchange into the key:
@@ -211,6 +223,17 @@ module AgeSh
       # Ciphertext bytes of every record sent and received so far.
       def traffic : UInt64
         @send.bytes &+ @recv.bytes
+      end
+
+      # Ratchets both directions once authentication's key confirmation has
+      # gone out and been verified on both ends, so the initial keys live only
+      # for the authentication records and the confirmation keys are wiped.
+      # The nonce counters keep counting. Each end calls it after the last
+      # record it sealed or opened under the initial keys, so the two stay in
+      # step.
+      def ratchet_post_auth : Nil
+        @send.ratchet
+        @recv.ratchet
       end
 
       # Overwrites both directions' keys and the last plaintext sealed. Call it
