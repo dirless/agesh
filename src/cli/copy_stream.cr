@@ -66,7 +66,14 @@ module AgeSh
 
         count = Math.min(slice.size, @pending.size)
         slice.copy_from(@pending[0, count])
-        @pending = @pending[count..]
+        if count == @pending.size
+          # The payload has been handed over whole; its bytes must not outlive
+          # the chunk.
+          zeroize_chunk(@pending)
+          @pending = Bytes.empty
+        else
+          @pending = @pending[count..]
+        end
         @received += count
         @on_traffic.try(&.call)
         count
@@ -95,6 +102,10 @@ module AgeSh
         return if @closed
         @closed = true
         send_buffered
+        # The gather buffer held the core's plaintext up to this point; once the
+        # session end has gone out it is wiped rather than left in the heap.
+        Age::Secure.zeroize(@out)
+        @out_size = 0
         @ended = true
         @writer.send_session_end
       end
@@ -109,7 +120,10 @@ module AgeSh
       def drain(within : Time::Span? = nil) : Bool
         done = Channel(Nil).new(1)
         spawn do
-          while @chunks.receive?
+          while chunk = @chunks.receive?
+            # The core has stopped reading, so the payloads still queued are
+            # discarded; wipe them on the way out.
+            zeroize_chunk(chunk)
           end
           done.send(nil)
         end
@@ -141,6 +155,10 @@ module AgeSh
         @failure = ex
       ensure
         @chunks.close
+        # The record buffer held decrypted plaintext for the whole session; the
+        # payloads handed out are dups of it, so it is wiped once this fiber is
+        # the only owner left.
+        Age::Secure.zeroize(@in_buffer)
       end
 
       private def send_buffered : Nil
@@ -150,6 +168,13 @@ module AgeSh
         @sent += @out_size
         @on_traffic.try(&.call)
         @out_size = 0
+      end
+
+      # Wipes a received payload chunk once `read` has handed it over whole or
+      # `drain` is discarding it, so session plaintext does not outlive the
+      # transfer in the heap.
+      private def zeroize_chunk(chunk : Bytes) : Nil
+        Age::Secure.zeroize(chunk)
       end
     end
   end
