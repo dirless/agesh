@@ -94,6 +94,9 @@ module AgeSh
       # `escalating` false the offense neither counts toward the streak nor
       # doubles from it, so its wait is `base` itself: an eviction victim is
       # penalized, but arranged evictions cannot walk a source to the cap.
+      # They can still deny a login slower than the eviction grace by
+      # churning many sources in base-penalty cycles; deliberate, see
+      # PROTOCOL.md.
       def penalize(source : String, base : Time::Span, escalating : Bool = true) : Time::Span?
         now = @clock.call
         @mutex.synchronize do

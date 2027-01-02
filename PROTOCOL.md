@@ -328,9 +328,17 @@ default: a typical ISP delegation is a /56 or a /48, and a group narrower than
 the delegation would let one holder present many independent sources).
 
 When slots are full, a new connection evicts the oldest unauthenticated
-connection of the heaviest source, so silent peers cannot lock out logins.
-Authenticated connections are never evicted, and an eviction penalizes its
-victim only with the base penalty, never an escalated one.
+connection of the heaviest source, so one silent peer alone cannot lock
+out logins. Authenticated connections are never evicted, and an eviction
+penalizes its victim only with the base penalty, never an escalated one,
+so arranged evictions cannot walk a source to the cap. That is not the
+same as being lockout-proof, deliberately: about 31 sources — the 32
+unauthenticated slots less the victim's — can churn in cycles of 5 s, or
+30 s after a timeout, and deny a chosen victim whose login takes longer
+than the 2 s eviction grace, for as long as they keep churning. Each
+attacker pays only its base penalty per cycle, but the group holds the
+victim out; refusing newcomers instead of evicting would trade this for
+a lockout any single silent peer could hold.
 
 ### Penalties
 
