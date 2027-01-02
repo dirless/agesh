@@ -25,8 +25,19 @@ module AgeSh
       # until then the child cannot have been reaped, so the pid is still its.
       def initialize(@pid : Int32)
         @fd = -1
+        @open_errno = 0
+        @closed = false
         {% if flag?(:linux) %}
-          @fd = LibC.syscall(LibC::Long.new(SYS_PIDFD_OPEN), @pid, 0_u32).to_i32 if @pid > 0
+          if @pid > 0
+            opened = LibC.syscall(LibC::Long.new(SYS_PIDFD_OPEN), @pid, 0_u32)
+            if opened < 0
+              @open_errno = Errno.value.value
+            else
+              @fd = opened.to_i32
+            end
+          else
+            @open_errno = Errno::EBADF.value
+          end
         {% end %}
       end
 
@@ -41,20 +52,24 @@ module AgeSh
       end
 
       def signal(signal : Int32) : Nil
+        return if @closed
         result = send_signal(signal)
-        return unless result == Errno::EINVAL.value || result == Errno::ENOSYS.value || result == Errno::EBADF.value
+        return unless result == Errno::EINVAL.value || result == Errno::ENOSYS.value
         ExecTeardown.signal_group(@pid, signal)
       end
 
       def close : Nil
+        return if @closed
         LibC.close(@fd) if @fd >= 0
         @fd = -1
+        @closed = true
       end
 
       # 0 on success, otherwise the errno.
       protected def send_signal(signal : Int32) : Int32
         {% if flag?(:linux) %}
-          return Errno::EBADF.value if @fd < 0
+          return Errno::EBADF.value if @closed
+          return @open_errno if @fd < 0
           result = LibC.syscall(LibC::Long.new(SYS_PIDFD_SEND_SIGNAL), @fd, signal,
             Pointer(Void).null, SIGNAL_PROCESS_GROUP)
           result == 0 ? 0 : Errno.value.value
