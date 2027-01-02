@@ -368,6 +368,7 @@ module AgeSh
       failure = Pipeline.run_copy(forward, deliver, cancel)
       stop_rekey.close
       rekey.wipe
+      reader.wipe
       failure ||= rekey_failure
 
       if failure
@@ -439,6 +440,13 @@ module AgeSh
       # Whether the server told us how the command ended.
       def exit_code_reported? : Bool
         @exit_code != NO_EXIT_CODE
+      end
+
+      # Overwrites the reader's ciphertext buffer. Call once the stream's
+      # lifetime ends; the payloads handed out are slices of the caller's own
+      # buffers, which the caller zeroizes itself.
+      def wipe : Nil
+        @reader.wipe
       end
 
       # Decrypts the next data record into `dst` and returns its payload as a

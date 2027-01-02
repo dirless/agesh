@@ -95,6 +95,7 @@ module AgeSh
           rekey.wipe
           pacer.close
           socket.close rescue nil
+          pacer.wipe
         end
 
         Logger.debug("Proxy ended")
@@ -113,10 +114,14 @@ module AgeSh
 
       private def self.pump_input(stdin : IO, pacer : Pacer) : Nil
         buf = Bytes.new(Constants::MAX_PAYLOAD_SIZE)
-        loop do
-          count = stdin.read(buf)
-          break if count == 0
-          break unless pacer.submit_data(buf[0, count])
+        begin
+          loop do
+            count = stdin.read(buf)
+            break if count == 0
+            break unless pacer.submit_data(buf[0, count])
+          end
+        ensure
+          Age::Secure.zeroize(buf)
         end
       end
 
@@ -124,21 +129,26 @@ module AgeSh
       # status it reported, or nil when the stream ended without one.
       private def self.pump_output(reader : RecordReader, stdout : IO) : Int32?
         dst = Bytes.new(Constants::MAX_RECORD_SIZE)
-        while record = reader.next(dst)
-          tag, payload = record
-          case tag
-          when Constants::TAG_DATA
-            stdout.write(payload)
-            stdout.flush
-          when Constants::TAG_CHAFF
-            # Cover traffic: nothing to show.
-          when Constants::TAG_EXIT_CODE
-            return payload[0]?.try(&.to_i32)
-          when Constants::TAG_SESSION_END
-            break
-          else
-            Server::DataTags.warn_unknown(tag, UNKNOWN_TAG_LOG)
+        begin
+          while record = reader.next(dst)
+            tag, payload = record
+            case tag
+            when Constants::TAG_DATA
+              stdout.write(payload)
+              stdout.flush
+            when Constants::TAG_CHAFF
+              # Cover traffic: nothing to show.
+            when Constants::TAG_EXIT_CODE
+              return payload[0]?.try(&.to_i32)
+            when Constants::TAG_SESSION_END
+              break
+            else
+              Server::DataTags.warn_unknown(tag, UNKNOWN_TAG_LOG)
+            end
           end
+        ensure
+          reader.wipe
+          Age::Secure.zeroize(dst)
         end
         nil
       end

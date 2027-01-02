@@ -403,6 +403,7 @@ module AgeSh
         stop_rekey.close
         rekey.wipe
         socket.close rescue nil
+        reader.wipe
       end
     end
 

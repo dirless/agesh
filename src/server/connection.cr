@@ -401,6 +401,7 @@ module AgeSh
         watcher.try(&.stop)
         pty_io.try(&.close) rescue nil
         socket.try(&.close) rescue nil
+        pacer.try(&.wipe)
         child.try(&.reap)
       end
 
@@ -511,6 +512,7 @@ module AgeSh
         rescue ex
           Logger.debug("Socket->PTY fiber error: #{ex.message}")
         ensure
+          reader.wipe
           done.send(ending || ProxyEnd::Disconnect) rescue nil
         end
       end
@@ -634,6 +636,7 @@ module AgeSh
           Logger.debug("Exec stdin pump error: #{ex.message}")
           clean_end = false
         ensure
+          reader.try(&.wipe)
           # Closing here is what gives the child EOF, so only the client's own
           # session end does it. Otherwise exec_proxy closes it after teardown.
           stdin_io.close rescue nil if clean_end

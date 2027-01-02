@@ -11,6 +11,13 @@ module AgeSh
       @ciphertext = Bytes.new(Constants::MAX_RECORD_SIZE)
     end
 
+    # Overwrites the ciphertext buffer. Call once the reader's lifetime ends;
+    # the plaintext it hands out is a slice of the caller's own `dst`, which
+    # the caller zeroizes itself.
+    def wipe : Nil
+      Age::Secure.zeroize(@ciphertext)
+    end
+
     # Reads the next record into `dst`, which must hold a whole plaintext
     # record (tag byte included), and returns {tag, payload}. The payload is a
     # slice of `dst` and stays valid until the next call. A padded record is

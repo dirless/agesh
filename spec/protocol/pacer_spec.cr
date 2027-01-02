@@ -407,4 +407,35 @@ describe AgeSh::Pacer do
     assert spans.all? { |span| span >= 1.second && span <= 2.seconds }
     assert spans.uniq.size > 1
   end
+
+  it "zeroizes its keystroke buffers on wipe" do
+    rig = PacerRig.new
+    view = PacerView.new(rig.sender, -> { 1500.milliseconds }, true, 1.second, rig.clock)
+    view.submit_data("a".to_slice)      # sent at once, opens the window
+    view.submit_data("secret".to_slice) # waits in the pending buffer
+    view.tick                           # moved into the send buffer
+
+    pending = view.pending
+    out_buf = view.out_buf
+    refute pending.all?(&.zero?), "the spec must start from buffers that hold data"
+    refute out_buf.all?(&.zero?), "the spec must start from buffers that hold data"
+
+    view.close
+    view.wipe
+
+    assert pending.all?(&.zero?), "pending keystroke bytes must not outlive the session"
+    assert out_buf.all?(&.zero?), "sent keystroke bytes must not outlive the session"
+  end
+end
+
+# Reads the pacer's two keystroke buffers so the spec can see `wipe` overwrite
+# them; the pacer itself never hands them out.
+private class PacerView < AgeSh::Pacer
+  def pending : Bytes
+    @pending
+  end
+
+  def out_buf : Bytes
+    @out
+  end
 end
