@@ -261,7 +261,9 @@ describe AgeSh::AuthorizedKeys do
     it "refuses a .age directory that is a symlink, even when the target holds a valid key" do
       # The finding's attack: ~user/.age links to a directory elsewhere — root
       # owned when the suite runs as root — whose authorized_keys is valid, so
-      # the link would hand the session over to whoever planted it.
+      # the link would hand the session over to whoever planted it. Linux
+      # refuses it through the descriptor walk's O_NOFOLLOW; the non-Linux
+      # fallback through its lstat check on the component.
       key = age_recipient(0_u8)
       with_authorized_keys("#{key}\n") do |path|
         home = File.dirname(File.dirname(path))

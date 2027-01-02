@@ -212,37 +212,50 @@ module AgeSh
         end
         LibC.close(home_fd) if home_fd >= 0
       {% else %}
-        # Without openat the lookups have to be by path, and the link checks
-        # rest on the flags of the final open alone.
-        fd = LibC.open(path.as(LibC::Char*), job.value.arg.to_i32!)
-        if fd < 0
-          header.value.open_errno = open_error(Errno.value.value)
-        elsif LibC.fstat(fd, pointerof(stat)) != 0
-          header.value.fstat_errno = Errno.value.value
+        # Without openat the lookups have to be by path. The final open
+        # carries O_NOFOLLOW, so a link planted at the key file is refused,
+        # but an intermediate component is invisible to it: lstat the `.age`
+        # component and refuse a link with the ELOOP the descriptor walk's
+        # O_NOFOLLOW returns there. Swapping the component between this
+        # lstat and the open is a race this fallback cannot close; the
+        # descriptor walk, which binds every check to an opened inode, is
+        # the Linux-only answer (see PROTOCOL.md).
+        link_stat = uninitialized LibC::Stat
+        fd = -1
+        if LibC.lstat(dir.as(LibC::Char*), pointerof(link_stat)) == 0 &&
+           (link_stat.st_mode.to_u32! & 0o170000) == 0o120000
+          header.value.dir_error = Errno::ELOOP.value
         else
-          header.value.file_mode = stat.st_mode.to_u32!
-          header.value.file_uid = stat.st_uid.to_u32!
-          header.value.dir_error = stat_error(dir, pointerof(stat))
-          header.value.dir_mode = stat.st_mode.to_u32!
-          header.value.dir_uid = stat.st_uid.to_u32!
-          header.value.home_error = stat_error(home, pointerof(stat))
-          header.value.home_mode = stat.st_mode.to_u32!
-          header.value.home_uid = stat.st_uid.to_u32!
+          fd = LibC.open(path.as(LibC::Char*), job.value.arg.to_i32!)
+          if fd < 0
+            header.value.open_errno = open_error(Errno.value.value)
+          elsif LibC.fstat(fd, pointerof(stat)) != 0
+            header.value.fstat_errno = Errno.value.value
+          else
+            header.value.file_mode = stat.st_mode.to_u32!
+            header.value.file_uid = stat.st_uid.to_u32!
+            header.value.dir_error = stat_error(dir, pointerof(stat))
+            header.value.dir_mode = stat.st_mode.to_u32!
+            header.value.dir_uid = stat.st_uid.to_u32!
+            header.value.home_error = stat_error(home, pointerof(stat))
+            header.value.home_mode = stat.st_mode.to_u32!
+            header.value.home_uid = stat.st_uid.to_u32!
 
-          # Only a regular file is read: a device or a FIFO is refused anyway.
-          if (header.value.file_mode & 0o170000) == 0o100000
-            content = answer + sizeof(LibFetch::Header)
-            length = 0
-            while length < cap
-              count = LibC.read(fd, (content + length).as(Void*), LibC::SizeT.new(cap &- length))
-              if count < 0
-                header.value.read_errno = Errno.value.value
-                break
+            # Only a regular file is read: a device or a FIFO is refused anyway.
+            if (header.value.file_mode & 0o170000) == 0o100000
+              content = answer + sizeof(LibFetch::Header)
+              length = 0
+              while length < cap
+                count = LibC.read(fd, (content + length).as(Void*), LibC::SizeT.new(cap &- length))
+                if count < 0
+                  header.value.read_errno = Errno.value.value
+                  break
+                end
+                break if count == 0
+                length &+= count.to_i32!
               end
-              break if count == 0
-              length &+= count.to_i32!
+              header.value.content_len = length
             end
-            header.value.content_len = length
           end
         end
         LibC.close(fd) if fd >= 0

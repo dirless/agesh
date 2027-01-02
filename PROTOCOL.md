@@ -181,11 +181,18 @@ matches. The server refuses the file, with a logged reason, if:
 
 - the file, `~/.age` or the home directory is writable by another user;
 - the file, `~/.age` or the home directory is not owned by the user or root;
-- `~/.age` is a symbolic link or not a directory — the server walks to the
-  file by directory descriptors, so a link planted at any of the three is
-  refused instead of followed;
+- the file or `~/.age` is a symbolic link or not a directory — on Linux the
+  server walks to the file by directory descriptors, so a link planted at
+  the file or `.age` is refused instead of followed (a symlinked home is
+  followed, as it always was); elsewhere the path-based fallback refuses a
+  link at the file with `O_NOFOLLOW` and checks `.age` with `lstat`, which
+  leaves a race between the check and the open that the descriptor walk
+  closes;
 - the file is not a regular file (symbolic links included), is over 256 KiB or
   has a line over 4096 bytes.
+
+The descriptor walk is Linux-only, as are the releases; on other platforms
+the fallback above is best effort.
 
 ### Host key
 
