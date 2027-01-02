@@ -10,10 +10,13 @@ module AgeSh
   class Deadline
     getter span : Time::Span
 
-    # Both flags are written by the watchdog fiber and read by the caller, so
-    # they are atomic rather than plain instance vars.
-    @cancelled = Atomic(Bool).new(false)
-    @fired = Atomic(Bool).new(false)
+    # The watchdog fiber and the caller settle the end of the exchange from
+    # different fibers, so the mutex makes the watchdog's check-and-close one
+    # step with the caller's cancel: a fired flag a caller re-checks after
+    # cancelling is the whole truth.
+    @mutex = Mutex.new
+    @cancelled = false
+    @fired = false
     @cancel = Channel(Nil).new(1)
 
     def initialize(@io : IO, @span : Time::Span)
@@ -22,23 +25,29 @@ module AgeSh
 
     # True once the watchdog has closed the IO because the span elapsed.
     def fired? : Bool
-      @fired.get
+      @fired
     end
 
     # Runs the block under a deadline and returns its value. When the deadline
     # fires while the block is blocked on `io`, the IO error that closing it
     # raises becomes one `Error` naming the deadline, so a slow peer costs a
-    # message rather than a backtrace.
+    # message rather than a backtrace. The watchdog is cancelled before the
+    # block's value escapes, and the fired flag is checked once more after the
+    # cancel: a watchdog that fires in between has closed the IO the value came
+    # from, and a value over a closed IO is not a result.
     def self.run(io : IO, span : Time::Span, what : String = "handshake", &)
       deadline = new(io, span)
-      begin
+      value = begin
         yield
       rescue ex : IO::Error
+        deadline.cancel
         raise ex unless deadline.fired?
         raise Error.new("#{what} did not complete within #{human(span)}")
       ensure
         deadline.cancel
       end
+      raise Error.new("#{what} did not complete within #{human(span)}") if deadline.fired?
+      value
     end
 
     # A span written for a person: "60 seconds" rather than "60.0s", and whole
@@ -54,8 +63,11 @@ module AgeSh
 
     # Stops the watchdog without touching the IO. Safe to call more than once.
     def cancel : Nil
-      return unless @cancelled.swap(true) == false
-      @cancel.send(nil)
+      @mutex.synchronize do
+        return if @cancelled
+        @cancelled = true
+        @cancel.send(nil)
+      end
     end
 
     private def watch : Nil
@@ -64,9 +76,14 @@ module AgeSh
       when timeout(@span)
         # `cancel` may have run between the timeout firing and this branch being
         # selected; closing then would kill an exchange that already finished.
-        return if @cancelled.get
-        @fired.set(true)
-        @io.close
+        # Under the mutex this check and the close are one step with `cancel`,
+        # so a fired flag the caller sees after cancelling is the whole truth.
+        @mutex.synchronize do
+          unless @cancelled
+            @fired = true
+            @io.close
+          end
+        end
       end
     end
   end

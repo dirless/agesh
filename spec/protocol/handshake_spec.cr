@@ -573,4 +573,15 @@ describe AgeSh::Deadline do
     refute deadline.fired?
     refute io.closed?
   end
+
+  it "refuses the value when the deadline fired while the block was running" do
+    io = IO::Memory.new
+
+    error = assert_raises(AgeSh::Error) do
+      AgeSh::Deadline.run(io, 20.milliseconds) { sleep 60.milliseconds; :ok }
+    end
+
+    assert_includes error.message.to_s, "did not complete within"
+    assert io.closed?
+  end
 end
