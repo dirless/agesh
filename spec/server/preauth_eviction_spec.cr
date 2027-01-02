@@ -55,14 +55,21 @@ private class Harness
   getter clients = [] of Socket
   getter host_key : AgeSh::Server::HostKey::Key
   getter identity : AgeSh::Client::Identity
-  @file : File
+  @dir : String
+  @path : String
 
   def initialize(config : AgeSh::Server::Config, clock : Proc(Time::Instant) = -> { Time.instant })
     @host_key = spec_host_key
     @identity = spec_identity
-    @file = File.tempfile("agesh-evict-keys") { |io| io.puts @identity.public_key }
-    File.chmod(@file.path, 0o600)
-    paths = Proc(String, {String, LibC::UidT}?).new { |_name| {@file.path, LibC.getuid} }
+    # The key file lives in its own private directory, standing in for
+    # ~/.age: directly in /tmp it would make /tmp the .age directory, which
+    # the sticky exemption no longer covers.
+    @dir = File.tempname("agesh-evict-keys")
+    Dir.mkdir(@dir, 0o700)
+    @path = File.join(@dir, "authorized_keys")
+    File.write(@path, "#{@identity.public_key}\n")
+    File.chmod(@path, 0o600)
+    paths = Proc(String, {String, LibC::UidT}?).new { |_name| {@path, LibC.getuid} }
     @server = TCPServer.new("127.0.0.1", 0)
     @port = @server.local_address.port
     listener = AgeSh::Server::Listener.new(@server, config, @host_key, paths, clock)
@@ -84,7 +91,8 @@ private class Harness
   def close : Nil
     @clients.each { |client| client.close rescue nil }
     @server.close rescue nil
-    @file.delete
+    File.delete(@path)
+    Dir.delete(@dir)
   end
 end
 

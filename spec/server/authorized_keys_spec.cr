@@ -157,6 +157,29 @@ describe AgeSh::AuthorizedKeys do
     end
   end
 
+  it "refuses contents that are not valid UTF-8" do
+    # The file is read as text, and a line the parser cannot decode must not
+    # slip past the key comparison: the contents are refused outright.
+    key = age_recipient(0_u8)
+    with_authorized_keys("#{key}\n") do |path|
+      File.open(path, "w") do |io|
+        io.print(key)
+        io.write(Bytes[0xff, 0x0a])
+      end
+      refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+      reason = AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
+      assert reason
+      assert_includes reason, "UTF-8"
+    end
+  end
+
+  it "refuses contents that are not valid UTF-8 through read_capped" do
+    contents, reason = AgeSh::AuthorizedKeys.read_capped("bad-utf8", IO::Memory.new(Bytes[0xff, 0x0a]))
+    assert_nil contents
+    assert reason
+    assert_includes reason, "UTF-8"
+  end
+
   it "authorizes the key in upper case with an inline comment" do
     key = age_recipient(0_u8)
     with_authorized_keys("#{key.upcase} # laptop\n") do |path|
@@ -248,6 +271,18 @@ describe AgeSh::AuthorizedKeys do
       with_authorized_keys("#{key}\n") do |path|
         File.chmod(File.dirname(path), 0o770)
         refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+      end
+    end
+
+    it "refuses a sticky .age directory that everybody can write" do
+      # The sticky exemption is for directories of the home walk, where it
+      # makes /tmp work; the key file's own .age directory gets no exemption,
+      # sticky or not.
+      key = age_recipient(0_u8)
+      with_authorized_keys("#{key}\n") do |path|
+        File.chmod(File.dirname(path), 0o1777)
+        refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+        assert AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
       end
     end
 

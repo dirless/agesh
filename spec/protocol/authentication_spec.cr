@@ -36,13 +36,19 @@ module AuthFlow
   end
 
   def authorized_keys_file(key : String, &block : String -> T) : T forall T
-    file = File.tempfile("agesh-auth-spec") do |tempfile|
-      tempfile.puts(key)
-    end
+    # The key file lives in its own private directory, standing in for
+    # ~/.age: directly in /tmp it would make /tmp the .age directory, which
+    # the sticky exemption no longer covers.
+    dir = File.tempname("agesh-auth-spec")
+    Dir.mkdir_p(dir, 0o700)
+    path = File.join(dir, "authorized_keys")
+    File.write(path, "#{key}\n")
+    File.chmod(path, 0o600)
     begin
-      block.call(file.path)
+      block.call(path)
     ensure
-      File.delete(file.path) rescue nil
+      File.delete(path) rescue nil
+      Dir.delete(dir) rescue nil
     end
   end
 

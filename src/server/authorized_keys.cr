@@ -621,6 +621,9 @@ module AgeSh
       end
 
       contents = String.new(bytes)
+      unless contents.valid_encoding?
+        return {nil, "#{path} is not valid UTF-8"}
+      end
       if contents.each_line.any? { |line| line.bytesize > MAX_LINE_BYTES }
         return {nil, "#{path} has a line longer than #{MAX_LINE_BYTES} bytes"}
       end
@@ -646,12 +649,13 @@ module AgeSh
       walk.components.each_with_index do |meta, i|
         name = component_name(names, i, home_path)
         return "#{name} is not a directory" unless meta.directory?
-        if reason = writable_reason(name, meta)
+        if reason = writable_reason(name, meta, sticky_ok: true)
           return reason
         end
       end
 
-      reason = writable_reason(dir_path, dir) || writable_reason(path, file)
+      reason = writable_reason(dir_path, dir, sticky_ok: false) ||
+               writable_reason(path, file, sticky_ok: false)
       return reason if reason
 
       ownership_reason(path, dir_path, home_path, file, dir, walk.components, names, target_uid)
@@ -671,11 +675,14 @@ module AgeSh
     end
 
     # A path other users can write to is a path they can plant a key in. A
-    # directory with the sticky bit is the exception: it stops them from
-    # replacing the entry that is already there, which is what makes /tmp work.
-    private def self.writable_reason(path : String, info : Meta) : String?
+    # directory with the sticky bit is the exception, but only where it is
+    # meant to be: a directory of the home walk, which is what makes /tmp
+    # work as a home or a parent of one. The .age directory itself gets no
+    # such exemption: nothing legitimate needs the key file's own directory
+    # to be writable by others, sticky or not.
+    private def self.writable_reason(path : String, info : Meta, sticky_ok : Bool) : String?
       return unless info.writable_by_others?
-      return if info.directory? && info.sticky?
+      return if sticky_ok && info.directory? && info.sticky?
       "#{path} is writable by group or other"
     end
 

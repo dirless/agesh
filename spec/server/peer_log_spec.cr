@@ -24,10 +24,14 @@ private def auth_log(username : String, authorized : Bool, peer : String) : Stri
   client = AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Client)
   server = AgeSh::Transport::Session.new(key, AgeSh::Transport::Role::Server)
   transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
-  file = File.tempfile("agesh-peer-log") do |tempfile|
-    tempfile.puts(authorized ? identity.public_key : spec_identity.public_key)
-  end
-  path = file.path
+  # The key file lives in its own private directory, standing in for
+  # ~/.age: directly in /tmp it would make /tmp the .age directory, which
+  # the sticky exemption no longer covers.
+  dir = File.tempname("agesh-peer-log")
+  Dir.mkdir(dir, 0o700)
+  path = File.join(dir, "authorized_keys")
+  File.write(path, "#{authorized ? identity.public_key : spec_identity.public_key}\n")
+  File.chmod(path, 0o600)
   resolver = Proc(String, {String, LibC::UidT}?).new { |_| {path, LibC.getuid} }
 
   begin
@@ -52,6 +56,7 @@ private def auth_log(username : String, authorized : Bool, peer : String) : Stri
     left.close
     right.close
     File.delete(path)
+    Dir.delete(dir)
   end
 end
 

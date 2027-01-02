@@ -189,8 +189,10 @@ One public key per line; `#` comments are allowed and either bech32 case
 matches. The server refuses the file, with a logged reason, if:
 
 - the file, `~/.age`, the home directory or any directory above the home is
-  writable by another user (a sticky world-writable directory, like `/tmp`, is
-  allowed, as it stops anyone replacing an entry already there);
+  writable by another user. A sticky world-writable directory, like `/tmp`, is
+  allowed only where it is meant to be — the home directory and the directories
+  above it, which is what lets a home sit under `/tmp` — because it stops anyone
+  replacing an entry already there. `~/.age` itself gets no such exemption;
 - the file, `~/.age`, the home directory or any directory above the home is
   not owned by the user or root;
 - the home directory, `~/.age` or the file is a symbolic link, or any of the
@@ -203,8 +205,8 @@ matches. The server refuses the file, with a logged reason, if:
   path-based fallback lstat's every component of the home and refuses a link
   at any of them and at the file with `O_NOFOLLOW`, which leaves a race
   between the check and the open that the descriptor walk closes;
-- the file is not a regular file (symbolic links included), is over 256 KiB or
-  has a line over 4096 bytes;
+- the file is not a regular file (symbolic links included), is over 256 KiB,
+  has a line over 4096 bytes, or is not valid UTF-8;
 - the key path is not absolute — a home of `.` or a bare name would resolve the
   file against the server's working directory instead of the account's, so the
   account authorizes nobody.
