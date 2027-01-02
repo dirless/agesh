@@ -94,8 +94,9 @@ module AgeSh
       # or nil when the table is full and the offense was not recorded: an
       # active penalty of another source is never dropped to make room. With
       # `escalating` false the offense neither counts toward the streak nor
-      # doubles from it, so its wait is `base` itself: an eviction victim is
-      # penalized, but arranged evictions cannot walk a source to the cap.
+      # doubles from it, so its wait is `base` itself, and it never shortens a
+      # longer live penalty: an eviction victim is penalized, but arranged
+      # evictions cannot walk a source to the cap.
       # They can still deny a login slower than the eviction grace by
       # churning many sources in base-penalty cycles; deliberate, see
       # PROTOCOL.md.
@@ -111,8 +112,11 @@ module AgeSh
           end
 
           duration = escalating ? escalated(base, offenses) : base
-          @entries[source] = Entry.new(escalating ? offenses + 1 : offenses, now + duration)
-          expiry = now + duration + @forget
+          # Never shorten a live entry: a non-escalating base penalty must not
+          # cut an active escalated penalty back to base.
+          expiry_at = {entry.try(&.until) || now, now + duration}.max
+          @entries[source] = Entry.new(escalating ? offenses + 1 : offenses, expiry_at)
+          expiry = expiry_at + @forget
           due = @sweep_due
           @sweep_due = expiry if due.nil? || expiry < due
           duration
