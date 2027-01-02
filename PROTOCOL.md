@@ -439,6 +439,11 @@ the pre-authentication deadline) are rate-limited the same way, and auth
 attempt lines one per source per minute, so a peer churning failed
 connections cannot raise a line per attempt.
 
+Successful-auth lines are the deliberate exception: they are not throttled,
+one per authenticated connection. Each is the per-login forensic audit record,
+the analogue of sshd's `Accepted publickey`, and producing one requires a
+valid revocable key, with the connection caps and KEM cost bounding the rate.
+
 ## Server configuration
 
 `agesh-server -c FILE` reads a TOML file; without `-c` no file is read.

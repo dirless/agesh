@@ -56,6 +56,16 @@ exits non-zero. An idle session therefore cannot hold the client's tty raw
 indefinitely, and a live but idle peer's kernel answers the probes, so it is
 never cut off.
 
+### Logging
+
+Successful-auth lines are deliberately unthrottled: a valid key holder can
+produce one success line (and the full login cost) per connection. That line
+is the per-login forensic audit record, the analogue of sshd's `Accepted
+publickey`; the key is revocable and the connection caps and KEM cost bound
+the rate, so it is not treated as a denial-of-service vector. Failed-attempt
+and refusal lines are throttled; success lines are not. See
+[PROTOCOL.md](PROTOCOL.md) for the rate-limit rules.
+
 ### File copy
 
 `age-cp` parses the peer's rsync protocol with the `openrsync-crystal-core`
