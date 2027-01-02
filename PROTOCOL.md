@@ -185,7 +185,10 @@ matches. The server refuses the file, with a logged reason, if:
   file by directory descriptors, so a link planted at any of the three is
   refused instead of followed;
 - the file is not a regular file (symbolic links included), is over 256 KiB or
-  has a line over 4096 bytes.
+  has a line over 4096 bytes;
+- the key path is not absolute — a home of `.` or a bare name would resolve the
+  file against the server's working directory instead of the account's, so the
+  account authorizes nobody.
 
 ### Host key
 

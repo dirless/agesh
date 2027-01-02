@@ -337,6 +337,11 @@ module AgeSh
                                   pool : Server::Blocking::Pool = Server::Blocking.pool,
                                   work : LibBlocking::Work = FETCH,
                                   local : Bool = false) : {String?, String?}
+      # A relative path names the key file against the server's working
+      # directory, not the account's home: a passwd home of "." or "work"
+      # would read the server's own .age directory there. Refuse it before
+      # the walk opens anything against the cwd.
+      return {nil, "#{path} is not an absolute path"} unless path.starts_with?('/')
       fetched = fetch(path, target_uid, closed, pool, work, local)
       dir_path = File.dirname(path)
       home_path = File.dirname(dir_path)
