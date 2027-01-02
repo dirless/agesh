@@ -64,7 +64,7 @@ module AgeSh
         transport, term_type, rows, cols = Deadline.run(socket, HANDSHAKE_TIMEOUT) do
           # Phase 1: Handshake, with the server's host key pinned in known_hosts.
           # A host key that changed aborts here, before any credentials are sent.
-          known_hosts = Client::KnownHosts.new(File.expand_path(config.known_hosts_file))
+          known_hosts = Client::KnownHosts.new(File.expand_path(config.known_hosts_file, home: true))
           session, transcript = Client::Connect.establish(socket, config.host, config.port, known_hosts, strict: config.strict_host_keys?)
 
           # Phase 2: Authenticate

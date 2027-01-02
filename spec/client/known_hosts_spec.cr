@@ -12,6 +12,20 @@ private def with_known_hosts(&block : String ->) : Nil
   end
 end
 
+private def with_known_hosts_env(value : String, &block : ->) : Nil
+  original = ENV["AGESH_KNOWN_HOSTS"]?
+  begin
+    ENV["AGESH_KNOWN_HOSTS"] = value
+    block.call
+  ensure
+    if original
+      ENV["AGESH_KNOWN_HOSTS"] = original
+    else
+      ENV.delete("AGESH_KNOWN_HOSTS")
+    end
+  end
+end
+
 describe AgeSh::Client::KnownHosts do
   it "returns nil for a host that was never seen" do
     with_known_hosts do |path|
@@ -391,6 +405,29 @@ describe AgeSh::Client::KnownHosts do
       else
         ENV.delete("AGESH_KNOWN_HOSTS")
       end
+    end
+  end
+
+  it "expands ~ in AGESH_KNOWN_HOSTS" do
+    with_known_hosts_env("~/.age/work_hosts") do
+      assert_equal File.expand_path("~/.age/work_hosts", home: true),
+        AgeSh::Client::KnownHosts.default_path
+    end
+  end
+
+  it "resolves a relative AGESH_KNOWN_HOSTS against the working directory" do
+    with_known_hosts_env("relative/work_hosts") do
+      path = AgeSh::Client::KnownHosts.default_path
+      assert_equal File.expand_path("relative/work_hosts"), path
+      assert path.starts_with?("#{Dir.current}#{File::SEPARATOR}")
+    end
+  end
+
+  it "resolves the same file for agesh and age-cp" do
+    with_known_hosts_env("~/.age/work_hosts") do
+      expected = File.expand_path("~/.age/work_hosts", home: true)
+      assert_equal expected, AgeSh::Client::KnownHosts.default_path
+      assert_equal expected, AgeSh::Client::ArgParser.parse(["alice@example.com"]).known_hosts_file
     end
   end
 
