@@ -90,7 +90,7 @@ end
 
 private def with_harness(config : AgeSh::Server::Config, clock : Proc(Time::Instant) = -> { Time.instant }, &)
   harness = Harness.new(config, clock)
-  begin
+  spec_quiesced_log do
     yield harness
   ensure
     harness.close

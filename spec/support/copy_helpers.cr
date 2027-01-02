@@ -45,14 +45,24 @@ def with_copy_server(& : Int32, CopySpecIdentity ->) : Nil
   port = listener.local_address.port
   resolver = Proc(String, {String, LibC::UidT}?).new { |_name| {key_path, LibC.getuid} }
   config = AgeSh::Server::Config.new(nologin_path: "/nonexistent/agesh-nologin")
+  # The connection fibers are counted so the helper can wait for them: a
+  # connection logs whatever it has to say as it ends, and a line written
+  # after the spec ends lands in the log capture of the next spec.
+  in_flight = Atomic(Int32).new(0)
+  accept_done = Channel(Nil).new(1)
   spawn do
     while socket = listener.accept?
+      in_flight.add(1)
       spawn do
         AgeSh::Server::Connection.new(socket, config, host_key, resolver).run
       rescue ex
         AgeSh::Logger.debug("copy spec connection error: #{ex.message}")
+      ensure
+        in_flight.add(-1)
       end
     end
+  ensure
+    accept_done.send(nil)
   end
 
   previous = ENV["AGESH_KNOWN_HOSTS"]?
@@ -66,6 +76,16 @@ def with_copy_server(& : Int32, CopySpecIdentity ->) : Nil
       ENV.delete("AGESH_KNOWN_HOSTS")
     end
     listener.close rescue nil
+    # Let the accept loop and every connection fiber finish before the spec
+    # ends, so none of their log lines is written after this point.
+    select
+    when accept_done.receive
+    when timeout(5.seconds)
+    end
+    deadline = Time.instant + 10.seconds
+    while in_flight.get > 0 && Time.instant < deadline
+      sleep 10.milliseconds
+    end
     FileUtils.rm_rf(dir) rescue nil
   end
 end
