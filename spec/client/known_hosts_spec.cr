@@ -566,6 +566,50 @@ describe AgeSh::Client::KnownHosts do
     end
   end
 
+  # Two identical pins for one host are redundant but harmless, in any spelling
+  # that normalises to the same label.
+  it "accepts duplicate identical pins" do
+    with_known_hosts do |path|
+      File.write(path, "example.com:2202 age1pinned # first\n" \
+                       "EXAMPLE.com.:2202 age1pinned # second\n", perm: 0o600)
+
+      known = AgeSh::Client::KnownHosts.new(path)
+      assert_equal "age1pinned", known.lookup("example.com", 2202)
+
+      # Recording the same key still leaves the file alone.
+      known.record("example.com", 2202, "age1pinned")
+      assert_equal 2, File.read_lines(path).size
+    end
+  end
+
+  # A second pin for the same host with a different key is a conflict: keeping
+  # only the first would silently trust one of two keys that cannot both be
+  # right, so the file is refused instead.
+  it "refuses duplicate conflicting pins for the same host" do
+    with_known_hosts do |path|
+      File.write(path, "example.com:2202 age1first\n" \
+                       "[example.com]:2202 age1second\n" \
+                       "other.example:2202 age1other\n", perm: 0o600)
+
+      known = AgeSh::Client::KnownHosts.new(path)
+      error = assert_raises(AgeSh::Client::KnownHosts::Error) do
+        known.lookup("example.com", 2202)
+      end
+      assert_includes error.message.to_s, "#{path} line 2"
+      assert_includes error.message.to_s, "example.com:2202"
+
+      # The conflict is confined to the label it names; another host resolves.
+      assert_equal "age1other", known.lookup("other.example", 2202)
+
+      # And recording refuses to rewrite a file with a conflict in it.
+      before = File.read(path)
+      assert_raises(AgeSh::Client::KnownHosts::Error) do
+        known.record("example.com", 2202, "age1first")
+      end
+      assert_equal before, File.read(path)
+    end
+  end
+
   # Split on LF only, a CR-only file starting with "#" would be one long comment.
   it "refuses a bare CR instead of ignoring the pins behind it" do
     with_known_hosts do |path|

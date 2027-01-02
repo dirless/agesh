@@ -127,12 +127,20 @@ module AgeSh
       end
 
       # The key of the first pin for `label`, or nil. Every line is parsed, so a
-      # malformed one after the match is still refused.
+      # malformed one after the match is still refused. Two pins for the same
+      # normalized label must agree: a later one that disagrees is an `Error`,
+      # because silently trusting the first could hide a key someone added.
       private def find_pin(content : String, label : String) : String?
         pinned = nil
         content.each_line.with_index(1) do |line, number|
           host_label, key = parse_line(line, number) || next
-          pinned ||= key if normalize_label(host_label) == label
+          next unless normalize_label(host_label) == label
+          if (first = pinned) && first != key
+            raise Error.new(
+              "known_hosts #{@path} line #{number} pins a different key for #{label}; " \
+              "remove the duplicate conflicting entry before connecting")
+          end
+          pinned ||= key
         end
         pinned
       end
