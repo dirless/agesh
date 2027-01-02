@@ -12,10 +12,17 @@ useDefault = true
 # .age/identity) and cannot be rotated without breaking existing clones. It
 # cannot authenticate to agesh: the protocol is post-quantum only and refuses
 # classical keys. See SECURITY.md, "Known historical exposure".
+#
+# Only the immutable commit is allowlisted here, never the path: gitleaks
+# 8.30.1 ORs the criteria of a multi-criteria allowlist
+# (checkCommitOrPathAllowed computes commitAllowed || pathAllowed), so listing
+# `paths = ['^\.age/identity$']` alongside the commit would also allowlist any
+# new secret committed at that path in any later commit (issue #174).
+# scripts/check-secret-scan.sh proves a new secret at .age/identity outside
+# this commit still fails the scan.
 [[allowlists]]
 description = "known classical test key in the published history (commit 472c088)"
 commits = ["472c088fd01854a901ac98928ee5d00bedb10ffb"]
-paths = ['''^\.age/identity$''']
 
 # The cipher suite name in documentation prose matches the generic-api-key
 # rule; it is not a credential.
