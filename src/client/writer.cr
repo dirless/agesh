@@ -7,6 +7,11 @@ module AgeSh
     # break every record after them. Every client writer (the stdin fiber, the
     # resize trap, the session-end send) goes through here, which keeps that
     # rule in one place instead of in each proxy.
+    #
+    # Nothing is sealed after the session end, on any path: the server stops
+    # reading there, and a record it never reads makes its close reset the
+    # connection and drop the output still on its way. Every send path drops
+    # its record once the end has gone out.
     class Writer
       include Rekey::Sink
 
@@ -19,6 +24,7 @@ module AgeSh
 
       def send_frame(tag : UInt8, payload : Bytes) : Nil
         @lock.synchronize do
+          return if @ended
           ending(tag)
           Framer.write_frame(@io, @transport.send_frame(tag, payload))
         end
@@ -27,6 +33,7 @@ module AgeSh
       # A record of an interactive session: padded to a bucket size when it fits.
       def send_padded(tag : UInt8, payload : Bytes) : Nil
         @lock.synchronize do
+          return if @ended
           ending(tag)
           Framer.write_frame(@io, @transport.send_padded(tag, payload))
         end
@@ -36,6 +43,7 @@ module AgeSh
       # it fits.
       def send_exec(tag : UInt8, payload : Bytes) : Nil
         @lock.synchronize do
+          return if @ended
           ending(tag)
           Framer.write_frame(@io, @transport.send_padded(tag, payload, Constants::EXEC_PAD_BUCKETS))
         end
@@ -45,6 +53,7 @@ module AgeSh
       # payload, so the transport can seal it without copying it first.
       def send_prefaced(framed : Bytes) : Nil
         @lock.synchronize do
+          return if @ended
           Framer.write_frame(@io, @transport.send_prefaced(framed))
         end
       end
@@ -73,6 +82,7 @@ module AgeSh
       # record small enough for a bucket is padded.
       def send_bulk(framed : Bytes) : Nil
         @lock.synchronize do
+          return if @ended
           Framer.write_frame(@io, @transport.send_bulk(framed))
         end
       end
@@ -84,7 +94,9 @@ module AgeSh
       rescue
       end
 
-      # Callers hold the lock.
+      # Callers hold the lock. The session end is the last record of this
+      # direction: the server stops reading there, so nothing may be sealed
+      # after it, and every send path checks `@ended` before sealing.
       private def ending(tag : UInt8) : Nil
         @ended = true if tag == Constants::TAG_SESSION_END
       end
