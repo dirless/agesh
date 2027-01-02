@@ -20,22 +20,8 @@ end
 # thread of the user, not only the child's, so a busy account cannot start a
 # Crystal program at all. Skipping says so, rather than failing the copy.
 def copy_spec_far_end_skip_reason : String?
-  limit = 1024_i64
-  threads = 0_i64
-  uid = LibC.getuid.to_s
-  Dir.each_child("/proc") do |entry|
-    next unless entry.each_char.all?(&.ascii_number?)
-    status = File.read("/proc/#{entry}/status") rescue next
-    next unless status.each_line.any? { |line| line == "Uid:\t#{uid}\t#{uid}\t#{uid}\t#{uid}" || line.starts_with?("Uid:\t#{uid}\t") }
-    status.each_line do |line|
-      threads += line.lchop("Threads:\t").to_i64 if line.starts_with?("Threads:\t")
-    end
-  end
-  if threads + 32 < limit
-    nil
-  else
-    "the far end needs thread room under RLIMIT_NPROC: this user has #{threads} threads of #{limit}"
-  end
+  reason = spec_fork_room_skip_reason
+  reason && "the far end #{reason}"
 end
 
 # A client identity in a file of its own, with the public key the server must

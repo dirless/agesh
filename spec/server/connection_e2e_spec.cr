@@ -48,6 +48,13 @@ private record E2ESession,
 # `Connection` serving the other end of a loopback TCP pair, and yields once the
 # session is ready. `command` is the argv the server executes.
 private def with_e2e_session(command : Array(String)?, shell : String? = nil, rekey_gap : Time::Span = AgeSh::Rekey::SERVER_MIN_GAP, &block : E2ESession ->) : Nil
+  # The session's child is forked under this user's RLIMIT_NPROC, which counts
+  # every thread: without room the fork fails and the spec cannot tell a
+  # server fault from a full process table, so it skips like the copy specs.
+  if reason = spec_fork_room_skip_reason
+    raise Minitest::Skip.new("the session child #{reason}")
+  end
+
   host_key = e2e_host_key
   username = e2e_username
   identity = spec_identity
@@ -310,12 +317,23 @@ describe "a client that disconnects during an upload" do
   it "does not give the command an end of input" do
     marker = File.tempname("agesh-e2e-eof")
     # TERM is ignored, so only the pipe could end cat before SIGKILL does.
-    script = %(trap '' TERM; echo ready; cat >/dev/null; : > "$1")
+    script = %(trap '' TERM; echo ready; cat; : > "$1")
     begin
       with_e2e_session(["sh", "-c", script, "sh", marker]) do |session|
         read_until(session, "ready")
         AgeSh::Framer.write_frame(
           session.socket, session.transport.send_frame(AgeSh::Constants::TAG_DATA, "half".to_slice))
+        # The echo is positive proof that the command started and reads: a
+        # script that cannot fork cat at all ends the stream with the marker
+        # still absent, which the check below would pass for the wrong reason.
+        begin
+          read_until(session, "half")
+        rescue ex
+          if reason = spec_fork_room_skip_reason
+            raise Minitest::Skip.new("the command could not start cat: #{reason}")
+          end
+          raise ex
+        end
         session.socket.close
 
         select

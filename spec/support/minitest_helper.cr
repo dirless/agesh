@@ -20,6 +20,30 @@ class DuplexIO < IO
   end
 end
 
+# The reason a spec that must start a child process has to skip, or nil.
+# RLIMIT_NPROC counts every thread of the user, not only the child's, so a
+# busy account cannot start a child at all. Skipping says so, rather than
+# failing the spec on a full process table. `room` is how many free threads
+# the spec asks for, as a margin for the work it does itself.
+def spec_fork_room_skip_reason(room : Int64 = 32) : String?
+  limit = 1024_i64
+  threads = 0_i64
+  uid = LibC.getuid.to_s
+  Dir.each_child("/proc") do |entry|
+    next unless entry.each_char.all?(&.ascii_number?)
+    status = File.read("/proc/#{entry}/status") rescue next
+    next unless status.each_line.any? { |line| line == "Uid:\t#{uid}\t#{uid}\t#{uid}\t#{uid}" || line.starts_with?("Uid:\t#{uid}\t") }
+    status.each_line do |line|
+      threads += line.lchop("Threads:\t").to_i64 if line.starts_with?("Threads:\t")
+    end
+  end
+  if threads + room < limit
+    nil
+  else
+    "needs thread room under RLIMIT_NPROC: this user has #{threads} threads of #{limit}"
+  end
+end
+
 # A fresh post-quantum host key in memory, so a spec never reads or writes
 # ~/.age/host_key.
 def spec_host_key : AgeSh::Server::HostKey::Key
