@@ -111,17 +111,17 @@ module AgeSh
       end
     end
 
-    # Ends with the remote shell's status. Called once the terminal is restored.
-    # Without a status the stream was cut short, which must not pass for success.
+    # Ends with the shell's status, called once the terminal is restored —
+    # unless the proxy recorded a local error, which wins over it the way
+    # Pipeline.exit_status does for the copy path. Without a status the stream
+    # was cut short, which must not pass for success.
     private def self.exit_with(result : Client::SessionProxy::Result) : NoReturn
-      if status = result.status
-        LibC.exit(status)
-      end
       if error = result.error
         STDERR.puts "Error: #{Sanitize.text(error.message || "")}"
+      elsif !result.status
+        STDERR.puts "Warning: the session ended without reporting an exit status"
       end
-      STDERR.puts "Warning: the session ended without reporting an exit status"
-      LibC.exit(Client::SessionProxy::NO_STATUS)
+      LibC.exit(Client::SessionProxy.exit_status(result))
     end
 
     private def self.run_keygen(args : Array(String)) : Nil

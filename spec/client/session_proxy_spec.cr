@@ -48,6 +48,30 @@ private def run_proxy(
   end
 end
 
+describe AgeSh::Client::SessionProxy::Result do
+  describe ".exit_status" do
+    it "keeps the status the server reported" do
+      assert_equal 3, AgeSh::Client::SessionProxy.exit_status(Result.new(3, nil))
+      assert_equal 0, AgeSh::Client::SessionProxy.exit_status(Result.new(0, nil))
+    end
+
+    it "prefers a recorded proxy error over the shell's status" do
+      error = IO::Error.new("write failed")
+
+      assert_equal AgeSh::Client::SessionProxy::NO_STATUS,
+        AgeSh::Client::SessionProxy.exit_status(Result.new(0, error))
+      assert AgeSh::Client::SessionProxy::NO_STATUS != 0
+    end
+
+    it "has no status when the stream ended without one" do
+      assert_equal AgeSh::Client::SessionProxy::NO_STATUS,
+        AgeSh::Client::SessionProxy.exit_status(Result.new(nil, nil))
+      assert_equal AgeSh::Client::SessionProxy::NO_STATUS,
+        AgeSh::Client::SessionProxy.exit_status(Result.new(nil, IO::Error.new("cut")))
+    end
+  end
+end
+
 describe AgeSh::Client::SessionProxy do
   it "returns the status the server reports" do
     result, output = run_proxy(nil) do |server|

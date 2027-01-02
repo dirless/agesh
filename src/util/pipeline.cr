@@ -97,18 +97,29 @@ module AgeSh
     #
     # `forward` carries the local input to the peer and ends the session when it
     # is done; it runs on its own fiber. `deliver` consumes the peer's stream on
-    # the calling fiber, so this returns as soon as that stream ends, even while
-    # `forward` is still reading. The first failure either pump hits is returned,
-    # and it cancels the other pump through `cancel` — which closes the socket
-    # that pump is parked on — so a local fault can never be mistaken for the
-    # peer ending the stream cleanly.
+    # the calling fiber. The first failure either pump hits is returned, and it
+    # cancels the other pump through `cancel` — which closes the socket that
+    # pump is parked on — so a local fault can never be mistaken for the peer
+    # ending the stream cleanly.
+    #
+    # The delivery stream ending does not end the session: the forward pump may
+    # still be carrying local input, and a failure it records afterwards must
+    # not be lost to a status computed too early. So once `deliver` is done —
+    # cleanly or not — this stops the pumps through `cancel`, which frees a
+    # pump parked on its IO, and waits for the forward pump to settle before
+    # reading the first failure. `cancel` must therefore be safe to call when
+    # the session ends cleanly, and to call again after a failure has already
+    # cancelled it.
     def self.run_copy(forward : -> Nil, deliver : -> Nil, cancel : -> Nil) : Exception?
       failures = FirstFailure.new(cancel)
+      forward_done = Channel(Nil).new(1)
 
       spawn do
         forward.call
       rescue ex
         failures.record(ex)
+      ensure
+        forward_done.send(nil)
       end
 
       begin
@@ -117,6 +128,8 @@ module AgeSh
         failures.record(ex)
       end
 
+      failures.stop
+      forward_done.receive
       failures.get
     end
 
@@ -128,15 +141,20 @@ module AgeSh
       failure ? LOCAL_FAILURE : remote
     end
 
-    # The first failure of a copy session's two pumps. Both pumps report here, so
-    # the hand-off is guarded, and only the first failure cancels the other pump:
-    # the ones that follow it are usually the consequences of that cancel.
+    # The first failure of a copy session's two pumps, and the stop that ends
+    # them. Both pumps report here, so the hand-off is guarded. `cancel` runs
+    # at most once: on the first failure — the ones that follow it are usually
+    # the consequences of that cancel — and at the delivery pump's end, which
+    # ends the session even when it ended cleanly, leaving the forward pump
+    # carrying input the peer will never read.
     private class FirstFailure
       @error : Exception?
+      @stopped : Bool
 
       def initialize(cancel : -> Nil)
         @cancel = cancel
         @mutex = Mutex.new
+        @stopped = false
       end
 
       def record(error : Exception) : Nil
@@ -148,7 +166,19 @@ module AgeSh
             true
           end
         end
-        @cancel.call if first
+        stop if first
+      end
+
+      def stop : Nil
+        once = @mutex.synchronize do
+          if @stopped
+            false
+          else
+            @stopped = true
+            true
+          end
+        end
+        @cancel.call if once
       end
 
       def get : Exception?
