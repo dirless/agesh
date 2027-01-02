@@ -149,3 +149,34 @@ def spec_stream_with_header(prefix : Bytes, length : UInt32) : IO::Memory
   io.rewind
   io
 end
+
+# A `Blocking::Pool` stand-in that records the subject every lookup is charged
+# to instead of running it, and answers each lookup from the block it was given.
+# It lets a policy decision be driven, and its subject propagation checked,
+# without the real name service: the block sees the lookup key and returns the
+# bytes the helper would have answered.
+class SubjectCapturingPool < AgeSh::Server::Blocking::Pool
+  record Lookup, key : String, local : Bool, subject : String?
+
+  @lookups : Array(Lookup)
+  @answer : String -> Bytes
+
+  def initialize(&answer : String -> Bytes)
+    super(1, 1.second, 1)
+    @lookups = [] of Lookup
+    @answer = answer
+  end
+
+  def lookups : Array(Lookup)
+    @lookups
+  end
+
+  def call(key : String, work : LibBlocking::Work, input : Bytes = Bytes.empty,
+           arg : Int64 = 0_i64, arg2 : Int64 = 0_i64,
+           closed : Proc(Bool) = AgeSh::Server::Blocking::NEVER_CLOSED,
+           timeout : Time::Span = 1.second, local : Bool = false,
+           subject : String? = nil) : AgeSh::Server::Blocking::Outcome
+    @lookups << Lookup.new(key, local, subject)
+    AgeSh::Server::Blocking::Outcome.new(AgeSh::Server::Blocking::Result::Done, 0, @answer.call(key))
+  end
+end

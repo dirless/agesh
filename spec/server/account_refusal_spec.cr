@@ -372,6 +372,32 @@ describe AgeSh::Server::AccountPolicy do
     end
   end
 
+  describe "the subject the shell resolution is charged to" do
+    it "is the subject unrestricted_shell? is given, not the path key" do
+      pool = SubjectCapturingPool.new { |_| "/bin/sh".to_slice }
+      assert AgeSh::Server::AccountPolicy.unrestricted_shell?("/bin/sh", pool: pool, subject: "1000")
+      lookup = pool.lookups.find(&.key.starts_with?("path:"))
+      refute_nil lookup
+      assert_equal "1000", lookup.try(&.subject)
+    end
+
+    it "is the account's uid when refusal checks a command's shell" do
+      pool = SubjectCapturingPool.new do |key|
+        if key.starts_with?("path:")
+          "/bin/sh".to_slice
+        elsif key.starts_with?("uid:")
+          Bytes.new(8) { 0xFF_u8 } + Bytes[0_u8]
+        else
+          Bytes.empty
+        end
+      end
+      assert_nil AgeSh::Server::AccountPolicy.refusal(policy_user(1000), command: true, nologin_path: NO_NOLOGIN, pool: pool)
+      lookup = pool.lookups.find(&.key.starts_with?("path:"))
+      refute_nil lookup
+      assert_equal "1000", lookup.try(&.subject)
+    end
+  end
+
   describe ".expired?" do
     it "expires an account from its expiry day on" do
       refute AgeSh::Server::AccountPolicy.expired?(20_000, 19_999)

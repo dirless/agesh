@@ -162,7 +162,7 @@ module AgeSh
         # Only whether the local files name the account: the lookups below
         # still ask the name service, this picks which helpers they may use.
         local = LocalAccounts.passwd.matches?(user_info.username, user_info.uid)
-        if command && !unrestricted_shell?(shell || "/bin/sh", local, closed, pool)
+        if command && !unrestricted_shell?(shell || "/bin/sh", local, closed, pool, user_info.uid.to_s)
           return COMMAND_REFUSAL
         end
 
@@ -175,13 +175,14 @@ module AgeSh
       # known to be anything.
       def self.unrestricted_shell?(shell : String, local : Bool = false,
                                    closed : Proc(Bool) = Blocking::NEVER_CLOSED,
-                                   pool : Blocking::Pool = Blocking.pool) : Bool
+                                   pool : Blocking::Pool = Blocking.pool,
+                                   subject : String? = nil) : Bool
         return false unless shell.starts_with?('/')
 
         name = File.basename(shell)
         return false unless UNRESTRICTED_SHELLS.includes?(name)
 
-        target = File.basename(real_path(shell, closed, pool, local) || return false)
+        target = File.basename(real_path(shell, closed, pool, local, subject) || return false)
         UNRESTRICTED_SHELLS.includes?(target) || SHELL_TARGETS.includes?(target) ||
           (target == "busybox" && BUSYBOX_SHELLS.includes?(name))
       end
@@ -189,8 +190,9 @@ module AgeSh
       # What `shell` resolves to, on a helper thread because it may lead through
       # a mount that hangs. nil when it cannot be resolved or in time.
       private def self.real_path(shell : String, closed : Proc(Bool) = Blocking::NEVER_CLOSED,
-                                 pool : Blocking::Pool = Blocking.pool, local : Bool = false) : String?
-        outcome = pool.call("path:#{shell}", Blocking::REALPATH, shell.to_slice, closed: closed, local: local)
+                                 pool : Blocking::Pool = Blocking.pool, local : Bool = false,
+                                 subject : String? = nil) : String?
+        outcome = pool.call("path:#{shell}", Blocking::REALPATH, shell.to_slice, closed: closed, local: local, subject: subject)
         begin
           Blocking.require_done(outcome, "resolution of the shell", shell)
         rescue Blocking::Failure

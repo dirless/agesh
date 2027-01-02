@@ -673,6 +673,14 @@ describe AgeSh::Server::Blocking do
       assert_equal expected, AgeSh::UserSession.tty_group_id
     end
 
+    it "charges the tty group lookup to the subject it is given" do
+      pool = SubjectCapturingPool.new { |_| Bytes.empty }
+      AgeSh::UserSession.tty_group_id(pool: pool, subject: "1000")
+      lookup = pool.lookups.find(&.key.starts_with?("group:"))
+      refute_nil lookup
+      assert_equal "1000", lookup.try(&.subject)
+    end
+
     it "resolves the group names of an account" do
       info = AgeSh::UserInfo.lookup(System::User.find_by(id: LibC.getuid.to_s).username) || raise "no passwd entry"
       names = AgeSh::Server::AccessPolicy.group_names(info) || raise "groups not resolved"

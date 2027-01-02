@@ -96,7 +96,7 @@ module AgeSh
       # reopen their own tty; a session without that does not start.
       if LibC.geteuid == 0
         begin
-          assign_terminal(slave_fd, user_info.uid, tty_group_id(local: Server::LocalAccounts.passwd.matches?(user_info.username, user_info.uid)))
+          assign_terminal(slave_fd, user_info.uid, tty_group_id(local: Server::LocalAccounts.passwd.matches?(user_info.username, user_info.uid), subject: user_info.uid.to_s))
         rescue ex
           LibC.close(slave_fd)
           raise ex
@@ -176,8 +176,9 @@ module AgeSh
     # The name service may block, so this runs on a helper thread too; a lookup
     # that fails or times out is nil, which only keeps the terminal group out of
     # its access.
-    def self.tty_group_id(pool : Server::Blocking::Pool = Server::Blocking.pool, local : Bool = false) : LibC::GidT?
-      outcome = pool.call("group:tty", Server::Blocking::GROUP_ID, "tty".to_slice, local: local)
+    def self.tty_group_id(pool : Server::Blocking::Pool = Server::Blocking.pool, local : Bool = false,
+                          subject : String? = nil) : LibC::GidT?
+      outcome = pool.call("group:tty", Server::Blocking::GROUP_ID, "tty".to_slice, local: local, subject: subject)
       begin
         Server::Blocking.require_done(outcome, "group lookup", "tty")
       rescue Server::Blocking::Failure
