@@ -106,6 +106,31 @@ describe AgeSh::Server::Utmp do
       end
     end
 
+    # /var/run may be writable by other local users, so the path can hold a
+    # planted file: only a regular file owned by root or the writing uid is
+    # written through.
+    it "skips a path that is not a regular file" do
+      with_utmp_files do |utmp, wtmp|
+        FileUtils.rm(utmp)
+        assert_equal 0, LibC.mkfifo(utmp, 0o600)
+        accounting = AgeSh::Server::Utmp.session_start("/dev/pts/9", 99, "alice", "h:1", utmp, wtmp, force: true)
+        refute_nil accounting
+        assert_equal 384, File.size(wtmp)
+      end
+    end
+
+    it "refuses a file owned by another uid" do
+      if LibC.geteuid == 0
+        with_utmp_files do |utmp, wtmp|
+          assert_equal 0, LibC.chown(utmp.to_unsafe, 65534, 65534)
+          assert_equal 0, LibC.chown(wtmp.to_unsafe, 65534, 65534)
+          AgeSh::Server::Utmp.session_start("/dev/pts/9", 99, "alice", "h:1", utmp, wtmp, force: true)
+          assert_equal 0, File.size(utmp)
+          assert_equal 0, File.size(wtmp)
+        end
+      end
+    end
+
     # Any user who can read utmp can hold a lock on it. glibc waits ten seconds
     # for that, with every other session stopped.
     it "neither waits long nor loses the wtmp record when the files are locked" do
