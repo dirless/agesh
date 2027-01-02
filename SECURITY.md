@@ -35,8 +35,10 @@ during the first round of testing and is still reachable in the published git
 history (commit `472c088`). Rewriting published history would break every
 existing clone, so it is left in place. It cannot authenticate to agesh: the
 protocol is post-quantum only and classical keys are refused. The CI
-`secret-scan` job (gitleaks, `.github/workflows/ci.yml`) scans every new
-commit and pull request so a leaked secret is caught before it lands again.
+`secret-scan` job (gitleaks, `.github/workflows/ci.yml`) scans the full git
+history on every push to `main` and every pull request against `main`, so a
+leaked secret is caught before it lands again; the key above is allowlisted in
+`.gitleaks.toml` so the history scan stays green.
 
 ## Threat model
 

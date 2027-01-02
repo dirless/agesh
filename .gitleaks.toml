@@ -1,0 +1,25 @@
+# gitleaks configuration for the CI secret-scan job
+# (.github/workflows/ci.yml). The job scans the full git history on every push
+# to main and every pull request, so anything already in the published history
+# has to be allowlisted here; a new secret still fails the job.
+title = "agesh secret scan"
+
+[extend]
+useDefault = true
+
+# The classical test key (AGE-SECRET-KEY-1...) committed during the first round
+# of testing is still reachable in the published history (commit 472c088, path
+# .age/identity) and cannot be rotated without breaking existing clones. It
+# cannot authenticate to agesh: the protocol is post-quantum only and refuses
+# classical keys. See SECURITY.md, "Known historical exposure".
+[[allowlists]]
+description = "known classical test key in the published history (commit 472c088)"
+commits = ["472c088fd01854a901ac98928ee5d00bedb10ffb"]
+paths = ['''^\.age/identity$''']
+
+# The cipher suite name in documentation prose matches the generic-api-key
+# rule; it is not a credential.
+[[allowlists]]
+description = "ChaCha20-Poly1305 in prose matches the generic-api-key rule"
+regexTarget = "match"
+regexes = ['''ChaCha20-Poly1305''']
