@@ -187,9 +187,15 @@ module AgeSh
         end
       end
 
-      # Get the TERM environment variable.
+      # Only a plain terminal name (the shape the server accepts for TERM) is
+      # passed on; a broken or hostile $TERM falls back instead of reaching a
+      # log line or the session environment as a path or control characters.
+      TERM_NAME     = /\A[A-Za-z0-9][A-Za-z0-9_.@+-]{0,63}\z/
+      FALLBACK_TERM = "xterm-256color"
+
       def self.term_type : String
-        ENV.fetch("TERM", "xterm-256color")
+        term = ENV.fetch("TERM", "")
+        term.valid_encoding? && term.matches?(TERM_NAME) ? term : FALLBACK_TERM
       end
     end
   end

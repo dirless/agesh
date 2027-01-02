@@ -1,5 +1,16 @@
 require "../support/minitest_helper"
 
+# $TERM is process-wide state; save and restore it around each case.
+private def with_term(value : String?, &)
+  previous = ENV.fetch("TERM", nil)
+  value.nil? ? ENV.delete("TERM") : (ENV["TERM"] = value)
+  begin
+    yield
+  ensure
+    previous.nil? ? ENV.delete("TERM") : (ENV["TERM"] = previous)
+  end
+end
+
 # The client exits with the shell convention 128+n when a signal ends it, so a
 # wrapper such as ssh or a shell can still tell a killed client from a clean one.
 describe AgeSh::Client::Terminal do
@@ -191,6 +202,34 @@ describe AgeSh::Client::Terminal do
       ensure
         read_end.close rescue nil
         write_end.close rescue nil
+      end
+    end
+  end
+
+  describe ".term_type" do
+    it "passes a plain terminal name through" do
+      with_term("screen-256color") do
+        assert_equal "screen-256color", AgeSh::Client::Terminal.term_type
+      end
+    end
+
+    it "falls back to the default when $TERM is unset" do
+      with_term(nil) do
+        assert_equal "xterm-256color", AgeSh::Client::Terminal.term_type
+      end
+    end
+
+    it "falls back when $TERM is empty, a path, oversized or not a plain name" do
+      ["", "/tmp/x", "../x", "a b", "x\n", "a" * 65].each do |term|
+        with_term(term) do
+          assert_equal "xterm-256color", AgeSh::Client::Terminal.term_type, "TERM=#{term.inspect}"
+        end
+      end
+    end
+
+    it "falls back when $TERM is not valid UTF-8" do
+      with_term(String.new(Bytes[0x78_u8, 0xff_u8])) do
+        assert_equal "xterm-256color", AgeSh::Client::Terminal.term_type
       end
     end
   end

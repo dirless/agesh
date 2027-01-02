@@ -224,6 +224,62 @@ describe AgeSh::Messages do
       assert_equal text, message_text
       assert_nil confirmation
     end
+
+    it "refuses a NUL byte in a rejection message" do
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.write_auth_result(false, "a\0b")
+      end
+    end
+
+    it "refuses an unknown status byte" do
+      message = Bytes[AgeSh::Constants::MSG_AUTH_RESULT, 0x02_u8, 0x00_u8]
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_auth_result(message)
+      end
+    end
+
+    it "refuses trailing bytes on a successful result" do
+      confirmation = Random::Secure.random_bytes(32)
+      message = AgeSh::Messages.write_auth_result(true, confirmation: confirmation)
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_auth_result(message + Bytes[0_u8])
+      end
+    end
+
+    it "refuses a rejection message with an embedded NUL" do
+      io = IO::Memory.new
+      io.write_byte(AgeSh::Constants::MSG_AUTH_RESULT)
+      io.write_byte(0x01_u8)
+      io.print("key")
+      io.write_byte(0_u8)
+      io.print("not authorized")
+      io.write_byte(0_u8)
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_auth_result(io.to_slice)
+      end
+    end
+
+    it "refuses a rejection message without its terminator" do
+      io = IO::Memory.new
+      io.write_byte(AgeSh::Constants::MSG_AUTH_RESULT)
+      io.write_byte(0x01_u8)
+      io.print("key not authorized")
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_auth_result(io.to_slice)
+      end
+    end
+
+    it "refuses trailing bytes after a rejection message" do
+      io = IO::Memory.new
+      io.write_byte(AgeSh::Constants::MSG_AUTH_RESULT)
+      io.write_byte(0x01_u8)
+      io.print("key not authorized")
+      io.write_byte(0_u8)
+      io.print("extra")
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_auth_result(io.to_slice)
+      end
+    end
   end
 
   describe ".write_session_setup / .read_session_setup" do
@@ -319,6 +375,33 @@ describe AgeSh::Messages do
         AgeSh::Messages.read_session_setup(io.to_slice)
       end
     end
+
+    it "refuses a NUL byte in the terminal type, env key or env value" do
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.write_session_setup("xterm\0evil", 24_u32, 80_u32, {} of String => String)
+      end
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.write_session_setup("xterm", 24_u32, 80_u32, {"FOO\0bar" => "baz"})
+      end
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.write_session_setup("xterm", 24_u32, 80_u32, {"FOO" => "ba\0z"})
+      end
+    end
+
+    it "refuses an environment larger than a u16 count as AgeSh::Error, not OverflowError" do
+      env = Hash(String, String).new
+      (UInt16::MAX.to_i + 1).times { |i| env["K#{i}"] = "v" }
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.write_session_setup("xterm", 24_u32, 80_u32, env)
+      end
+    end
+
+    it "refuses trailing bytes after the environment" do
+      message = AgeSh::Messages.write_session_setup("xterm", 24_u32, 80_u32, {"FOO" => "bar"})
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_session_setup(message + Bytes[0_u8])
+      end
+    end
   end
 
   describe ".write_session_ready / .read_session_ready" do
@@ -334,6 +417,62 @@ describe AgeSh::Messages do
       success, message_text = AgeSh::Messages.read_session_ready(message)
       refute success
       assert_equal "pty allocation failed", message_text
+    end
+
+    it "refuses a NUL byte in the error message" do
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.write_session_ready(false, "pty\0allocation")
+      end
+    end
+
+    it "refuses trailing bytes on a successful ready" do
+      message = AgeSh::Messages.write_session_ready(true)
+      assert_equal 2, message.size
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_session_ready(message + Bytes[0_u8])
+      end
+    end
+
+    it "refuses an unknown status byte" do
+      message = Bytes[AgeSh::Constants::MSG_SESSION_READY, 0x02_u8]
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_session_ready(message)
+      end
+    end
+
+    it "refuses a rejection message with an embedded NUL" do
+      io = IO::Memory.new
+      io.write_byte(AgeSh::Constants::MSG_SESSION_READY)
+      io.write_byte(0x01_u8)
+      io.print("no")
+      io.write_byte(0_u8)
+      io.print("such user")
+      io.write_byte(0_u8)
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_session_ready(io.to_slice)
+      end
+    end
+
+    it "refuses a rejection message without its terminator" do
+      io = IO::Memory.new
+      io.write_byte(AgeSh::Constants::MSG_SESSION_READY)
+      io.write_byte(0x01_u8)
+      io.print("no such user")
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_session_ready(io.to_slice)
+      end
+    end
+
+    it "refuses trailing bytes after a rejection message" do
+      io = IO::Memory.new
+      io.write_byte(AgeSh::Constants::MSG_SESSION_READY)
+      io.write_byte(0x01_u8)
+      io.print("no such user")
+      io.write_byte(0_u8)
+      io.print("extra")
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_session_ready(io.to_slice)
+      end
     end
   end
 
@@ -448,6 +587,57 @@ describe AgeSh::Messages do
         AgeSh::Messages.read_exec_setup(io.to_slice)
       end
     end
+
+    it "refuses an environment larger than a u16 count as AgeSh::Error, not OverflowError" do
+      env = Hash(String, String).new
+      (UInt16::MAX.to_i + 1).times { |i| env["K#{i}"] = "v" }
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.write_exec_setup(["ls"], env)
+      end
+    end
+
+    it "refuses trailing bytes after the environment" do
+      message = AgeSh::Messages.write_exec_setup(["ls"], {"HOME" => "/home/alice"})
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_exec_setup(message + Bytes[0_u8])
+      end
+    end
+  end
+
+  describe ".validate_username!" do
+    it "accepts a plain account name" do
+      AgeSh::Messages.validate_username!("alice")
+      AgeSh::Messages.validate_username!("alcine-99_dot@plus")
+    end
+
+    it "refuses an empty username" do
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.validate_username!("")
+      end
+    end
+
+    it "refuses a username that is not valid UTF-8" do
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.validate_username!(String.new(Bytes[0x61_u8, 0xff_u8]))
+      end
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.validate_username!(String.new(Bytes[0xc3_u8]))
+      end
+    end
+
+    it "refuses a username with control characters or path separators" do
+      ["a\nb", "a\tb", "a/b", "a:b"].each do |name|
+        assert_raises(AgeSh::Error) do
+          AgeSh::Messages.validate_username!(name)
+        end
+      end
+    end
+
+    it "refuses a username longer than the limit" do
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.validate_username!("a" * (AgeSh::Messages::MAX_USERNAME_SIZE + 1))
+      end
+    end
   end
 
   describe ".read_auth_request" do
@@ -455,6 +645,17 @@ describe AgeSh::Messages do
       message = Bytes[AgeSh::Constants::MSG_AUTH_REQUEST, 0x61_u8, 0x00_u8, 0x61_u8, 0x67_u8, 0x65_u8]
       assert_raises(AgeSh::Error) do
         AgeSh::Messages.read_auth_request(message)
+      end
+    end
+
+    it "refuses a username that is not valid UTF-8" do
+      io = IO::Memory.new
+      io.write_byte(AgeSh::Constants::MSG_AUTH_REQUEST)
+      io.write(Bytes[0x61_u8, 0xff_u8, 0x00_u8])
+      io.print("age1pq1example")
+      io.write_byte(0_u8)
+      assert_raises(AgeSh::Error) do
+        AgeSh::Messages.read_auth_request(io.to_slice)
       end
     end
   end
