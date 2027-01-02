@@ -363,12 +363,12 @@ module AgeSh
 
       # Fresh key material from time to time, as a shell or tunnel session gets;
       # a failure that is not the socket closing ends the copy.
-      rekey_failure = nil
+      rekey_failure = Client::Failure.new
       rekey = Rekey::Client.new(transport, writer, ->(ex : Exception) do
         if ex.is_a?(IO::Error)
           Logger.debug("Rekey stopped: #{ex.message}")
         else
-          rekey_failure ||= ex
+          rekey_failure.record(ex)
           socket.close rescue nil
         end
       end)
@@ -387,7 +387,7 @@ module AgeSh
           raise IO::Error.new("the far end never ended the session " \
                               "(no session end within #{SUCCESS_DRAIN.total_seconds.round(0).to_i} seconds)")
         end
-        if failure = rekey_failure
+        if failure = rekey_failure.get
           raise failure
         end
         finish(status, reader)
@@ -397,7 +397,7 @@ module AgeSh
         stream.drain(FAILURE_DRAIN)
         # A failed rekey closes the socket, so the core only sees the stream
         # break off; the rekey's own error is the one worth showing.
-        cause = rekey_failure
+        cause = rekey_failure.get
         failed(cause || ex, stream, reader, plan, program)
       ensure
         stop_rekey.close

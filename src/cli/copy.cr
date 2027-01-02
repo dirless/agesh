@@ -304,12 +304,12 @@ module AgeSh
       # Fresh key material from time to time, written through the writer's lock.
       # A failure that is not the socket closing means the keys may be out of
       # step: it ends the copy like a failed pump does.
-      rekey_failure = nil
+      rekey_failure = Client::Failure.new
       rekey = Rekey::Client.new(transport, writer, ->(ex : Exception) do
         if ex.is_a?(IO::Error)
           Logger.debug("Rekey stopped: #{ex.message}")
         else
-          rekey_failure ||= ex
+          rekey_failure.record(ex)
           socket.close rescue nil
         end
       end, rekey_policy)
@@ -369,7 +369,7 @@ module AgeSh
       stop_rekey.close
       rekey.wipe
       reader.wipe
-      failure ||= rekey_failure
+      failure ||= rekey_failure.get
 
       if failure
         report_error(failure.message || "")
