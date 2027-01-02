@@ -351,37 +351,38 @@ describe "post-auth policy refusal penalties" do
       penalize_loopback: true,
     )
     host_key = spec_host_key
-    identity = spec_identity
 
-    with_spec_authorized_keys(identity.public_key) do |key_path|
-      with_captured_log do |log|
-        server = TCPServer.new("127.0.0.1", 0)
-        port = server.local_address.port
-        resolver = Proc(String, {String, LibC::UidT}?).new { |_name| {key_path, LibC.getuid} }
-        listener = AgeSh::Server::Listener.new(server, config, host_key, resolver)
-        spawn { listener.run }
-        begin
-          payload = AgeSh::Messages.write_exec_setup(["true"])
-          refute setup_attempt(port, host_key, identity, username, payload)
-          wait_for_lines(log, 2)
+    with_spec_identity_file do |identity_path, identity_public|
+      with_spec_authorized_keys(identity_public) do |key_path|
+        with_captured_log do |log|
+          server = TCPServer.new("127.0.0.1", 0)
+          port = server.local_address.port
+          resolver = Proc(String, {String, LibC::UidT}?).new { |_name| {key_path, LibC.getuid} }
+          listener = AgeSh::Server::Listener.new(server, config, host_key, resolver)
+          spawn { listener.run }
+          begin
+            payload = AgeSh::Messages.write_exec_setup(["true"])
+            refute setup_attempt(port, host_key, username, payload, identity_path)
+            wait_for_lines(log, 2)
 
-          lines = log.to_s.lines
-          assert_equal 1, lines.count(&.includes?("Session rejected from"))
-          assert lines.any?(&.includes?("Penalizing")), "the policy refusal earned no penalty"
+            lines = log.to_s.lines
+            assert_equal 1, lines.count(&.includes?("Session rejected from"))
+            assert lines.any?(&.includes?("Penalizing")), "the policy refusal earned no penalty"
 
-          # The next connection from the same source is refused at accept: the
-          # server closes it before any handshake can run.
-          next_client = TCPSocket.new("127.0.0.1", port)
-          next_client.read_timeout = 2.seconds
-          refused_at_accept = begin
-            next_client.read(Bytes.new(16)) == 0
-          rescue IO::TimeoutError
-            false
+            # The next connection from the same source is refused at accept: the
+            # server closes it before any handshake can run.
+            next_client = TCPSocket.new("127.0.0.1", port)
+            next_client.read_timeout = 2.seconds
+            refused_at_accept = begin
+              next_client.read(Bytes.new(16)) == 0
+            rescue IO::TimeoutError
+              false
+            end
+            next_client.close rescue nil
+            assert refused_at_accept, "the penalized source was served again"
+          ensure
+            server.close rescue nil
           end
-          next_client.close rescue nil
-          assert refused_at_accept, "the penalized source was served again"
-        ensure
-          server.close rescue nil
         end
       end
     end

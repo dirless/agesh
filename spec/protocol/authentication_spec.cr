@@ -886,18 +886,16 @@ end
 
 describe "record tags on the authentication records" do
   it "the client refuses a challenge sealed under a wrong tag" do
-    identity = spec_identity
     AUTH_WRONG_TAGS.each do |tag|
-      error = run_client_with_challenge_tag(identity, tag)
+      error = run_client_with_challenge_tag(spec_identity, tag)
       assert_instance_of AgeSh::Error, error
       assert_includes error.try(&.message).to_s, "unexpected record tag"
     end
   end
 
   it "the client refuses a result sealed under a wrong tag" do
-    identity = spec_identity
     AUTH_WRONG_TAGS.each do |tag|
-      error = run_client_with_result_tag(identity, tag)
+      error = run_client_with_result_tag(spec_identity, tag)
       assert_instance_of AgeSh::Error, error
       assert_includes error.try(&.message).to_s, "unexpected record tag"
     end
