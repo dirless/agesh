@@ -21,13 +21,28 @@ private def tunnel_frame(server : AgeSh::Transport::Session, tag : UInt8, payloa
 end
 
 describe AgeSh::CopyCLI::TunnelReader do
-  it "reports a failure when the stream ends without an exit code" do
+  it "reports no exit code at all when the stream ends without one" do
     client, _server = tunnel_transport_pair
     reader = AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new)
 
     assert_nil reader.next_payload(tunnel_reader_dst)
-    assert_equal AgeSh::CopyCLI::TunnelReader::NO_EXIT_CODE, reader.exit_code
+    assert_nil reader.exit_code
     refute reader.exit_code_reported?
+  end
+
+  it "tells a reported status of 255 apart from no status at all" do
+    # A remote command that legitimately exits 255 must not be mistaken for
+    # "no status received" (issue #168).
+    client, server = tunnel_transport_pair
+    io = IO::Memory.new
+    AgeSh::Framer.write_frame(io, server.send_frame(AgeSh::Constants::TAG_EXIT_CODE, Bytes[255]))
+    io.rewind
+
+    reader = AgeSh::CopyCLI::TunnelReader.new(client, io)
+    assert_nil reader.next_payload(tunnel_reader_dst)
+
+    assert_equal 255, reader.exit_code
+    assert reader.exit_code_reported?
   end
 
   it "reports success only when the server says the command succeeded" do

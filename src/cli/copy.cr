@@ -396,7 +396,7 @@ module AgeSh
         STDERR.puts "Warning: the remote command ended without reporting an exit status"
       end
       Logger.debug("Tunnel proxy ended")
-      Pipeline.exit_status(reader.exit_code, failure)
+      Pipeline.exit_status(reader.exit_code || TunnelReader::NO_EXIT_CODE, failure)
     end
 
     # The tunnel's end-of-session latch, checked by the forward pump. `cancel`
@@ -429,17 +429,22 @@ module AgeSh
     # zero length and an oversize length are truncation or corruption and raise
     # Error instead of passing for a clean end.
     class TunnelReader
-      # Exit code reported when the server never sends TAG_EXIT_CODE. The server
-      # always sends it for a session it started, so reaching the end of the
-      # stream without one means it died or gave up: reporting 0 there would
-      # report an unfinished transfer as a success.
+      # The status a copy ends with when the server never sent TAG_EXIT_CODE.
+      # The server always sends one for a session it started, so reaching the
+      # end of the stream without one means it died or gave up: reporting 0
+      # there would report an unfinished transfer as a success. The reported
+      # status is kept as nil until it arrives, so a remote command that
+      # legitimately exits 255 is never mistaken for this fallback (#168).
       NO_EXIT_CODE = 255
 
       # An authenticated server can send unknown tags at line rate, so the
       # warning is rate-limited like the server's own: one line a minute.
       UNKNOWN_TAG_LOG = Server::LogThrottle.new(60.seconds)
 
-      getter exit_code : Int32
+      # The status the server reported, or nil until it does. `NO_EXIT_CODE`
+      # is the caller's fallback, not a value this reader ever reports as
+      # though the server had sent it.
+      getter exit_code : Int32?
 
       # `stderr` is where a TAG_STDERR record is printed. `escape_stderr`
       # marks a copy whose far end's stderr carries peer text — a direct copy,
@@ -452,13 +457,13 @@ module AgeSh
         @reader = RecordReader.new(transport, io, rekey)
         @stderr = stderr
         @escape_stderr = escape_stderr
-        @exit_code = NO_EXIT_CODE
+        @exit_code = nil
         @done = false
       end
 
       # Whether the server told us how the command ended.
       def exit_code_reported? : Bool
-        @exit_code != NO_EXIT_CODE
+        !@exit_code.nil?
       end
 
       # Overwrites the reader's ciphertext buffer. Call once the stream's

@@ -142,4 +142,34 @@ describe "age-cp direct copies over a real session" do
       end
     end
   end
+
+  it "returns the far end's own 255 when the remote program exits with it" do
+    skip copy_spec_far_end_skip_reason.to_s if copy_spec_far_end_skip_reason
+    with_copy_server do |port, client|
+      user = copy_spec_username
+      dir = File.tempname("agesh-copy-255")
+      Dir.mkdir_p(dir)
+      src = File.tempname("agesh-copy-255-src")
+      buffer = IO::Memory.new
+      previous = AgeSh::CopyCLI.error_io
+      AgeSh::CopyCLI.error_io = buffer
+      begin
+        Dir.mkdir_p(src)
+        # A far end that dies before the core's handshake gets anywhere, but
+        # the session still reports its status: a real 255 must come back as
+        # the copy's status, not pass for "no status reported" (issue #168).
+        script = File.join(dir, "exit-255")
+        File.write(script, "#!/bin/sh\nexit 255\n")
+        File.chmod(script, 0o755)
+        options = copy_spec_options(user, port, ["--rsync-path=#{script}"])
+        plan = AgeSh::CopyCLI::DirectPlan.new(true, "127.0.0.1", port, user, "#{src}/", "#{dir}/remote")
+        assert_equal 255, AgeSh::CopyCLI.run_direct_copy(options, plan, client.next)
+        assert_includes buffer.to_s, "(exit status 255)"
+      ensure
+        AgeSh::CopyCLI.error_io = previous
+        FileUtils.rm_rf(dir) rescue nil
+        FileUtils.rm_rf(src) rescue nil
+      end
+    end
+  end
 end

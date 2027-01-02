@@ -482,11 +482,11 @@ module AgeSh
     # copy the far end reported as failed is not a success here, whatever this
     # side counted.
     private def self.finish(status : Int32, reader : TunnelReader) : Int32
-      unless reader.exit_code_reported?
+      remote = reader.exit_code
+      unless remote
         STDERR.puts "Error: the remote command ended without reporting an exit status"
         return TunnelReader::NO_EXIT_CODE
       end
-      remote = reader.exit_code
       if remote != 0
         STDERR.puts "Error: the remote command exited with status #{remote}"
         return remote
@@ -499,7 +499,7 @@ module AgeSh
     # the message says so and names the way to reach a host with stock rsync.
     private def self.failed(ex : Exception, stream : SessionStream, reader : TunnelReader,
                             plan : DirectPlan, program : String?) : Int32
-      remote = reader.exit_code_reported? ? reader.exit_code : nil
+      remote = reader.exit_code
       if !stream.received_data?
         program_name = program || REMOTE_PROGRAM
         report_error("#{plan.host} did not start the copy with #{program_name}" \
