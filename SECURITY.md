@@ -89,6 +89,9 @@ session, but the copy still trusts its bytes as little as the protocol allows:
   line. Error lines are single-line reports, so a newline folds like any
   other control character; a direct copy's stderr records keep their line
   breaks — each line is sanitized on its own — because those are the far
-  end's diagnostics. Tunnel mode is the exception: `age-cp host -- command`
-  proxies the remote command's stderr as it is, the way a shell session
-  carries its output, because that command is the one the user ran.
+  end's diagnostics. Only the explicit `age-cp host -- command` tunnel is
+  the exception: it proxies the remote command's stderr as it is, the way a
+  shell session carries its output, because that command is the one the
+  user ran. The tunnel rsync itself starts through `--rsh` runs
+  `rsync --server`, whose diagnostics quote remote file names, so that
+  stderr is sanitized like a direct copy's.
