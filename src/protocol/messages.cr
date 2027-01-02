@@ -128,6 +128,9 @@ module AgeSh
     # log entries, and separators do not belong in an account name anyway.
     def self.validate_username!(username : String) : Nil
       raise Error.new("Empty username") if username.empty?
+      unless username.valid_encoding?
+        raise Error.new("Username is not valid UTF-8")
+      end
       if username.bytesize > MAX_USERNAME_SIZE
         raise Error.new("Username is too long: #{username.bytesize} bytes")
       end
@@ -205,36 +208,36 @@ module AgeSh
     def self.read_auth_result(data : Bytes) : {Bool, String, Bytes?}
       raise Error.new("Auth result too short") if data.size < 2
       raise Error.new("Not an auth result") unless data[0] == Constants::MSG_AUTH_RESULT
-      if data[1] == 0x00_u8
+      case data[1]
+      when 0x00_u8
         unless data.size == 2 + 32
           raise Error.new("Auth result must carry a 32-byte key confirmation, got #{data.size - 2} bytes")
         end
         {true, "", data[2, 32]}
-      else
-        raise Error.new("Auth result is missing its message") if data.size < 3
-        if data.size > MAX_AUTH_RESULT_SIZE
-          raise Error.new("Auth result message is longer than #{MAX_AUTH_RESULT_MESSAGE_SIZE} bytes")
+      when 0x01_u8
+        reader = IO::Memory.new(data[2, data.size - 2])
+        message = read_cstring(reader, MAX_AUTH_RESULT_MESSAGE_SIZE)
+        unless reader.pos == reader.size
+          raise Error.new("Auth result has #{reader.size - reader.pos} trailing bytes")
         end
-        message = String.new(data[2, data.size - 2])
-        raise Error.new("Auth result message is not null-terminated") unless message.ends_with?('\0')
-        {false, message.chomp('\0'), nil}
+        {false, message, nil}
+      else
+        raise Error.new("Unknown auth result status: 0x#{data[1].to_s(16)}")
       end
     end
 
     # Session setup: [type=0x30][term_type: null-terminated][rows: u32 BE][cols: u32 BE][env_count: u16 BE][env: ...]
     def self.write_session_setup(term_type : String, rows : UInt32, cols : UInt32, env : Hash(String, String)) : Bytes
+      require_count!(env.size, "Session setup env")
       io = IO::Memory.new
       io.write_byte(Constants::MSG_SESSION_SETUP)
-      io.print(term_type)
-      io.write_byte(0_u8)
+      write_cstring(io, term_type)
       io.write_bytes(rows, IO::ByteFormat::BigEndian)
       io.write_bytes(cols, IO::ByteFormat::BigEndian)
       io.write_bytes(env.size.to_u16, IO::ByteFormat::BigEndian)
       env.each do |key, value|
-        io.print(key)
-        io.write_byte(0_u8)
-        io.print(value)
-        io.write_byte(0_u8)
+        write_cstring(io, key)
+        write_cstring(io, value)
       end
       io.to_slice
     end
@@ -248,6 +251,9 @@ module AgeSh
       cols = read_uint(reader, UInt32)
       env_count = read_uint(reader, UInt16)
       env = read_env(reader, env_count)
+      unless reader.pos == reader.size
+        raise Error.new("Session setup has #{reader.size - reader.pos} trailing bytes")
+      end
       {term_type, rows, cols, env}
     end
 
@@ -259,8 +265,7 @@ module AgeSh
         io = IO::Memory.new
         io.write_byte(Constants::MSG_SESSION_READY)
         io.write_byte(0x01_u8)
-        io.print(message)
-        io.write_byte(0_u8)
+        write_cstring(io, message)
         io.to_slice
       end
     end
@@ -268,9 +273,22 @@ module AgeSh
     def self.read_session_ready(data : Bytes) : {Bool, String}
       raise Error.new("Session ready too short") if data.size < 2
       raise Error.new("Not a session ready") unless data[0] == Constants::MSG_SESSION_READY
-      success = data[1] == 0x00_u8
-      message = data.size > 2 ? String.new(data[2, data.size - 2]).rstrip('\0') : ""
-      {success, message}
+      case data[1]
+      when 0x00_u8
+        unless data.size == 2
+          raise Error.new("Session ready success must be exactly 2 bytes, got #{data.size}")
+        end
+        {true, ""}
+      when 0x01_u8
+        reader = IO::Memory.new(data[2, data.size - 2])
+        message = read_cstring(reader)
+        unless reader.pos == reader.size
+          raise Error.new("Session ready has #{reader.size - reader.pos} trailing bytes")
+        end
+        {false, message}
+      else
+        raise Error.new("Unknown session ready status: 0x#{data[1].to_s(16)}")
+      end
     end
 
     # Exec setup: [type=0x32][argc: u16 BE][argv: arg\0 ...][env_count: u16 BE][env: key\0value\0...]
@@ -283,6 +301,7 @@ module AgeSh
       if argv.size > UInt16::MAX
         raise Error.new("Exec setup has too many arguments: #{argv.size}")
       end
+      require_count!(env.size, "Exec setup env")
       io = IO::Memory.new
       io.write_byte(Constants::MSG_EXEC_SETUP)
       io.write_bytes(argv.size.to_u16, IO::ByteFormat::BigEndian)
@@ -302,6 +321,9 @@ module AgeSh
       argv = read_argv(reader, read_uint(reader, UInt16))
       env_count = read_uint(reader, UInt16)
       env = read_env(reader, env_count)
+      unless reader.pos == reader.size
+        raise Error.new("Exec setup has #{reader.size - reader.pos} trailing bytes")
+      end
       {argv, env}
     end
 
@@ -344,6 +366,14 @@ module AgeSh
 
     private def self.require_size!(value : Bytes, size : Int32, name : String) : Nil
       raise Error.new("#{name} must be #{size} bytes") unless value.size == size
+    end
+
+    # A u16 count field cannot carry more than UInt16::MAX entries; refuse a
+    # larger environment as a protocol error instead of overflowing on write.
+    private def self.require_count!(count : Int, name : String) : Nil
+      if count > UInt16::MAX
+        raise Error.new("#{name} has too many entries: #{count}")
+      end
     end
 
     private def self.write_cstring(io : IO, value : String) : Nil
