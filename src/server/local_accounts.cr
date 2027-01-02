@@ -17,6 +17,15 @@ module AgeSh
     # missing, unreadable or too large as empty: nobody is local, no group
     # lists. Neither raises. The parsed table is kept until stat says the file
     # changed (modification time to the nanosecond, size or inode).
+    #
+    # The files are assumed to be on the local filesystem. `Cached#current`
+    # stats and reads them directly on the caller's thread, the Crystal
+    # scheduler thread included, rather than through `Server::Blocking`:
+    # readers run on helper threads too, and dispatching a helper-thread
+    # caller back into the same bounded pool would nest pool waits and could
+    # exhaust it. A hung `/etc` mount is therefore a host precondition that
+    # can stall the server, not something a peer can trigger (see the threat
+    # model in SECURITY.md).
     module LocalAccounts
       PASSWD_PATH = "/etc/passwd"
       GROUP_PATH  = "/etc/group"
