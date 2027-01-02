@@ -164,7 +164,14 @@ module AgeSh
                        closed : Proc(Bool) = Blocking::NEVER_CLOSED,
                        pool : Blocking::Pool = Blocking.pool,
                        log : LogThrottle = REFUSAL_LOG) : String?
-        return NOLOGIN_REFUSAL if user_info.uid != 0 && File.exists?(nologin_path)
+        # The nologin stat can block on a hung mount, so it runs on a helper
+        # thread and gives up when the connection goes away, like the lookups
+        # below. Root is the one account the nologin file does not bind.
+        if user_info.uid != 0
+          if reason = nologin_refusal(nologin_path, closed, pool)
+            return reason
+          end
+        end
 
         # An empty shell field is nil here and means /bin/sh, as in passwd(5).
         shell = user_info.shell
@@ -178,6 +185,30 @@ module AgeSh
         end
 
         shadow_refusal(user_info.username, permit_locked, user_info.uid, local, closed, pool, log: log)
+      end
+
+      # The nologin check is a stat of a file that can live on a mount that
+      # hangs, so it runs on a helper thread like the other post-auth lookups,
+      # and gives up when the connection goes away. Returns the refusal when the
+      # session may not start, the file is there or its state could not be read,
+      # and nil when the file is definitely not there or the connection is gone.
+      private def self.nologin_refusal(nologin_path : String, closed : Proc(Bool),
+                                       pool : Blocking::Pool) : String?
+        outcome = pool.call("nologin:#{nologin_path}", Blocking::EXISTS, nologin_path.to_slice, closed: closed)
+        # A connection that is gone has nothing to refuse; let the caller wind it down.
+        return if outcome.result.cancelled?
+        begin
+          Blocking.require_done(outcome, "nologin check", nologin_path)
+        rescue Blocking::Failure
+          # The state could not be read, a hung mount or an exhausted pool.
+          # Refuse, as every other policy check does when it cannot complete.
+          return AccessPolicy::REFUSAL
+        end
+        # The stat settled. A stat that failed for a reason other than "not
+        # there" leaves the state unknown, so refuse; the byte says there or not.
+        return AccessPolicy::REFUSAL if outcome.status != 0
+        return NOLOGIN_REFUSAL if outcome.data.size >= 1 && outcome.data[0] == 1_u8
+        nil
       end
 
       # Writes a refusal line unless its fixed forensic key was logged within
