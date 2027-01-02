@@ -33,7 +33,12 @@ private def session_answer(shell : String?, setup : Bytes, uid : LibC::UidT = Li
   username = System::User.find_by(id: LibC.getuid.to_s).username
   identity = spec_identity
 
-  key_path = File.tempname("agesh-refusal-keys")
+  # The key file lives in its own private directory, standing in for
+  # ~/.age: directly in /tmp it would make /tmp the .age directory, which
+  # the sticky exemption no longer covers.
+  key_dir = File.tempname("agesh-refusal-keys")
+  Dir.mkdir(key_dir, 0o700)
+  key_path = File.join(key_dir, "authorized_keys")
   File.write(key_path, "#{identity.public_key}\n", perm: 0o600)
   listener = TCPServer.new("127.0.0.1", 0)
   socket = TCPSocket.new("127.0.0.1", listener.local_address.port)
@@ -74,6 +79,7 @@ private def session_answer(shell : String?, setup : Bytes, uid : LibC::UidT = Li
     server_socket.close rescue nil
     listener.close rescue nil
     File.delete(key_path) rescue nil
+    Dir.delete(key_dir) rescue nil
   end
 end
 

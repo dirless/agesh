@@ -30,11 +30,19 @@ ensure
 end
 
 private def keys_file(content : String, &)
-  file = File.tempfile("agesh-refusal-spec", &.puts(content))
+  # The key file lives in its own private directory, standing in for
+  # ~/.age: directly in /tmp it would make /tmp the .age directory, which
+  # the sticky exemption no longer covers.
+  dir = File.tempname("agesh-refusal-spec")
+  Dir.mkdir(dir, 0o700)
+  path = File.join(dir, "authorized_keys")
+  File.write(path, "#{content}\n")
+  File.chmod(path, 0o600)
   begin
-    yield file.path
+    yield path
   ensure
-    File.delete(file.path) rescue nil
+    File.delete(path) rescue nil
+    Dir.delete(dir) rescue nil
   end
 end
 

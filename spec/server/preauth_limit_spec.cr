@@ -71,9 +71,15 @@ end
 private def with_login_server(config : AgeSh::Server::Config, &)
   host_key = preauth_host_key
   identity = spec_identity
-  file = File.tempfile("agesh-preauth-keys") { |io| io.puts identity.public_key }
-  File.chmod(file.path, 0o600)
-  key_paths = Proc(String, {String, LibC::UidT}?).new { |_name| {file.path, LibC.getuid} }
+  # The key file lives in its own private directory, standing in for
+  # ~/.age: directly in /tmp it would make /tmp the .age directory, which
+  # the sticky exemption no longer covers.
+  dir = File.tempname("agesh-preauth-keys")
+  Dir.mkdir(dir, 0o700)
+  path = File.join(dir, "authorized_keys")
+  File.write(path, "#{identity.public_key}\n")
+  File.chmod(path, 0o600)
+  key_paths = Proc(String, {String, LibC::UidT}?).new { |_name| {path, LibC.getuid} }
   begin
     with_server(config, host_key, key_paths) do |connect|
       login = -> do
@@ -84,7 +90,8 @@ private def with_login_server(config : AgeSh::Server::Config, &)
       yield connect, login
     end
   ensure
-    file.delete
+    File.delete(path)
+    Dir.delete(dir)
   end
 end
 
