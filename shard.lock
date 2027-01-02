@@ -6,7 +6,7 @@ shards:
 
   ameba:
     git: https://github.com/crystal-ameba/ameba.git
-    version: 1.7.0+git.commit.9a19f5f98abdf792a5a0ef6ca5c5d89459740e2f
+    version: 1.7.1+git.commit.a0eb6df4bab9f7056c7d154bdec0be00694d9c28
 
   beryl:
     git: https://github.com/amberframework/beryl.git
