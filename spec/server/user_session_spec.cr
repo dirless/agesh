@@ -1,5 +1,11 @@
 require "../support/minitest_helper"
 
+# Crystal's stdlib does not declare getgroups; the root-session spec reads the
+# supplementary groups back with it.
+lib LibC
+  fun getgroups(size : Int, list : GidT*) : Int
+end
+
 # Runs `drop_privileges` in a forked child, the way a session child does, and
 # returns its exit code. The refusal goes to the child's stderr, which is
 # pointed at /dev/null so the suite output stays readable.
@@ -66,9 +72,54 @@ describe AgeSh::UserSession do
       assert_equal 1, drop_privileges_exit_code(info)
     end
 
-    it "keeps going when the server already runs as the target user" do
+    it "keeps going when an unprivileged server already runs as the target user" do
+      skip "the server is root" if LibC.geteuid == 0
+
       info = AgeSh::UserInfo.new(ENV["USER"]? || "root", LibC.getuid, LibC.getgid, "/", "/bin/sh")
       assert_equal 0, drop_privileges_exit_code(info)
+    end
+
+    it "installs the resolved groups when root logs in as root" do
+      skip "the server is not root" unless LibC.geteuid == 0
+
+      # A gid no group file need name: setgroups(2) takes any gid, and the
+      # resolved list must replace it even though the ids already match.
+      root_gid = LibC::GidT.new!(0)
+      daemon_gid = LibC::GidT.new!(424_242)
+      info = AgeSh::UserInfo.new("root", LibC::UidT.new!(0), root_gid, "/root", "/bin/sh")
+      groups = AgeSh::UserSession::GroupList.new([root_gid])
+
+      # The suite process keeps its own supplementary groups, so a forked
+      # "daemon" installs them first and forks the session child from there.
+      # Both children make LibC-only calls, the way a session child does.
+      pid = LibC.fork
+      raise "fork failed: #{Errno.value}" if pid < 0
+
+      if pid == 0
+        daemon_groups = uninitialized LibC::GidT[1]
+        daemon_groups[0] = daemon_gid
+        if LibC.setgroups(1, daemon_groups.to_unsafe) < 0
+          LibC._exit(2)
+        end
+
+        child = LibC.fork
+        if child == 0
+          AgeSh::UserSession.drop_privileges(info, groups)
+          buffer = uninitialized LibC::GidT[16]
+          count = LibC.getgroups(buffer.size, buffer)
+          LibC._exit(count == 1 && buffer[0] == root_gid ? 0 : 1)
+        elsif child > 0
+          status = uninitialized LibC::Int
+          LibC.waitpid(child, pointerof(status), 0)
+          # WIFEXITED and WEXITSTATUS, without a Crystal runtime call in the
+          # forked daemon.
+          LibC._exit((status & 0x7f) == 0 ? (status >> 8) & 0xff : 1)
+        else
+          LibC._exit(4)
+        end
+      end
+
+      assert_equal 0, AgeSh::UserSession.exit_code(AgeSh::UserSession.wait(pid))
     end
   end
 
