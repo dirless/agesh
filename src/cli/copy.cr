@@ -28,6 +28,13 @@ module AgeSh
     # what a hostile peer could otherwise have printed, as `Logger.io` does.
     class_property error_io : IO = STDERR
 
+    # Test seam: a connection setup that fails after the handshake hands the
+    # transport it was building here, once its keys are wiped, so a spec can
+    # verify the keys are gone. Production leaves it nil and the transport is
+    # wiped whether or not it is set; a spec points it at a capture, the way
+    # `Logger.io` and `error_io` are redirected for specs.
+    class_property failed_setup_transport : (Transport::Session? -> Nil)? = nil
+
     # Peer text in a printed line is clipped at this many characters, so a
     # hostile name cannot make age-cp print an unbounded line. It is generous
     # enough that an honest diagnostic — one quoting a path of the full length
@@ -212,6 +219,7 @@ module AgeSh
           # A host key that changed aborts here, before any credentials are sent.
           known_hosts = Client::KnownHosts.new(Client::KnownHosts.default_path)
           session, transcript = Client::Connect.establish(socket, host, port, known_hosts, strict: strict)
+          transport = session
 
           # Phase 2: Authenticate. Authentication wipes the identity's private
           # key once the challenge has been opened.
@@ -229,6 +237,7 @@ module AgeSh
         # transport behind: zeroize its keys before the caller gives up on it.
         transport.try(&.wipe) rescue nil
         socket.close rescue nil
+        failed_setup_transport.try(&.call(transport))
         raise ex
       end
     end
