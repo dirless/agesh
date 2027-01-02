@@ -8,7 +8,8 @@
 #   agesh-server -c /etc/agesh/agesh-server.toml --check-config
 #
 # Every key below is shown commented out at its default; uncomment a line to
-# change it. An option given on the command line overrides the file's value for
+# change it (the name lists show example names; leaving one out restricts
+# nothing). An option given on the command line overrides the file's value for
 # the same setting. A list option (--allow-users and the like) replaces the
 # file's list, it does not add to it. --ipv6, --no-root-login and
 # --no-locked-logins can only turn a setting on: a file that sets ipv6 = true,
@@ -38,13 +39,15 @@
 #host_key = "~/.age/host_key"
 
 # Exact user and group names, as in sshd's AllowUsers, AllowGroups, DenyUsers
-# and DenyGroups. When an allow list is not empty the account must match one of
-# them; deny lists win over allow lists. A group matches an account's primary or
-# any supplementary group. Empty lists restrict nothing.
-#allow_users = []
-#allow_groups = []
-#deny_users = []
-#deny_groups = []
+# and DenyGroups. When an allow list is set the account must match one of its
+# names; deny lists win over allow lists. A group matches an account's primary
+# or any supplementary group. A list must hold at least one name: an empty
+# allow list would silently allow everyone and is refused, so leave a list out
+# to restrict nothing. The names below are examples, not defaults.
+#allow_users = ["alice"]
+#allow_groups = ["staff"]
+#deny_users = ["mallory"]
+#deny_groups = ["nogroup"]
 
 # false refuses uid 0, the same as --no-root-login.
 #root_login = true
