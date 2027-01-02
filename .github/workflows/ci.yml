@@ -79,6 +79,11 @@ jobs:
           ./gitleaks version
       - name: Scan the git history for secrets
         run: ./gitleaks detect --source . --config .gitleaks.toml --exit-code 1
+      # Issue #174: gitleaks ORs multi-criteria allowlists, so a `paths` entry
+      # next to `commits` would hide any new secret at .age/identity. Prove the
+      # commit-scoped allowlist cannot: a fresh secret at that path must fail.
+      - name: Allowlist negative test (issue #174)
+        run: ./scripts/check-secret-scan.sh ./gitleaks
 
   spec:
     name: spec (latest)
@@ -103,7 +108,7 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y just lintian shellcheck
-      - run: shellcheck packaging/deb/*.sh packaging/deb/postinst packaging/deb/prerm packaging/deb/postrm
+      - run: shellcheck packaging/deb/*.sh packaging/deb/postinst packaging/deb/prerm packaging/deb/postrm scripts/check-secret-scan.sh
       - run: just build-static-with-docker
       - run: packaging/deb/build.sh amd64 bin .
       - run: lintian --fail-on error,warning agesh_*.deb
