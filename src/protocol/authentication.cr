@@ -31,7 +31,9 @@ module AgeSh
     end
 
     # Client-side authentication. Proves possession of the identity's secret
-    # key. `transcript` is H2. Raises Error on auth failure.
+    # key. `transcript` is H2. The identity's expanded private key is wiped
+    # once the challenge has been opened, whatever the outcome. Raises Error
+    # on auth failure.
     def self.client(
       transport : Transport::Session,
       io : IO,
@@ -58,8 +60,15 @@ module AgeSh
       end
 
       enc, sealed = Messages.read_auth_challenge(challenge_data)
-      plaintext, proof_key, shared_secret = Crypto::KemWrap.open(
-        enc, sealed, identity.private_key, identity.public_bytes, Crypto::KemWrap::AUTH)
+      # The expanded private key has served its purpose once the challenge has
+      # been opened: zeroize it so a core dump of the session does not carry
+      # the long-term secret. Idempotent, so a caller that wipes too is safe.
+      begin
+        plaintext, proof_key, shared_secret = Crypto::KemWrap.open(
+          enc, sealed, identity.private_key, identity.public_bytes, Crypto::KemWrap::AUTH)
+      ensure
+        identity.wipe
+      end
       # Authentication does not use the shared secret.
       Age::Secure.zeroize(shared_secret)
       begin

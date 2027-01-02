@@ -79,6 +79,15 @@ module AgeSh
         @fingerprint = Crypto::PQKey.fingerprint(@public_bytes)
       end
 
+      # Overwrites the expanded private key. Call this once authentication has
+      # been proven: the expanded key is kept for the session's lifetime
+      # otherwise, and it is the long-term secret an attacker with a core dump
+      # would want. Idempotent; a wiped key raises on decapsulation instead of
+      # deriving from zeroed material.
+      def wipe : Nil
+        @private_key.wipe
+      end
+
       # The text of an identity file, in `age-keygen`'s layout: a creation time
       # and the public key as comments, then the secret key line.
       def self.file_contents(secret : String, public_key : String, created : Time = Time.utc) : String
@@ -208,12 +217,16 @@ module AgeSh
       end
 
       # Bounded by the bytes read, so a file growing under us is refused too.
+      # The buffer holds the raw secret key line, so it is zeroized before it
+      # is returned, not left for the garbage collector to move around.
       private def self.read_capped(io : IO, path : String) : String
         buffer = IO::Memory.new
         if IO.copy(io, buffer, MAX_FILE_BYTES + 1) > MAX_FILE_BYTES
           raise Error.new("identity file #{path} is larger than #{MAX_FILE_BYTES} bytes")
         end
-        buffer.to_s
+        contents = buffer.to_s
+        Age::Secure.zeroize(buffer.to_slice)
+        contents
       end
 
       # Creates a key directory 0700 when it is missing, and refuses one another

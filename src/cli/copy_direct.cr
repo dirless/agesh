@@ -337,10 +337,12 @@ module AgeSh
 
     # Runs one direct copy and returns the status to exit with.
     # `identity` is the key to use; when it is not given, the identity file
-    # named by the options is read.
+    # named by the options is read. An identity read here is wiped when the
+    # copy ends; one handed in is the caller's to wipe.
     def self.run_direct_copy(options : DirectOptions, plan : DirectPlan,
                              identity : Client::Identity? = nil) : Int32
       argv = remote_argv(options, plan)
+      own_identity = identity.nil?
       identity ||= Client::Identity.load_or_exit(File.expand_path(options.identity))
       socket, transport = open_tunnel(plan.host, plan.port, plan.username, identity, options.strict?, argv)
       copy_over(transport, socket, options, plan, argv.first)
@@ -353,6 +355,8 @@ module AgeSh
     rescue ex : Socket::Error
       report_error(ex.message || "")
       1
+    ensure
+      identity.try(&.wipe) if own_identity
     end
 
     # The core's side of the copy over an open session. The socket is closed
@@ -404,6 +408,9 @@ module AgeSh
         rekey.wipe
         socket.close rescue nil
         reader.wipe
+        # The transport keys live only for the transfer; zeroize them so a
+        # core dump cannot carry them.
+        transport.wipe
       end
     end
 

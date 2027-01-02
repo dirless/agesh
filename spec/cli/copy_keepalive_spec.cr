@@ -11,7 +11,7 @@ describe "age-cp copy keepalive" do
     with_copy_server do |port, client|
       user = copy_spec_username
       socket, _transport = AgeSh::CopyCLI.open_tunnel(
-        "127.0.0.1", port, user, client.identity, false, ["/bin/true"]
+        "127.0.0.1", port, user, client.next, false, ["/bin/true"]
       )
       begin
         assert socket.keepalive?, "SO_KEEPALIVE is not enabled on the copy socket"

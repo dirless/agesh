@@ -324,7 +324,9 @@ describe "handshake and authentication hostile input" do
     valid_challenge = AgeSh::Messages.write_auth_challenge(enc, sealed)
     (FUZZ_ITERATIONS // 5).times do
       fuzz_auth_server(rng, identity)
-      fuzz_auth_client(rng, identity, valid_challenge)
+      # Authentication.client wipes the identity's private key, so every
+      # iteration drives it with a fresh one.
+      fuzz_auth_client(rng, spec_identity, valid_challenge)
     end
   end
 end

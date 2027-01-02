@@ -69,12 +69,12 @@ describe "age-cp and the stock rsync" do
         options = copy_spec_options(user, port, ["-a", "--rsync-path=rsync"])
 
         push = AgeSh::CopyCLI::DirectPlan.new(true, "127.0.0.1", port, user, "#{src}/", remote)
-        assert_equal 0, AgeSh::CopyCLI.run_direct_copy(options, push, client.identity)
+        assert_equal 0, AgeSh::CopyCLI.run_direct_copy(options, push, client.next)
         assert_equal copy_spec_snapshot(src), copy_spec_snapshot(remote)
 
         Dir.mkdir_p(back)
         pull = AgeSh::CopyCLI::DirectPlan.new(false, "127.0.0.1", port, user, back, "#{remote}/")
-        assert_equal 0, AgeSh::CopyCLI.run_direct_copy(options, pull, client.identity)
+        assert_equal 0, AgeSh::CopyCLI.run_direct_copy(options, pull, client.next)
         assert_equal copy_spec_snapshot(src), copy_spec_snapshot(back)
       ensure
         FileUtils.rm_rf(src) rescue nil

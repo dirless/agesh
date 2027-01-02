@@ -181,6 +181,24 @@ private def with_spec_authorized_keys(public_key : String, & : String ->) : Nil
   end
 end
 
+# An identity file in the spec's private directory, 0600, so a spec can load a
+# fresh identity for every attempt. The identity file holds the secret; its
+# public key is the one the authorized_keys file must list.
+private def with_spec_identity_file(& : String, String ->) : Nil
+  dir = File.tempname("agesh-throttle-identity")
+  Dir.mkdir_p(dir, 0o700)
+  path = File.join(dir, "identity")
+  secret, public = AgeSh::Crypto::PQKey.generate
+  File.write(path, AgeSh::Client::Identity.file_contents(secret, public))
+  File.chmod(path, 0o600)
+  begin
+    yield path, public
+  ensure
+    File.delete(path) rescue nil
+    Dir.delete(dir) rescue nil
+  end
+end
+
 # A server in this process that serves each accepted connection with a
 # `Connection` over `error_log`, which throttles the session and auth attempt
 # lines alike. No session is ever started by these attempts, so the server
@@ -218,18 +236,23 @@ end
 # session setup. The server answers with a ready, accepted or refused, and
 # closes the connection only after its log line is written, so draining to EOF
 # makes the attempt end after the line is in.
+#
+# `identity_path` names an identity file loaded fresh for every attempt:
+# Authentication.client wipes the private key of the identity it proves with,
+# and a wiped key cannot answer a second challenge.
 private def setup_attempt(
   port : Int32,
   host_key : AgeSh::Server::HostKey::Key,
-  identity : AgeSh::Client::Identity,
   username : String,
   payload : Bytes,
+  identity_path : String,
 ) : Bool
   socket = TCPSocket.new("127.0.0.1", port)
   socket.read_timeout = 5.seconds
   begin
     result = AgeSh::Handshake.client(socket, host_key.public_bytes)
-    AgeSh::Authentication.client(result.transport, socket, result.transcript, username, identity)
+    attempt_identity = AgeSh::Client::Identity.load(identity_path)
+    AgeSh::Authentication.client(result.transport, socket, result.transcript, username, attempt_identity)
     AgeSh::Framer.write_frame(socket, result.transport.send_frame(AgeSh::Constants::TAG_DATA, payload))
     reader = AgeSh::RecordReader.new(result.transport, socket)
     record = reader.next(Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE))
@@ -257,26 +280,27 @@ describe "refused-session log throttling" do
       access: AgeSh::Server::AccessPolicy.new(deny_users: [username]),
     )
 
-    identity = spec_identity
-    with_spec_authorized_keys(identity.public_key) do |key_path|
-      with_captured_log do |log|
-        with_setup_server(config, error_log, key_path) do |port, host_key|
-          payload = AgeSh::Messages.write_exec_setup(["true"])
-          3.times { refute setup_attempt(port, host_key, identity, username, payload) }
-          wait_for_lines(log, 2)
+    with_spec_identity_file do |identity_path, identity_public|
+      with_spec_authorized_keys(identity_public) do |key_path|
+        with_captured_log do |log|
+          with_setup_server(config, error_log, key_path) do |port, host_key|
+            payload = AgeSh::Messages.write_exec_setup(["true"])
+            3.times { refute setup_attempt(port, host_key, username, payload, identity_path) }
+            wait_for_lines(log, 2)
 
-          lines = log.to_s.lines
-          assert_equal 1, lines.count(&.includes?("Session rejected from"))
-          assert_equal 1, lines.count(&.includes?("Auth attempt from"))
+            lines = log.to_s.lines
+            assert_equal 1, lines.count(&.includes?("Session rejected from"))
+            assert_equal 1, lines.count(&.includes?("Auth attempt from"))
 
-          # The next window logs again, and says how many lines it swallowed.
-          clock.advance(61.seconds)
-          refute setup_attempt(port, host_key, identity, username, payload)
-          wait_for_lines(log, 4)
+            # The next window logs again, and says how many lines it swallowed.
+            clock.advance(61.seconds)
+            refute setup_attempt(port, host_key, username, payload, identity_path)
+            wait_for_lines(log, 4)
 
-          rejected = log.to_s.lines.select(&.includes?("Session rejected from"))
-          assert_equal 2, rejected.size
-          assert rejected.last.includes?("2 similar suppressed")
+            rejected = log.to_s.lines.select(&.includes?("Session rejected from"))
+            assert_equal 2, rejected.size
+            assert rejected.last.includes?("2 similar suppressed")
+          end
         end
       end
     end
@@ -288,25 +312,26 @@ describe "refused-session log throttling" do
     username = throttle_spec_username
     config = AgeSh::Server::Config.new(nologin_path: "/nonexistent/agesh-throttle-nologin")
 
-    identity = spec_identity
-    with_spec_authorized_keys(identity.public_key) do |key_path|
-      with_captured_log do |log|
-        with_setup_server(config, error_log, key_path) do |port, host_key|
-          # One byte of an exec setup type and nothing else: the parse fails.
-          malformed = Bytes[AgeSh::Constants::MSG_EXEC_SETUP]
-          3.times { refute setup_attempt(port, host_key, identity, username, malformed) }
-          wait_for_lines(log, 2)
+    with_spec_identity_file do |identity_path, identity_public|
+      with_spec_authorized_keys(identity_public) do |key_path|
+        with_captured_log do |log|
+          with_setup_server(config, error_log, key_path) do |port, host_key|
+            # One byte of an exec setup type and nothing else: the parse fails.
+            malformed = Bytes[AgeSh::Constants::MSG_EXEC_SETUP]
+            3.times { refute setup_attempt(port, host_key, username, malformed, identity_path) }
+            wait_for_lines(log, 2)
 
-          lines = log.to_s.lines
-          assert_equal 1, lines.count(&.includes?("Exec rejected: malformed setup"))
+            lines = log.to_s.lines
+            assert_equal 1, lines.count(&.includes?("Exec rejected: malformed setup"))
 
-          clock.advance(61.seconds)
-          refute setup_attempt(port, host_key, identity, username, malformed)
-          wait_for_lines(log, 4)
+            clock.advance(61.seconds)
+            refute setup_attempt(port, host_key, username, malformed, identity_path)
+            wait_for_lines(log, 4)
 
-          rejected = log.to_s.lines.select(&.includes?("Exec rejected: malformed setup"))
-          assert_equal 2, rejected.size
-          assert rejected.last.includes?("2 similar suppressed")
+            rejected = log.to_s.lines.select(&.includes?("Exec rejected: malformed setup"))
+            assert_equal 2, rejected.size
+            assert rejected.last.includes?("2 similar suppressed")
+          end
         end
       end
     end
