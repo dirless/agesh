@@ -24,6 +24,9 @@ module AgeSh
       # Real files have a few hundred lines; a larger one is not read.
       MAX_BYTES = 4 * 1024 * 1024
 
+      # Reads attempted when the file keeps changing under a parse.
+      MAX_READ_ATTEMPTS = 3
+
       # What a file looked like when it was parsed.
       private record Stamp, seconds : Int64, nanoseconds : Int64, size : Int64, inode : UInt64
 
@@ -63,10 +66,19 @@ module AgeSh
           stamp = stamp_of(info)
           return state.value if state.stamp == stamp
 
-          text = read
-          fresh = State(T).new(stamp, text ? parse(text) : empty, !text.nil?)
-          @state = fresh
-          fresh.value
+          # A file rewritten between the stat and the read would otherwise be
+          # parsed half-new and half-old. Re-stat after the read and try again
+          # while the file keeps moving; a torn parse is never cached.
+          MAX_READ_ATTEMPTS.times do
+            text = read
+            after = uninitialized LibC::Stat
+            if LibC.stat(@path, pointerof(after)) == 0 && stamp_of(after) == stamp
+              fresh = State(T).new(stamp, text ? parse(text) : empty, !text.nil?)
+              @state = fresh
+              return fresh.value
+            end
+          end
+          state.value
         end
 
         # One consistent look at the cache, for callers that need the value

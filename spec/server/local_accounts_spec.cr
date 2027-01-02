@@ -10,6 +10,14 @@ private def with_file(text : String?, &)
   end
 end
 
+# Rewrites the file in one step: a temp file beside it, then rename over it,
+# so a concurrent reader sees one whole generation, never a truncated file.
+private def write_atomic(path : String, text : String)
+  tmp = "#{path}.tmp-#{Random.rand(1_000_000_000)}"
+  File.write(tmp, text)
+  File.rename(tmp, path)
+end
+
 PASSWD_TEXT = <<-TEXT
   # a comment
   root:x:0:0:root:/root:/bin/bash
@@ -213,9 +221,9 @@ describe AgeSh::Server::LocalAccounts::Groups do
         end
       end
       100.times do
-        File.write(path, "wheel:x:10:alice\nstaff:x:99:alice\n")
+        write_atomic(path, "wheel:x:10:alice\nstaff:x:99:alice\n")
         Fiber.yield
-        File.write(path, "wheel:x:10:alice\n")
+        write_atomic(path, "wheel:x:10:alice\n")
         Fiber.yield
       end
       4.times { done.receive }
