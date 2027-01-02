@@ -54,6 +54,22 @@ jobs:
             echo "src/ uses a classical X25519 API; agesh is post-quantum only"; exit 1
           fi
 
+  # Issue #97: a test key leaked once and still sits in the published history,
+  # so every new commit and pull request is scanned for secrets. The scan runs
+  # over the commits of the push/PR, not the whole history, so the classical
+  # test key from the first round (which cannot be rotated from the repository
+  # and which the server refuses) does not fail the job.
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   spec:
     runs-on: ubuntu-latest
     steps:

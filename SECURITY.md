@@ -28,6 +28,16 @@ Reports of these kinds are especially welcome:
 Fixes are made on the latest release only. Please update before reporting, and
 say which version you tested.
 
+## Known historical exposure
+
+A classical test key (`AGE-SECRET-KEY-1...`) was committed to `.age/identity`
+during the first round of testing and is still reachable in the published git
+history (commit `472c088`). Rewriting published history would break every
+existing clone, so it is left in place. It cannot authenticate to agesh: the
+protocol is post-quantum only and classical keys are refused. The CI
+`secret-scan` job (gitleaks, `.github/workflows/ci.yml`) scans every new
+commit and pull request so a leaked secret is caught before it lands again.
+
 ## Threat model
 
 agesh protects against an attacker who can observe and modify the network. It
