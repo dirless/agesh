@@ -130,7 +130,9 @@ connection, because the exchange is authenticated only by the current keys.
 - Each end sends one 128-byte bucket record every 20 ms while its window is open,
   carrying data or chaff (inner tag `0x05`). The client's window runs from input
   until a random 1 to 2 s after the last keystroke. The server's runs from any
-  client record until 250 ms after the last. An idle session sends nothing.
+  client record until 250 ms after the last. An idle session sends nothing
+  at the application layer; the only traffic a silent connection still sees
+  is the TCP keepalive probes each end's kernel sends (see SECURITY.md).
 - For input and output that fit the smallest bucket (124 bytes), an observer
   cannot read keystroke timing or tell an echo from a password prompt.
 
@@ -179,7 +181,10 @@ to 0600 through that descriptor after a warning on stderr.
 One public key per line; `#` comments are allowed and either bech32 case
 matches. The server refuses the file, with a logged reason, if:
 
-- the file, `~/.age` or the home directory is writable by another user;
+- the file, `~/.age` or the home directory is writable by group or other —
+  except that a directory with the sticky bit is allowed, since the sticky
+  bit stops other users replacing the entry already there (the `/tmp`
+  exemption);
 - the file, `~/.age` or the home directory is not owned by the user or root;
 - the home directory, `~/.age` or the file is a symbolic link, or the home
   directory or `~/.age` is not a directory — on Linux the server walks to the
