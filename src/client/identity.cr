@@ -247,28 +247,9 @@ module AgeSh
           SafePath.check_file(info, path, what)
           raise Error.new("#{what} #{path} already exists; use -f to overwrite") unless force
         end
-        write_atomically(path, content, mode)
+        AtomicWrite.write(path, content, mode, TEMP_PREFIX)
       rescue ex : File::Error
         raise Error.new("cannot write #{what} #{path}: #{ex.message}")
-      end
-
-      # The temp file sits in the target's directory so the rename is atomic,
-      # and O_EXCL creation means a link planted at the temp name cannot be
-      # written through either.
-      private def self.write_atomically(path : String, content : String, mode : Int32) : Nil
-        temp = File.tempfile(TEMP_PREFIX, ".tmp", dir: File.dirname(path))
-        temp_path = temp.path
-        raise Error.new("cannot create a temporary file next to #{path}") unless temp_path
-        begin
-          temp.print(content)
-          temp.flush
-          temp.fsync
-          temp.chmod(mode)
-          temp.close
-          File.rename(temp_path, path)
-        ensure
-          File.delete(temp_path) if File.exists?(temp_path)
-        end
       end
     end
   end

@@ -100,7 +100,7 @@ module AgeSh
               "recording #{label} would make known_hosts #{@path} larger than " \
               "#{MAX_FILE_BYTES} bytes; trim it before pinning another host")
           end
-          write_atomically(dir, updated)
+          AtomicWrite.write(@path, updated, FILE_MODE, TEMP_PREFIX)
         end
       rescue ex : File::Error
         raise Error.new("cannot write known_hosts #{@path}: #{ex.message}")
@@ -212,25 +212,6 @@ module AgeSh
         if (mode & UNSAFE_MODE_BITS) != 0
           raise Error.new(
             "#{what} #{path} is group or world writable (mode 0#{mode.to_s(8)}); chmod 600 it before connecting")
-        end
-      end
-
-      # The temp file sits in the target's directory so the rename is atomic, and
-      # O_EXCL creation means a link planted at the temp name cannot be written
-      # through either.
-      private def write_atomically(dir : String, content : String) : Nil
-        temp = File.tempfile(TEMP_PREFIX, ".tmp", dir: dir)
-        temp_path = temp.path
-        raise Error.new("cannot create a temporary file next to #{@path}") unless temp_path
-        begin
-          temp.print(content)
-          temp.flush
-          temp.fsync
-          temp.chmod(FILE_MODE)
-          temp.close
-          File.rename(temp_path, @path)
-        ensure
-          File.delete(temp_path) if File.exists?(temp_path)
         end
       end
 
