@@ -47,6 +47,13 @@ does not protect against one who already controls the client or server host,
 the user's shell, or `~/.age/authorized_keys`. See [PROTOCOL.md](PROTOCOL.md)
 for the design and its known limitations.
 
+The server assumes `/etc/passwd` and `/etc/group` are on the local filesystem:
+it stats and reads them directly on its own thread rather than through the
+bounded helper threads that carry the name-service lookups (the readers run
+on those helpers too, and nesting them in the same pool could exhaust it). A
+hung `/etc` mount is therefore a host precondition that can stall connections,
+not something a peer can trigger remotely.
+
 A connection that is partitioned silently — a NAT timeout, a pulled cable, a
 black-holed route — delivers no FIN or RST, so both ends run TCP keepalive.
 The server gives up on a client that went quiet after about two minutes of
