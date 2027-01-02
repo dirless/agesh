@@ -91,16 +91,16 @@ module AgeSh
         LibC.close(stdout_fds[0]) # close read end of stdout pipe
         LibC.close(stderr_fds[0]) # close read end of stderr pipe
 
-        LibC.dup2(stdin_fds[0], 0)
-        LibC.dup2(stdout_fds[1], 1)
-        LibC.dup2(stderr_fds[1], 2)
+        UserSession.dup_or_die(stdin_fds[0], 0)
+        UserSession.dup_or_die(stdout_fds[1], 1)
+        UserSession.dup_or_die(stderr_fds[1], 2)
 
         ChildFds.close_inherited(max_fd)
 
         UserSession.drop_privileges(user_info, groups)
         UserSession.die_with_parent(parent_pid)
         # See `UserSession.spawn_with_master`.
-        Dumpable.disable
+        LibC._exit(1) unless Dumpable.disable
         UserSession.apply_rlimits
         # The umask is inherited verbatim from the server, which may be loose:
         # set the same one a shell session gets.
