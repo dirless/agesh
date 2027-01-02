@@ -82,6 +82,46 @@ describe AgeSh::AuthorizedKeys do
     refute AgeSh::AuthorizedKeys.authorized?(path, age_recipient(0_u8), spec_uid)
   end
 
+  it "refuses a relative key path instead of resolving it against the working directory" do
+    # A passwd home of "." or "work" joins to a relative key path, which the
+    # walk would resolve from the server's cwd: a server started from /root
+    # would read /root/.age/authorized_keys for that account.
+    key = age_recipient(0_u8)
+    parent = File.join(Dir.tempdir, "agesh-relative-home-#{Random.rand(1_000_000)}")
+    home = File.join(parent, "work")
+    dir = File.join(home, ".age")
+    path = File.join(dir, "authorized_keys")
+    Dir.mkdir(parent, 0o700)
+    Dir.mkdir(home, 0o700)
+    Dir.mkdir(dir, 0o700)
+    File.write(path, "#{key}\n")
+    File.chmod(path, 0o600)
+
+    previous = Dir.current
+    begin
+      Dir.cd(parent) do
+        # The tree would satisfy every check if it were named absolutely;
+        # reached by a relative path it must be refused outright.
+        refute AgeSh::AuthorizedKeys.authorized?("work/.age/authorized_keys", key, spec_uid)
+        assert AgeSh::AuthorizedKeys.insecure_path_reason("work/.age/authorized_keys", spec_uid)
+      end
+      assert_equal previous, Dir.current
+    ensure
+      File.delete(path)
+      Dir.delete(dir)
+      Dir.delete(home)
+      Dir.delete(parent)
+    end
+  end
+
+  it "refuses a relative path that names nothing as readily as one that does" do
+    # The refusal is the path's own, not a consequence of what it names: an
+    # absent relative path is refused with a reason too, not treated as a
+    # home that is simply not there.
+    refute AgeSh::AuthorizedKeys.authorized?("work/.age/authorized_keys", age_recipient(0_u8), spec_uid)
+    assert AgeSh::AuthorizedKeys.insecure_path_reason("work/.age/authorized_keys", spec_uid)
+  end
+
   it "returns false instead of raising on a malformed key line" do
     contents = "not-a-key\nage1zzzz\nage1\nage1pq1zzzz\n#\n"
     with_authorized_keys(contents) do |path|

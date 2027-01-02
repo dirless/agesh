@@ -63,10 +63,13 @@ module AgeSh
       end
 
       # The authorized_keys file and owning uid of `account`, or nil for an
-      # account with no home directory.
+      # account with no home directory. A relative home is refused like a
+      # missing one: the key path joined onto it would resolve against the
+      # server's working directory, not the account's.
       private def key_file(account : UserInfo?) : {String, LibC::UidT}?
         home = account.try(&.home)
         return unless account && home
+        return unless home.starts_with?('/')
         {File.join(home, Constants::AUTHORIZED_KEYS_DIR, Constants::AUTHORIZED_KEYS_FILE), account.uid}
       end
 
