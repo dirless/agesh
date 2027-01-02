@@ -169,14 +169,19 @@ module AgeSh
       Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, challenge_msg))
 
       # Read response
-      encrypted_response = Framer.read_message(io, Messages::MAX_AUTH_RESPONSE_FRAME)
-      _, response_data = transport.recv_record(encrypted_response)
-      response = Messages.read_auth_response(response_data)
+      verified = begin
+        encrypted_response = Framer.read_message(io, Messages::MAX_AUTH_RESPONSE_FRAME)
+        _, response_data = transport.recv_record(encrypted_response)
+        response = Messages.read_auth_response(response_data)
 
-      # Verify the proof is the MAC over this challenge and H2
-      expected = Crypto::Transcript.auth_proof(proof_key, challenge, transcript)
-      verified = Age::ConstantTime.eq(response, expected)
-      Age::Secure.zeroize(proof_key, challenge, plaintext, expected)
+        # Verify the proof is the MAC over this challenge and H2
+        expected = Crypto::Transcript.auth_proof(proof_key, challenge, transcript)
+        matched = Age::ConstantTime.eq(response, expected)
+        Age::Secure.zeroize(expected)
+        matched
+      ensure
+        Age::Secure.zeroize(proof_key, challenge, plaintext)
+      end
       unless verified
         send_auth_result(transport, io, false, "Authentication failed")
         raise Error.new("Challenge verification failed for #{Sanitize.text(username)}")

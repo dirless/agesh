@@ -182,10 +182,10 @@ module AgeSh
         ensure
           key.wipe
         end
-        send_secret = secret.dup
         begin
           binding = Rekey.binding(ek, payload)
           @transport.recv.rekey(secret, binding)
+          send_secret = secret.dup
         ensure
           Age::Secure.zeroize(secret)
         end
