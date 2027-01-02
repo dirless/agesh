@@ -72,6 +72,33 @@ describe AgeSh::UserSession do
     end
   end
 
+  describe ".dup_or_die" do
+    it "ends the child when dup2 fails" do
+      pid = LibC.fork
+      raise "fork failed: #{Errno.value}" if pid < 0
+
+      if pid == 0
+        AgeSh::UserSession.dup_or_die(-1, 2)
+        LibC._exit(0)
+      end
+
+      assert_equal 1, AgeSh::UserSession.exit_code(AgeSh::UserSession.wait(pid))
+    end
+
+    it "keeps going when dup2 succeeds" do
+      pid = LibC.fork
+      raise "fork failed: #{Errno.value}" if pid < 0
+
+      if pid == 0
+        fd = LibC.open("/dev/null".to_unsafe, LibC::O_WRONLY)
+        AgeSh::UserSession.dup_or_die(fd, 2)
+        LibC._exit(fd >= 0 ? 0 : 1)
+      end
+
+      assert_equal 0, AgeSh::UserSession.exit_code(AgeSh::UserSession.wait(pid))
+    end
+  end
+
   describe ".apply_rlimits" do
     it "caps the address space, CPU time and process count of the session" do
       # The limits only show up inside the process that set them, so a child

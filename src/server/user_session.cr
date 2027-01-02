@@ -122,9 +122,9 @@ module AgeSh
         # `ws` was built and clamped in the parent, so this is a plain ioctl.
         LibC.ioctl(slave_fd, LibC::TIOCSWINSZ, pointerof(ws).as(Void*))
 
-        LibC.dup2(slave_fd, 0)
-        LibC.dup2(slave_fd, 1)
-        LibC.dup2(slave_fd, 2)
+        dup_or_die(slave_fd, 0)
+        dup_or_die(slave_fd, 1)
+        dup_or_die(slave_fd, 2)
         ChildFds.close_inherited(max_fd)
 
         drop_privileges(user_info, groups)
@@ -132,7 +132,7 @@ module AgeSh
         # The change of uid set the dumpable flag to fs.suid_dumpable. Where that
         # is 1, the user could ptrace this process before the execve and read the
         # server's keys out of it. execve gives the shell a normal flag again.
-        Dumpable.disable
+        LibC._exit(1) unless Dumpable.disable
         apply_rlimits
 
         # A home directory the user cannot enter is fatal: the shell would
@@ -213,6 +213,13 @@ module AgeSh
         LibC.prctl(LibC::PR_SET_PDEATHSIG, 9_u64)
         LibC._exit(1) if LibC.getppid != parent_pid
       {% end %}
+    end
+
+    # Duplicates `fd` onto `target` in a forked child, or ends the child: a
+    # failed dup2 would leave the session running on the wrong descriptors.
+    # Raw LibC only.
+    def self.dup_or_die(fd : LibC::Int, target : LibC::Int) : Nil
+      LibC._exit(1) if LibC.dup2(fd, target) < 0
     end
 
     # The user's home directory, without which no session may start: an empty
