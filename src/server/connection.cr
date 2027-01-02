@@ -197,12 +197,18 @@ module AgeSh
         cols16 = PTY.clamp_dimension(cols)
 
         master_fd = -1
+        group : ProcessGroup? = nil
         begin
           master_fd, slave_path = PTY.allocate
           child_pid = UserSession.spawn_with_master(
             master_fd, slave_path, user_info, term_type, rows16.to_u32, cols16.to_u32, env
           )
+          # Straight after the fork, before anything yields: the pidfd pins the
+          # child's process group even if the runtime reaps the child first, so
+          # the abort path below can signal the group through it.
+          group = ProcessGroup.new(child_pid)
         rescue ex
+          group.try(&.close)
           LibC.close(master_fd) if master_fd >= 0
           ready = Messages.write_session_ready(false, "Failed to start shell")
           channel.send_frame(Constants::TAG_DATA, ready) rescue nil
@@ -220,10 +226,18 @@ module AgeSh
           # The client is already gone. Nobody will ever read this PTY, so the
           # shell has to be killed and the master released here: proxy/2 has not
           # started yet and its ensure is the only other place that does it.
+          # The group is terminated before the master is released: closing the
+          # master first can kill the shell through the PTY teardown before it
+          # has finished starting, and the pidfd handle is what reaches the
+          # whole group, leader and background processes alike.
+          ExecTeardown.terminate_child(child_pid, TEARDOWN_GRACE, group)
           LibC.close(master_fd) rescue nil
-          ExecTeardown.terminate_child(child_pid, TEARDOWN_GRACE)
           log_session_line("session-aborted", "Session aborted before it started: user=#{Sanitize.text(username)} pid=#{child_pid}")
           return
+        ensure
+          # The proxy path waits for the shell without a group handle, so the
+          # pidfd is only ever held across the abort path above.
+          group.try(&.close)
         end
 
         log_session_line("session-started", "Session started: user=#{Sanitize.text(username)} pid=#{child_pid} term=#{Sanitize.text(term_type)} #{rows16}x#{cols16}")
