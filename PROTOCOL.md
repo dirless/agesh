@@ -355,7 +355,10 @@ When slots are full, a new connection evicts the oldest unauthenticated
 connection of the heaviest source, so one silent peer alone cannot lock
 out logins. Authenticated connections are never evicted, and an eviction
 penalizes its victim only with the base penalty, never an escalated one,
-so arranged evictions cannot walk a source to the cap. That is not the
+so arranged evictions cannot walk a source to the cap. An eviction of a
+connection younger than the 2 s grace forgives the victim, but the
+newcomer's source pays the same base penalty, so keeping the pool full of
+young slots does not make churn free. That is not the
 same as being lockout-proof, deliberately: about 31 sources — the 32
 unauthenticated slots less the victim's — can churn in cycles of 5 s, or
 30 s after a timeout, and deny a chosen victim whose login takes longer
@@ -373,11 +376,13 @@ be shorter than an earlier one — a 30 s timeout followed by 10 s — and an
 offence is forgotten after 10 quiet minutes. An eviction counts only if the
 connection was open for 2 s or more, and its penalty is the base one: it
 neither doubles nor raises the doubling streak, so arranged evictions cannot
-walk a source to the cap. Loopback is exempt unless the server sets
-`penalize_loopback`. The table holds 65536 sources; when full, expired entries
-are swept and a new offence is not recorded rather than dropping an active
-penalty of another source, so a flood of new sources cannot mass-forgive the
-penalties held.
+walk a source to the cap. An eviction of a younger connection forgives the
+victim but charges the newcomer's source the base penalty instead, so a
+group that recycles young slots pays per churned connection like any
+other. Loopback is exempt unless the server sets `penalize_loopback`. The
+table holds 65536 sources; when full, expired entries are swept and a new
+offence is not recorded rather than dropping an active penalty of another
+source, so a flood of new sources cannot mass-forgive the penalties held.
 
 ### Sessions
 

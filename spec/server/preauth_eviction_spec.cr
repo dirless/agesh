@@ -210,6 +210,36 @@ describe "pre-authentication eviction" do
     end
   end
 
+  # A group of sources can keep the pool full of connections younger than the
+  # eviction grace, so every eviction is forgiven and no source is ever
+  # penalized: penalty-free pre-auth churn. The newcomer of a forgiven eviction
+  # pays the base penalty instead, so the churn costs something.
+  it "charges the newcomer of a forgiven eviction the base penalty" do
+    clock = EvictionClock.new
+    config = AgeSh::Server::Config.new(
+      max_unauthenticated: 2, max_unauthenticated_per_address: 1, penalize_loopback: true,
+      penalty_auth_failure: 1.hour, penalty_timeout: 1.hour)
+    with_harness(config, clock.proc) do |harness|
+      victim = harness.connect("127.0.0.2")
+      harness.connect("127.0.0.3")
+      newcomer = harness.connect("127.0.0.4") # evicts the young victim
+      assert closed_by_server?(victim)
+      assert held_open?(newcomer)
+      sleep 200.milliseconds
+
+      # The forgiven eviction was not free for the newcomer's source.
+      assert closed_by_server?(harness.connect("127.0.0.4"), 500.milliseconds),
+        "the newcomer of a forgiven eviction was not penalized"
+
+      newcomer.close
+      sleep 300.milliseconds
+
+      # The grace still spares the evicted victim's source.
+      assert held_open?(harness.connect("127.0.0.2")),
+        "the forgiven victim's source was penalized after all"
+    end
+  end
+
   # An attacker with many source identities can arrange evictions of one chosen
   # victim. The eviction penalty must not double per arranged eviction, or the
   # victim walks to the sticky cap and stays locked out.

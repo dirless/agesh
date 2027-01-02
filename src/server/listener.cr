@@ -90,6 +90,7 @@ module AgeSh
         client_addr = client.remote_address
         raw_address = client_addr.address
         address = SourceKey.of(raw_address, @config.source_ipv6_prefix)
+        exempt = !@config.penalize_loopback? && SourceKey.loopback?(raw_address)
 
         if @penalties.penalized?(address)
           refuse(client, client_addr, "penalized", "source #{address} is penalized after failed attempts")
@@ -104,13 +105,13 @@ module AgeSh
         client.tcp_keepalive_interval = KEEPALIVE_INTERVAL
         client.tcp_keepalive_count = KEEPALIVE_COUNT
 
-        return unless preauth = take_slots(client, client_addr, address)
+        return unless preauth = take_slots(client, client_addr, address, exempt)
 
         # The slots are the connection fiber's to release once it exists, and
         # this method's until then.
         begin
           log_connection_line("new-connection", "New connection from #{client_addr}")
-          watch_connection(client, client_addr.to_s, address, preauth, exempt: !@config.penalize_loopback? && SourceKey.loopback?(raw_address))
+          watch_connection(client, client_addr.to_s, address, preauth, exempt: exempt)
         rescue ex
           @preauth.release(preauth)
           @address_limiter.release(address)
@@ -125,7 +126,7 @@ module AgeSh
 
       # Takes the overall, per-address and pre-authentication slots for a client,
       # or refuses it, gives back what it took and returns nil.
-      private def take_slots(client : TCPSocket, client_addr : Socket::IPAddress, address : String) : PreAuthSlot?
+      private def take_slots(client : TCPSocket, client_addr : Socket::IPAddress, address : String, exempt : Bool) : PreAuthSlot?
         # Without a free slot the newcomer may still displace a connection that
         # has not authenticated, and take over its slot.
         full = !@limiter.try_acquire
@@ -153,6 +154,9 @@ module AgeSh
         end
         preauth, victim = admitted
         evict(victim, address) if victim
+        if victim && victim.forgiven? && !exempt
+          penalize(address, nil, escalating: false)
+        end
         preauth
       end
 
