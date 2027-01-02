@@ -37,11 +37,17 @@ module AgeSh
       # Counted in before queueing for the lock: a writer arriving from here on
       # sees the urgent writer waiting and parks instead of competing.
       @urgent.add(1)
-      begin
-        @mutex.synchronize { yield }
-      ensure
-        @urgent.sub(1)
-        @gate.broadcast
+      @mutex.synchronize do
+        begin
+          yield
+        ensure
+          # Cleared and broadcast under the lock: a bulk writer that has read
+          # the counter and is about to park holds the mutex until it does, so
+          # a wake-up from outside the lock could land in the gap and be lost,
+          # stranding that writer until the next urgent write.
+          @urgent.sub(1)
+          @gate.broadcast
+        end
       end
     end
   end
