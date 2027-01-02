@@ -256,6 +256,34 @@ describe AgeSh::Authentication do
     end
   end
 
+  it "raises when the peer disconnects during the response phase" do
+    identity = spec_identity
+    left, right = UNIXSocket.pair
+    client_io = DuplexIO.new(left, left)
+    key = Random::Secure.random_bytes(32)
+    client = AuthFlow.client_transport(key)
+    transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+    done = Channel(Exception?).new(1)
+    spawn do
+      AgeSh::Authentication.server(
+        AuthFlow.server_transport(key), DuplexIO.new(right, right), transcript,
+        AuthFlow.fixed_resolver("/nonexistent"))
+      done.send(nil)
+    rescue ex
+      done.send(ex)
+    end
+    request = AgeSh::Messages.write_auth_request("testuser", identity.public_key)
+    AgeSh::Framer.write_frame(client_io, client.send_frame(AgeSh::Constants::TAG_DATA, request))
+    AgeSh::Framer.read_message(client_io) # the challenge
+    left.close
+    error = done.receive
+    assert_instance_of AgeSh::Error, error
+    assert_match(/Unexpected EOF/, error.try(&.message) || "")
+  ensure
+    left.try(&.close) rescue nil
+    right.try(&.close) rescue nil
+  end
+
   it "refuses an auth result of the wrong size or type with AgeSh::Error" do
     identity = spec_identity
     confirmation = Random::Secure.random_bytes(32)

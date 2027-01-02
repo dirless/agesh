@@ -393,6 +393,26 @@ describe AgeSh::Rekey do
       end
     end
 
+    it "raises without writing a done when the receive switch fails" do
+      client_t, _ = rekey_sessions
+      clock = SpecClock.new
+      sink = RecordingSink.new
+      failures = [] of Exception
+      client = AgeSh::Rekey::Client.new(
+        client_t, sink, ->(ex : Exception) { failures << ex; nil },
+        rekey_policy(interval: 1.minute), clock.proc)
+      clock.advance(2.minutes)
+      assert client.request_if_due
+      secret, ct = AgeSh::Crypto::PQKey.encap(sink.sent[0][1])
+      client_t.recv.wipe
+      assert_raises_message(AgeSh::Error, /wiped/) { client.handle(REPLY, ct) }
+      # The failure came before the done's fiber started: nothing was written
+      # and the failure callback never ran.
+      assert_equal [REQUEST], sink.sent.map { |entry| entry[0] }
+      assert_empty failures
+      Age::Secure.zeroize(secret)
+    end
+
     it "refuses a request or done from the server, and a reply before it asked" do
       client, _, _, _ = client_with
       assert_raises_message(AgeSh::Error, /Unexpected/) { client.handle(REQUEST, Bytes.new(AgeSh::Crypto::PQKey::PUBLIC_KEY_SIZE)) }
