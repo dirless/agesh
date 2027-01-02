@@ -19,7 +19,8 @@ module AgeSh
 
       # Read session ready
       encrypted_ready = Framer.read_message(io)
-      _, ready_data = transport.recv_record(encrypted_ready)
+      tag, ready_data = transport.recv_record(encrypted_ready)
+      tag == Constants::TAG_DATA || raise Error.new("Session setup failed: unexpected record tag #{tag}")
       success, message = Messages.read_session_ready(ready_data)
       success || raise Error.new("Session setup failed: #{Sanitize.text(message)}")
 
@@ -38,7 +39,8 @@ module AgeSh
 
       # Read session ready (may contain error if command check failed)
       encrypted_ready = Framer.read_message(io)
-      _, ready_data = transport.recv_record(encrypted_ready)
+      tag, ready_data = transport.recv_record(encrypted_ready)
+      tag == Constants::TAG_DATA || raise Error.new("Exec setup failed: unexpected record tag #{tag}")
       success, message = Messages.read_session_ready(ready_data)
       success || raise Error.new("Exec setup failed: #{Sanitize.text(message)}")
 

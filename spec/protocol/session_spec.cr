@@ -68,6 +68,12 @@ module SessionSetupFlow
       AgeSh::Framer.write_frame(@server_io, @server.send_frame(AgeSh::Constants::TAG_DATA, ready))
     end
 
+    # Replies with a well-formed session ready record under a wrong tag.
+    def write_ready_wrong_tag(success : Bool, tag : UInt8, message : String = "") : Nil
+      ready = AgeSh::Messages.write_session_ready(success, message)
+      AgeSh::Framer.write_frame(@server_io, @server.send_frame(tag, ready))
+    end
+
     # Ends the client's write half, so a second record would arrive as an EOF.
     def finish_client : Nil
       @left.close_write
@@ -154,6 +160,28 @@ describe AgeSh::Session do
         pair.close
       end
     end
+
+    it "raises on a ready reply with a wrong record tag" do
+      pair = SessionSetupFlow::Pair.new
+      seen = Channel(SessionSetupFlow::Side(Bool)).new(1)
+
+      pair.respond(seen) do
+        AgeSh::Messages.read_session_setup(pair.read_setup)
+        pair.write_ready_wrong_tag(true, AgeSh::Constants::TAG_EXIT_CODE)
+        true
+      end
+
+      begin
+        error = assert_raises_message(AgeSh::Error, /unexpected record tag/) do
+          AgeSh::Session.client_setup(pair.client, pair.client_io, "xterm-256color", 24_u32, 80_u32)
+        end
+        assert_includes error.message.to_s, "Session setup failed"
+        side = SessionSetupFlow.outcome(seen) || flunk "the server responder did not answer"
+        SessionSetupFlow.unwrap(side)
+      ensure
+        pair.close
+      end
+    end
   end
 
   describe ".client_exec_setup" do
@@ -204,6 +232,29 @@ describe AgeSh::Session do
         assert_includes error.message.to_s, "Exec setup failed"
         side = SessionSetupFlow.outcome(seen) || flunk "the server responder did not answer"
         assert_equal argv, SessionSetupFlow.unwrap(side)
+      ensure
+        pair.close
+      end
+    end
+
+    it "raises on a ready reply with a wrong record tag" do
+      pair = SessionSetupFlow::Pair.new
+      argv = ["true"]
+      seen = Channel(SessionSetupFlow::Side(Bool)).new(1)
+
+      pair.respond(seen) do
+        AgeSh::Messages.read_exec_setup(pair.read_setup)
+        pair.write_ready_wrong_tag(true, AgeSh::Constants::TAG_STDERR)
+        true
+      end
+
+      begin
+        error = assert_raises_message(AgeSh::Error, /unexpected record tag/) do
+          AgeSh::Session.client_exec_setup(pair.client, pair.client_io, argv)
+        end
+        assert_includes error.message.to_s, "Exec setup failed"
+        side = SessionSetupFlow.outcome(seen) || flunk "the server responder did not answer"
+        SessionSetupFlow.unwrap(side)
       ensure
         pair.close
       end
