@@ -92,6 +92,15 @@ module AgeSh
       end_session
     end
 
+    # Overwrites the buffers holding keystroke bytes. Call once the session is
+    # over, after `close`: the state lock rules out any further queueing, and
+    # the send lock waits out a write still in progress before the send buffer
+    # is zeroized.
+    def wipe : Nil
+      @state.synchronize { Age::Secure.zeroize(@pending) }
+      @sending.synchronize { Age::Secure.zeroize(@out) }
+    end
+
     # The server calls this for every record it receives (data, resize, chaff).
     def touch : Nil
       @state.synchronize do

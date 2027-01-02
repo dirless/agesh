@@ -406,4 +406,29 @@ describe "Padded records" do
       assert_raises_message(AgeSh::Error, /not a bucket size/) { read_raw(plain) }
     end
   end
+
+  it "zeroizes its ciphertext buffer on wipe" do
+    sender, receiver = transport_pair
+    io = IO::Memory.new
+    AgeSh::Framer.write_frame(io, sender.send_frame(AgeSh::Constants::TAG_DATA, "secret".to_slice))
+    io.rewind
+
+    reader = ReaderView.new(receiver, io)
+    dst = record_dst
+    refute_nil reader.next(dst)
+
+    ciphertext = reader.ciphertext
+    refute ciphertext.all?(&.zero?), "the spec must start from a buffer that holds a record"
+
+    reader.wipe
+
+    assert ciphertext.all?(&.zero?), "ciphertext must not outlive the reader"
+  end
+end
+
+# Reads the reader's ciphertext buffer so the spec can see `wipe` overwrite it.
+private class ReaderView < AgeSh::RecordReader
+  def ciphertext : Bytes
+    @ciphertext
+  end
 end
