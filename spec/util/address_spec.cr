@@ -58,6 +58,22 @@ describe AgeSh::Address do
     assert_nil split.remainder
   end
 
+  it "takes no remainder from a bare IPv6 literal with uppercase hex" do
+    split = AgeSh::Address.split("2001:DB8::1")
+
+    assert_nil split.username
+    assert_equal "2001:DB8::1", split.host
+    assert_nil split.remainder
+  end
+
+  it "recognises a spelled-out bare IPv6 literal in uppercase" do
+    split = AgeSh::Address.split("2001:0DB8:ABCD:EF01:2345:6789:ABCD:EF01")
+
+    assert_nil split.username
+    assert_equal "2001:0DB8:ABCD:EF01:2345:6789:ABCD:EF01", split.host
+    assert_nil split.remainder
+  end
+
   it "unwraps a bracketed IPv6 host" do
     split = AgeSh::Address.split("[::1]")
 
