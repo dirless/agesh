@@ -891,6 +891,9 @@ describe AgeSh::Server::Blocking do
             true, "/nonexistent/agesh-nologin", true, -> { gone.get }, pool)
           assert Time.instant - started < 2.seconds, "the resolution waited instead of cancelling"
           assert_equal AgeSh::Server::AccountPolicy::COMMAND_REFUSAL, refusal
+          # The nologin check and the shell resolution each left a helper
+          # blocked on the gate; release both.
+          gate.open
           gate.open
           assert drained?(pool)
           gate.close

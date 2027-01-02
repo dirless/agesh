@@ -212,6 +212,25 @@ private def locked_shadow_entry : Bytes
   Bytes.new(8) { 0xFF_u8 } + Bytes[1_u8]
 end
 
+# A `Blocking::Pool` stand-in that answers every lookup with a fixed outcome,
+# so the nologin check can be driven without a real stat: present, absent, a
+# stat that failed, or a lookup that never finished.
+private class StubOutcomePool < AgeSh::Server::Blocking::Pool
+  @outcome : AgeSh::Server::Blocking::Outcome
+
+  def initialize(@outcome)
+    super(1, 1.second, 1)
+  end
+
+  def call(key : String, work : LibBlocking::Work, input : Bytes = Bytes.empty,
+           arg : Int64 = 0_i64, arg2 : Int64 = 0_i64,
+           closed : Proc(Bool) = AgeSh::Server::Blocking::NEVER_CLOSED,
+           timeout : Time::Span = 1.second, local : Bool = false,
+           subject : String? = nil) : AgeSh::Server::Blocking::Outcome
+    @outcome
+  end
+end
+
 describe "sessions for an account that may not log in" do
   it "refuses a command for a nologin shell" do
     ready, message = session_answer("/usr/sbin/nologin", exec_setup)
@@ -542,6 +561,34 @@ describe AgeSh::Server::AccountPolicy do
         assert_nil AgeSh::Server::AccountPolicy.refusal(policy_user(0), nologin_path: path)
       end
       assert_nil AgeSh::Server::AccountPolicy.refusal(policy_user(1000), nologin_path: NO_NOLOGIN)
+    end
+  end
+
+  # The nologin stat runs on a helper thread through the blocking pool, so a
+  # hung mount cannot stall the scheduler, and a state the helper cannot read
+  # refuses the session, fail closed as the other policy checks are (issue #171).
+  describe ".refusal reads the nologin file through the blocking pool" do
+    it "refuses a non-root account when the helper reports the file present" do
+      present = AgeSh::Server::Blocking::Outcome.new(
+        AgeSh::Server::Blocking::Result::Done, 0, Bytes[1_u8])
+      assert_equal AgeSh::Server::AccountPolicy::NOLOGIN_REFUSAL,
+        AgeSh::Server::AccountPolicy.refusal(policy_user(1000), nologin_path: "/any/nologin",
+          pool: StubOutcomePool.new(present))
+    end
+
+    it "fails closed and refuses when the helper cannot answer in time" do
+      timed_out = AgeSh::Server::Blocking::Outcome.new(AgeSh::Server::Blocking::Result::TimedOut)
+      assert_equal AgeSh::Server::AccessPolicy::REFUSAL,
+        AgeSh::Server::AccountPolicy.refusal(policy_user(1000), nologin_path: "/any/nologin",
+          pool: StubOutcomePool.new(timed_out))
+    end
+
+    it "fails closed and refuses when the stat fails for a reason other than absence" do
+      denied = AgeSh::Server::Blocking::Outcome.new(
+        AgeSh::Server::Blocking::Result::Done, Errno::EACCES.value)
+      assert_equal AgeSh::Server::AccessPolicy::REFUSAL,
+        AgeSh::Server::AccountPolicy.refusal(policy_user(1000), nologin_path: "/any/nologin",
+          pool: StubOutcomePool.new(denied))
     end
   end
 

@@ -547,6 +547,7 @@ module AgeSh
       GROUP_NAMES = ->work_group_names(LibBlocking::Job*)
       GROUP_ID    = ->work_group_id(LibBlocking::Job*)
       REALPATH    = ->work_realpath(LibBlocking::Job*)
+      EXISTS      = ->work_exists(LibBlocking::Job*)
       {% if flag?(:linux) %}
         SHADOW = ->work_shadow(LibBlocking::Job*)
       {% end %}
@@ -848,6 +849,27 @@ module AgeSh
         end
         set_output(job, resolved.as(UInt8*), c_length(resolved.as(UInt8*)))
         job.value.status = 0
+      end
+
+      # in: a path. out: one byte, 1 when the file is there. status 0 when the
+      # stat settled: the byte says there, no byte means cleanly absent. Any
+      # other status is the errno of a stat that failed, so the caller can tell
+      # a missing file from one it could not read.
+      def self.work_exists(job : Pointer(LibBlocking::Job)) : Nil
+        buffer = uninitialized LibC::Stat
+        if LibC.stat(job.value.in_ptr.as(LibC::Char*), pointerof(buffer)) == 0
+          answer = allocate(1)
+          if answer.null?
+            job.value.status = Errno::ENOMEM.value
+          else
+            answer[0] = 1_u8
+            set_output(job, answer, 1)
+            job.value.status = 0
+          end
+        else
+          error = Errno.value.value
+          job.value.status = error == Errno::ENOENT.value ? 0 : error
+        end
       end
 
       # The length of a NUL-terminated string as an Int32, saturating at
