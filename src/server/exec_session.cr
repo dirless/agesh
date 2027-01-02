@@ -24,10 +24,13 @@ module AgeSh
     # given: one element is one argument, whatever bytes it holds.
     # All Crystal heap allocations happen in the parent before fork.
     # Returns ExecResult with pipe fds and child pid.
+    # `closed` ends the group lookup early and refuses the session before the
+    # fork once the connection is gone.
     def self.spawn_with_pipes(
       argv : Array(String),
       user_info : UserInfo,
       env : Hash(String, String) = {} of String => String,
+      closed : Proc(Bool) = Server::Blocking::NEVER_CLOSED,
     ) : ExecResult
       raise Error.new("Empty command") if argv.empty?
 
@@ -52,7 +55,7 @@ module AgeSh
       home_str = UserSession.required_home(user_info)
       # Supplementary groups are resolved before the fork: the child may only
       # make non-allocating calls.
-      groups = UserSession.root_groups(user_info)
+      groups = UserSession.root_groups(user_info, closed)
       parent_pid = LibC.getpid
       UserSession.check_forking_thread
 
@@ -69,6 +72,15 @@ module AgeSh
         close_pipe(stdin_fds)
         close_pipe(stdout_fds)
         raise Error.new("pipe(stderr) failed: #{Errno.value}")
+      end
+
+      # The lookup is behind: a connection that went away while it ran gets no
+      # child, which would run with nobody on either end of it.
+      if closed.call
+        close_pipe(stdin_fds)
+        close_pipe(stdout_fds)
+        close_pipe(stderr_fds)
+        raise Error.new(UserSession::CONNECTION_CLOSED)
       end
 
       pid = LibC.fork

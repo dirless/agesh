@@ -10,8 +10,9 @@ private class ShellAbortProbe < AgeSh::Server::Connection
     user_info : AgeSh::UserInfo,
     username : String,
     setup_data : Bytes,
+    closed : Proc(Bool),
   ) : Nil
-    handle_shell_session(transport, user_info, username, setup_data)
+    handle_shell_session(transport, user_info, username, setup_data, closed)
   end
 end
 
@@ -102,7 +103,11 @@ describe "a shell session whose client is gone before the session is ready" do
     setup = AgeSh::Messages.write_session_setup("xterm", 24_u32, 80_u32, {} of String => String)
 
     begin
-      probe.shell_session(transport, user_info, username, setup)
+      # This spec drives the abort path that runs after the shell has spawned:
+      # the client is gone by the time the ready record is written, not by the
+      # time the session is forked. So the spawn must proceed, and `closed` is
+      # false at the fork; the dead socket only makes the ready write fail.
+      probe.shell_session(transport, user_info, username, setup, AgeSh::Server::Blocking::NEVER_CLOSED)
 
       pid = read_pid(shell.pid_file)
       background_pid = read_pid(shell.background_pid_file)
