@@ -141,8 +141,10 @@ module AgeSh
         end
 
         # A full pool does not refuse the newcomer: it evicts the oldest
-        # connection of the heaviest source, so silent peers cannot lock out
-        # honest logins. Only a source over its own share is refused.
+        # connection of the heaviest source, so one silent peer cannot lock
+        # out honest logins; a group of sources churning arranged evictions
+        # can still deny a login slower than the grace (PROTOCOL.md). Only a
+        # source over its own share is refused.
         unless admitted = @preauth.admit(address, client, full)
           @address_limiter.release(address)
           @limiter.release unless full
