@@ -239,6 +239,10 @@ module AgeSh
 
           error = outcome.status
           if error == 0
+            unless outcome.data.size >= 9
+              Logger.error("The shadow entry for user=#{Sanitize.text(username)} came back too short to check (#{outcome.data.size} bytes)")
+              return permit_locked ? UNKNOWN_REFUSAL : AccessPolicy::REFUSAL
+            end
             locked = outcome.data[8] == 1_u8
             expire_day = outcome.data.to_unsafe.as(Int64*).value
             today = Time.utc.to_unix // SECONDS_PER_DAY
