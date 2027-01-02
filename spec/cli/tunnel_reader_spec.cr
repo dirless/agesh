@@ -198,19 +198,3 @@ describe AgeSh::CopyCLI::TunnelReader do
     assert_equal "\e[2Jdone", sink.to_s
   end
 end
-
-describe "tunnel mode detection" do
-  it "marks the rsync --rsh invocation as auto-detected" do
-    head, remote = AgeSh::CopyCLI.split_remote_command(["-l", "bob", "host", "rsync", "--server", "."])
-    invocation = AgeSh::CopyCLI.tunnel_invocation(head, remote)
-
-    assert invocation.try(&.auto)
-  end
-
-  it "keeps an explicit -- tunnel out of the escaping path" do
-    head, remote = AgeSh::CopyCLI.split_remote_command(["-l", "bob", "host", "--", "uptime"])
-    invocation = AgeSh::CopyCLI.tunnel_invocation(head, remote)
-
-    refute invocation.try(&.auto)
-  end
-end

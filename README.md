@@ -41,13 +41,12 @@ gh attestation verify <file> --repo dirless/agesh
 Requires Crystal 1.20.0 or later.
 
 ```sh
-just build           # agesh-server and agesh
-shards build age-cp  # age-cp (needs zlib)
+just build                      # agesh-server and agesh
+shards build age-cp -Dno_zlib   # age-cp
 ```
 
-`age-cp` links zlib (`zlib1g-dev` on Debian) for the rsync protocol's legacy
-deflate compression; its zstd support is pure Crystal (`zstd.cr`).
-The server and the `agesh` client do not use them.
+All three binaries are pure Crystal: `age-cp`'s compression is zstd (`zstd.cr`)
+and its checksums are xxHash, with no zlib or other C library to link.
 
 ## Quick start
 
@@ -100,9 +99,7 @@ age-cp user@host -- command [args...]
 The far end runs `age-cp --rsync-server`. Copies use `-az` by default; device
 nodes and fifos are copied only with `-D`. Options
 are rsync's own (`-P`, `--no-compress`, `--delete`, `--exclude`, `--bwlimit`, ...); options it does not carry are
-refused by name. `--progress` shows overall progress. For a host that has only
-the stock rsync, use `--rsync-path=rsync`. `rsync --rsh=age-cp` still works, and
-needs `rsync` on the far end.
+refused by name. `--progress` shows overall progress.
 
 ### Server
 

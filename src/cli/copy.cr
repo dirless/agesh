@@ -86,21 +86,15 @@ module AgeSh
 
       # --debug turns on verbose logging. Only an occurrence before an explicit
       # `--` is age-cp's own flag: everything after that `--` belongs to the
-      # remote command and is forwarded verbatim. Direct mode re-adds --debug to
-      # the --rsh command so the tunnel child (which prints the handshake/auth
-      # logs) is verbose too.
+      # remote command and is forwarded verbatim.
       head, remote = split_remote_command(args)
       debug = head.includes?("--debug")
       Logger.level = Logger::DEBUG if debug
       head = head.reject("--debug")
 
-      # Mode detection:
-      # 1. Explicit tunnel: flags -- command   (age-cp [flags] host -- rsync ...)
-      # 2. rsync's --rsh invocation: flags host rsync --server ... (no --)
-      # 3. Direct mode: anything else, and it wraps rsync locally
       begin
-        if invocation = tunnel_invocation(head, remote)
-          run_tunnel(invocation.flags, invocation.command, invocation.auto)
+        if remote
+          run_tunnel(head, remote)
         else
           run_direct(head)
         end
@@ -111,12 +105,6 @@ module AgeSh
       end
     end
 
-    # A command line that runs `command` on the far end of the tunnel.
-    # `auto` is true when rsync chose the tunnel itself through --rsh, so the
-    # far end's stderr carries peer-influenced diagnostics and gets sanitized;
-    # an explicit `age-cp host -- command` stays a raw pass-through.
-    record TunnelInvocation, flags : Array(String), command : Array(String), auto : Bool
-
     # Splits the command line at the first bare `--`: the part before it holds
     # age-cp's own arguments and the part after it is the remote command. The
     # second element is nil when there is no `--`.
@@ -126,36 +114,11 @@ module AgeSh
       {args[0...index], args[index + 1..]}
     end
 
-    # Decides tunnel vs direct mode without touching the process state, so the
-    # decision can be tested on its own. Returns nil for a direct copy.
-    def self.tunnel_invocation(head : Array(String), remote : Array(String)?) : TunnelInvocation?
-      return TunnelInvocation.new(head, remote, false) if remote
-
-      flags, host, command = parse_rsh_args(head)
-      return unless rsync_invocation?(host, command)
-      TunnelInvocation.new(flags + [host], command, true)
-    end
-
-    # rsync runs its --rsh as `<rsh> <host> <remote-command>...`, and the remote
-    # command is always the rsync program it wants on the far end followed by
-    # `--server`. Any other command line with a first operand is a direct copy,
-    # which is what keeps a trailing flag or a colon inside a path — or a local
-    # path named rsync — from misrouting it.
-    def self.rsync_invocation?(host : String, command : Array(String)) : Bool
-      return false if host.empty?
-      program = command.first?
-      return false if program.nil? || File.basename(program) != "rsync"
-      command[1]? == "--server"
-    end
-
     # Tunnel mode: connect, auth, exec remote command, proxy stdin/stdout.
-    # This is the --rsh replacement mode used by rsync. `command` is the remote
-    # argv and is sent as a list, so an argument may hold spaces or quotes.
-    # `auto` marks the tunnel rsync chose through --rsh: its far end's stderr
-    # quotes peer-influenced names, so it goes through `Sanitize` before the
-    # terminal. The explicit `age-cp host -- command` form keeps a raw
-    # pass-through, the way a shell session carries its output.
-    private def self.run_tunnel(flags : Array(String), command : Array(String), auto : Bool = false) : Nil
+    # `command` is the remote argv and is sent as a list, so an argument may
+    # hold spaces or quotes. The remote command's own stderr is proxied as it
+    # is, the way a shell session carries its output.
+    private def self.run_tunnel(flags : Array(String), command : Array(String)) : Nil
       if command.empty?
         STDERR.puts "Error: no command given"
         STDERR.puts "Usage: age-cp [options] host -- command [args...]"
@@ -171,7 +134,7 @@ module AgeSh
         socket, transport = open_tunnel(host, port, username, ident, strict, command)
 
         # Phase 4: Proxy stdin/stdout (no terminal raw mode)
-        exit_code = tunnel_proxy(transport, socket, auto)
+        exit_code = tunnel_proxy(transport, socket)
 
         LibC.exit(exit_code)
       rescue ex : IO::TimeoutError
@@ -253,15 +216,6 @@ module AgeSh
       LibC.exit(status)
     end
 
-    # Quotes one word of an --rsh value, for an rsync command line that a user
-    # writes. rsync splits that value into words itself, not with a shell, so a
-    # path containing a space has to be quoted or it arrives as two words. Inside
-    # quotes rsync reads a doubled quote as one literal quote and gives
-    # backslashes no special meaning.
-    def self.rsh_quote(word : String) : String
-      "'#{word.gsub('\'', "''")}'"
-    end
-
     # A destination split into its parts, before the '~' notes.
     record DirectDestination, username : String, host : String, remote_path : String
 
@@ -315,7 +269,6 @@ module AgeSh
     private def self.tunnel_proxy(
       transport : Transport::Session,
       socket : TCPSocket,
-      auto : Bool = false,
       rekey_policy : Rekey::Policy = Rekey::Policy.new,
     ) : Int32
       writer = Client::Writer.new(transport, socket)
@@ -334,7 +287,7 @@ module AgeSh
       end, rekey_policy)
       stop_rekey = Channel(Nil).new
       rekey.start(stop_rekey)
-      reader = TunnelReader.new(transport, socket, rekey, stderr: error_io, escape_stderr: auto)
+      reader = TunnelReader.new(transport, socket, rekey, stderr: error_io)
 
       # close_on_finalize: false - these wrap the process's own stdio; a
       # finalizer closing them would hand fd 0/1 back to the OS.
@@ -447,11 +400,10 @@ module AgeSh
       getter exit_code : Int32?
 
       # `stderr` is where a TAG_STDERR record is printed. `escape_stderr`
-      # marks a copy whose far end's stderr carries peer text — a direct copy,
-      # or an --rsh tunnel where the remote `rsync --server` quotes remote file
-      # names in its diagnostics — so `CopyCLI.sanitize_stderr` goes between the
-      # wire and the terminal. The explicit `age-cp host -- command` form leaves
-      # the remote command's stderr as it is.
+      # marks a direct copy, whose far end's stderr carries peer text and so
+      # goes through `CopyCLI.sanitize_stderr` between the wire and the
+      # terminal. The explicit `age-cp host -- command` tunnel leaves the
+      # remote command's stderr as it is.
       def initialize(transport : Transport::Session, io : IO, rekey : Rekey::Handler? = nil,
                      *, stderr : IO = STDERR, escape_stderr : Bool = false)
         @reader = RecordReader.new(transport, io, rekey)
@@ -605,36 +557,6 @@ module AgeSh
                      raise UsageError.new("invalid port in #{arg.inspect} (expected #{Args::MIN_PORT}..#{Args::MAX_PORT})")
     end
 
-    # Parse SSH-style args: [flags] host [command...].
-    # The options that take a value (`DIRECT_VALUE_OPTIONS`, which covers
-    # `VALUE_OPTIONS`) are consumed with their value, so a value is not taken
-    # for the host. Parsing STOPS at the first non-flag argument (the host).
-    # Everything after the host is the remote command (and may start with '-').
-    private def self.parse_rsh_args(args : Array(String)) : {Array(String), String, Array(String)}
-      flags = [] of String
-      host = ""
-      command = [] of String
-      i = 0
-      while i < args.size
-        arg = args[i]
-        if host.empty?
-          if DIRECT_VALUE_OPTIONS.includes?(arg)
-            flags << arg
-            i += 1
-            flags << args[i] if i < args.size
-          elsif arg.starts_with?("-")
-            flags << arg
-          else
-            host = arg
-          end
-        else
-          command << arg
-        end
-        i += 1
-      end
-      {flags, host, command}
-    end
-
     private def self.print_help(io : IO) : Nil
       io.puts <<-HELP
         age-cp - AGE-encrypted file copy (the rsync protocol over agesh)
@@ -645,8 +567,7 @@ module AgeSh
           age-cp [options] user@host -- command      Tunnel: run command on the far end
 
         Direct copies run the rsync core in this process, so neither end needs
-        rsync. The far end runs `age-cp --rsync-server`. A host that has only the
-        stock rsync can be used with --rsync-path=rsync.
+        rsync. The far end runs `age-cp --rsync-server`.
 
         Connection options:
           -l, --login USER   Remote username (default: $USER)
@@ -655,16 +576,13 @@ module AgeSh
                              Post-quantum identity file (default: ~/.age/identity)
           --strict-host-keys Refuse a server whose host key is not pinned yet
                              (also AGESH_STRICT_HOST_KEYS=1)
-          --rsync-path=PROGRAM
-                             Run PROGRAM --server on the far end instead of
-                             age-cp (for example --rsync-path=rsync)
           --debug            Verbose connection logging
           -v, --version      Show version
           -h, --help         Show this help
 
         Direct copies use -az by default; --no-OPTION takes a part away, e.g.
         --no-compress or --no-owner. Device nodes and fifos are copied only
-        with -D, unlike stock rsync's -a.
+        with -D.
 
         Transfer options (as in rsync; -l, -p and -i are age-cp's own):
           -a, --archive      -rlptgo: recursive, links, perms, times, group,
@@ -689,12 +607,10 @@ module AgeSh
           age-cp ./src user@host:/tmp/dest
           age-cp -P user@host:/var/log/app.log ./logs/
           age-cp --progress ./big.iso user@host:dir
-          age-cp --rsync-path=rsync ./src user@host:dir   # a host with stock rsync
 
-        Tunnel mode, for stock rsync (which needs rsync on the far end). No shell
-        runs there, so pass -s to keep a space or ';' in a path part of the path:
-          rsync -avzs --rsh="age-cp -l user -p #{Constants::DEFAULT_PORT} -i /path/to/identity" \\
-            ./src user@host:dir
+        Tunnel mode runs a command on the far end:
+          age-cp user@host -- command [args...]
+        No shell runs there, so each argument is passed as one word.
         HELP
     end
   end

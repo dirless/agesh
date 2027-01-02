@@ -96,13 +96,13 @@ session, but the copy still trusts its bytes as little as the protocol allows:
   list at 16,777,216 rows, which is the most a peer can make one file's drain
   read, and a block shorter than the builder's 700-byte minimum is refused
   wherever the file's size is named, which the sender always does.
-- Symbolic links are written as sent unless `--safe-links` is given, the same
-  as stock rsync. A link that points outside the destination can be created, and
+- Symbolic links are written as sent unless `--safe-links` is given. A link
+  that points outside the destination can be created, and
   a name below it is never written through it. Pass `--safe-links` when the
   source is not trusted: it drops a link whose target could leave the tree.
 - Device nodes, fifos and sockets are created only with `-D`
-  (`--devices`/`--specials`), unlike stock rsync, whose `-a` carries them. The
-  default leaves them out, so a pull from a server that is not trusted cannot
+  (`--devices`/`--specials`). The default leaves them out, so a pull from a
+  server that is not trusted cannot
   plant device nodes that persist or fifos whose predictable name wedges a
   later `open(O_WRONLY)` by other tools. Pass `-D` when the source is trusted
   and the nodes must come through; creating a device node needs the receiving
@@ -123,9 +123,7 @@ session, but the copy still trusts its bytes as little as the protocol allows:
   end's diagnostics. Only the explicit `age-cp host -- command` tunnel is
   the exception: it proxies the remote command's stderr as it is, the way a
   shell session carries its output, because that command is the one the
-  user ran. The tunnel rsync itself starts through `--rsh` runs
-  `rsync --server`, whose diagnostics quote remote file names, so that
-  stderr is sanitized like a direct copy's.
+  user ran.
 - A direct copy that finished its protocol waits up to thirty seconds for the
   far end to end the session. TCP keepalive cannot cut off a far end that
   stays alive but never ends the session, since its kernel answers the

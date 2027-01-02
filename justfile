@@ -15,6 +15,10 @@ release_flags := "--release --no-debug --mcpu native"
 # Output directory for binaries
 bin_dir := "bin"
 
+# openrsync-crystal-core is always built without its legacy zlib codec: neither
+# end of an age-cp copy needs it, so no binary links libz.
+no_zlib := "-Dno_zlib"
+
 # --- List available recipes (runs when you type `just`) ---
 list:
   @just --list
@@ -22,15 +26,15 @@ list:
 # --- Build both binaries (release) ---
 build:
   @mkdir -p {{bin_dir}}
-  crystal build src/cli/server.cr  -o {{bin_dir}}/agesh-server {{release_flags}} --threads {{ncpus}}
-  crystal build src/cli/client.cr  -o {{bin_dir}}/agesh         {{release_flags}} --threads {{ncpus}}
+  crystal build src/cli/server.cr  -o {{bin_dir}}/agesh-server {{release_flags}} {{no_zlib}} --threads {{ncpus}}
+  crystal build src/cli/client.cr  -o {{bin_dir}}/agesh         {{release_flags}} {{no_zlib}} --threads {{ncpus}}
   strip {{bin_dir}}/agesh-server {{bin_dir}}/agesh
   @echo "  ✓ Server  ({{bin_dir}}/agesh-server, $(ls -lh {{bin_dir}}/agesh-server | awk '{print $5}'))"
   @echo "  ✓ Client  ({{bin_dir}}/agesh, $(ls -lh {{bin_dir}}/agesh | awk '{print $5}'))"
 
 # --- Run tests (minitest; seed is randomized per run) ---
 spec:
-  crystal spec
+  crystal spec {{no_zlib}}
 
 # --- Clean artifacts ---
 clean:
@@ -54,8 +58,8 @@ build-static:
   set -euo pipefail
   mkdir -p {{bin_dir}}
   static_flags="--release --no-debug --static"
-  crystal build src/cli/server.cr  -o {{bin_dir}}/agesh-server $static_flags --threads {{ncpus}}
-  crystal build src/cli/client.cr  -o {{bin_dir}}/agesh         $static_flags --threads {{ncpus}}
+  crystal build src/cli/server.cr  -o {{bin_dir}}/agesh-server $static_flags {{no_zlib}} --threads {{ncpus}}
+  crystal build src/cli/client.cr  -o {{bin_dir}}/agesh         $static_flags {{no_zlib}} --threads {{ncpus}}
   strip {{bin_dir}}/agesh-server {{bin_dir}}/agesh
   echo "  ✓ Server  ({{bin_dir}}/agesh-server, static, $(ls -lh {{bin_dir}}/agesh-server | awk '{print $5}'))"
   echo "  ✓ Client  ({{bin_dir}}/agesh, static, $(ls -lh {{bin_dir}}/agesh | awk '{print $5}'))"
@@ -86,7 +90,7 @@ build-static-with-docker:
     sh -ec 'shards install --without-development --frozen
             for target in server:agesh-server client:agesh copy_main:age-cp; do
               out="{{bin_dir}}/${target#*:}"
-              crystal build "src/cli/${target%:*}.cr" -o "$out" --release --no-debug --static
+              crystal build "src/cli/${target%:*}.cr" -o "$out" --release --no-debug --static -Dno_zlib
               strip "$out"
             done'
   for name in agesh-server agesh age-cp; do

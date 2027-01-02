@@ -70,7 +70,6 @@ Architecture: $arch
 Maintainer: Dirless <info@dirless.com>
 Installed-Size: $size
 Depends: init-system-helpers (>= 1.60)
-Recommends: rsync
 Section: net
 Priority: optional
 Homepage: https://github.com/dirless/agesh

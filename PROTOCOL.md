@@ -468,31 +468,26 @@ valid revocable key, with the connection caps and KEM cost bounding the rate.
 ## File copy
 
 `age-cp` carries the rsync protocol over an authenticated command session. It
-announces version 31, and the two ends settle on the lower of the two
-announcements with a floor of 27: a stock peer runs at the version it would
-have used, and anything older than 27 is refused. Nothing changes on the wire
-for it: the session is an ordinary command session whose argv is a server
+announces version 31; anything older than 27 is refused. Nothing changes on the
+wire for it: the session is an ordinary command session whose argv is a server
 command line, and the data is the rsync protocol's own bytes in data records.
 
 - Direct mode (`age-cp [options] source [user@]host:dest` and the reverse for a
   pull) runs the rsync core in the `age-cp` process. The far end is started as
   `age-cp --rsync-server --server [--sender] ARGS...`, where `ARGS` are the
-  server options the core builds for the copy. `--rsync-path=PROGRAM` starts
-  `PROGRAM --server ARGS...` instead, for a host that has only the stock rsync.
-  There is no fallback: when the far end does not start the copy, the error
-  names `--rsync-path=rsync`.
+  server options the core builds for the copy. There is no fallback: when the
+  far end does not start the copy, the error says so and the copy fails.
 - Direct mode sends the source or destination path as a command argument, not
   through a shell, so a path with spaces, globs or semicolons names the file it
-  says. Tunnel mode (`rsync --rsh="age-cp ..."`) still needs `-s` on the rsync
-  command line for the same reason.
+  says.
 - Only one end is remote: a copy between two hosts, or between two local paths,
   is a usage error. A leading `~/` in a remote path is resolved relative to the
   home directory, since no shell runs on the far end. `~user` is not resolved.
 - Direct copies use `-az` unless a `--no-...` option such as `--no-compress`
   takes a part away. Device nodes and fifos (`-D`) are opt-in and not part of
   the default, so a pull cannot plant them from what the far end sent.
-- Two `age-cp` ends always use xxHash (`xxh128`) checksums and zstd compression.
-  With a stock rsync the methods are negotiated.
+- Both `age-cp` ends always use xxHash (`xxh128`) checksums and zstd
+  compression.
 - Options the core does not carry, such as `-e`, `--rsh` and `--protect-args`,
   are refused by name rather than passed on. `--safe-links` is
   carried, and is the way to refuse links that point outside the tree.

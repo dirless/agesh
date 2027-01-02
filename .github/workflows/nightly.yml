@@ -27,12 +27,12 @@ jobs:
           crystal: 1.22.3
       - run: shards install --frozen
       - name: Specs under optimizations
-        run: crystal spec --release
+        run: crystal spec --release -Dno_zlib
       - name: Build all three binaries
         run: |
-          crystal build src/cli/server.cr -o /tmp/agesh-server --release --no-debug
-          crystal build src/cli/client.cr -o /tmp/agesh --release --no-debug
-          crystal build src/cli/copy_main.cr -o /tmp/age-cp --release --no-debug
+          crystal build src/cli/server.cr -o /tmp/agesh-server --release --no-debug -Dno_zlib
+          crystal build src/cli/client.cr -o /tmp/agesh --release --no-debug -Dno_zlib
+          crystal build src/cli/copy_main.cr -o /tmp/age-cp --release --no-debug -Dno_zlib
 
   # The wire parser is driven by unauthenticated peers, so it gets a much larger
   # randomized corpus than the per-push run. The spec keeps its own budget small
@@ -49,4 +49,4 @@ jobs:
           crystal: 1.22.3
       - run: shards install --frozen
       - name: Parser corpus
-        run: AGESH_FUZZ_ITERATIONS=50000 crystal spec spec/protocol/fuzz_spec.cr
+        run: AGESH_FUZZ_ITERATIONS=50000 crystal spec -Dno_zlib spec/protocol/fuzz_spec.cr

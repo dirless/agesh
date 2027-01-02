@@ -136,11 +136,6 @@ describe "age-cp direct switches" do
     assert_equal 3, options.rules.rules.size
   end
 
-  it "takes the rsync program for the far end from --rsync-path, in both spellings" do
-    assert_equal "rsync", direct_options(["--rsync-path=rsync", "src", "host:dst"]).rsync_path
-    assert_equal "/usr/bin/rsync", direct_options(["--rsync-path", "/usr/bin/rsync", "src", "host:dst"]).rsync_path
-  end
-
   it "keeps age-cp's own -l, -p and -i as login, port and identity" do
     options = AgeSh::CopyCLI.parse_direct_args(["-l", "bob", "-p", "2202", "-i", "/tmp/id", "src", "host:dst"])
 
@@ -176,8 +171,13 @@ describe "age-cp direct switches" do
   end
 
   it "refuses an option that needs a value and has none" do
-    assert_includes direct_refusal(["src", "host:dst", "--rsync-path"]), "--rsync-path requires a value"
     assert_includes direct_refusal(["src", "host:dst", "--exclude"]), "--exclude requires a value"
+  end
+
+  it "refuses --rsync-path by name" do
+    ["--rsync-path=rsync", "--rsync-path"].each do |word|
+      assert_includes direct_refusal([word, "src", "host:dst"]), "--rsync-path"
+    end
   end
 end
 
@@ -251,16 +251,7 @@ describe "age-cp direct far-end argv" do
     assert_equal "/src", argv.last
   end
 
-  it "runs the --rsync-path program with the same words and no mode word" do
-    options = direct_options(["--rsync-path=rsync", "-a", "src", "host:/dst"])
-    argv = AgeSh::CopyCLI.remote_argv(options, AgeSh::CopyCLI.direct_plan(options))
-
-    assert_equal ["rsync", "--server"], argv[0, 2]
-    refute argv.includes?(AgeSh::CopyServer::MODE)
-    assert_equal "/dst", argv.last
-  end
-
-  it "names zstd and xxHash to an age-cp far end, and leaves a stock rsync to negotiate" do
+  it "names zstd and xxHash to the far end" do
     words = ->(args : Array(String)) do
       options = direct_options(args + ["src", "host:/dst"])
       AgeSh::CopyCLI.remote_argv(options, AgeSh::CopyCLI.direct_plan(options)).join(' ')
@@ -270,8 +261,6 @@ describe "age-cp direct far-end argv" do
     assert_includes words.call([] of String), "xxh128"
     refute_includes words.call(["--no-compress"]), "zstd"
     assert_includes words.call(["--no-compress"]), "xxh128"
-    refute_includes words.call(["--rsync-path=rsync"]), "zstd"
-    refute_includes words.call(["--rsync-path=rsync"]), "xxh128"
   end
 
   it "recognises the server mode only as the first argument" do

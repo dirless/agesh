@@ -5,15 +5,13 @@ module AgeSh
     # Direct mode: `age-cp [options] SOURCE [user@]host:DEST` pushes a local
     # source and `age-cp [options] [user@]host:SOURCE DEST` pulls one. The rsync
     # core runs in this process over the agesh command session, so neither end
-    # needs rsync: the far end runs `age-cp --rsync-server` (see `CopyServer`),
-    # or the program `--rsync-path` names.
+    # needs rsync: the far end runs `age-cp --rsync-server` (see `CopyServer`).
 
     # The rsync protocol version this side announces. Compression (`-z`) needs
-    # 30 or later, and 31 is what stock rsync 3.1 and newer speak, so a stock
-    # peer settles on the same version it would have used.
+    # 30 or later.
     PROTOCOL = 31
 
-    # The program the far end runs when `--rsync-path` is not given.
+    # The program the far end runs.
     REMOTE_PROGRAM = "age-cp"
 
     # How long a failed copy waits for the far end's status before it gives up.
@@ -31,7 +29,7 @@ module AgeSh
 
     # The long options that take a value, in direct mode only. The short ones
     # `-l`, `-p` and `-i` are age-cp's own, as they always were.
-    DIRECT_VALUE_OPTIONS = VALUE_OPTIONS.to_a + %w[--rsync-path --bwlimit --exclude --include]
+    DIRECT_VALUE_OPTIONS = VALUE_OPTIONS.to_a + %w[--bwlimit --exclude --include]
 
     # What a direct copy asked for, after the command line was read.
     class DirectOptions
@@ -40,10 +38,8 @@ module AgeSh
       property identity : String
       property? strict : Bool = false
       property? progress : Bool = false
-      property rsync_path : String? = nil
-      # The age-cp program the far end runs, when `rsync_path` is not given.
-      # Only a spec changes it, to point at a binary that is not on the far
-      # end's PATH.
+      # The age-cp program the far end runs. Only a spec changes it, to point at
+      # a binary that is not on the far end's PATH.
       property age_cp : String = REMOTE_PROGRAM
       property verbose : Int32 = 0
       property human : OpenRsyncCrystalCore::HumanLevel = OpenRsyncCrystalCore::HumanLevel::Grouped
@@ -98,9 +94,6 @@ module AgeSh
         options.identity = Args.require_value(arg, args[index]?)
       when "--strict-host-keys"
         options.strict = true
-      when "--rsync-path"
-        index += 1
-        options.rsync_path = Args.require_value(arg, args[index]?)
       when "--bwlimit"
         index += 1
         options.core = options.core.copy_with(bwlimit: bwlimit_arg(Args.require_value(arg, args[index]?)))
@@ -293,25 +286,21 @@ module AgeSh
     # The core's options as both ends must hold them. The core's server role never
     # offers its methods by name, so two age-cp ends would settle on the old
     # defaults, MD5 and zlib, which are slower. Naming xxHash and zstd settles
-    # both ends on them. A stock rsync does negotiate, and may be built without
-    # either, so nothing is named to one.
+    # both ends on them.
     #
     # xxHash is not a cryptographic hash, and does not need to be: it checks that
     # a file was rebuilt correctly, and the session authenticates every record.
     def self.core_options(options : DirectOptions) : OpenRsyncCrystalCore::Options
-      return options.core if options.rsync_path
       core = options.core.copy_with(checksum_choice: OpenRsyncCrystalCore::Checksum::Algorithm::XXH128)
       return core unless core.compress
       core.copy_with(compress_choice: OpenRsyncCrystalCore::Compression::Zstd)
     end
 
     # The argv the far end runs: the age-cp server mode with the words the core
-    # builds for `rsync --server`, or `--rsync-path`'s program with those words
-    # and nothing else, which is how a stock rsync is reached.
+    # builds for `rsync --server`.
     def self.remote_argv(options : DirectOptions, plan : DirectPlan) : Array(String)
       # Without a host the core's argv starts with its remote program word
-      # (`rsync`, or the program the options name); this side picks the program
-      # itself, so that word is dropped.
+      # (`rsync`); this side picks the program itself, so that word is dropped.
       core = core_options(options)
       built = if plan.push
                 OpenRsyncCrystalCore::ServerArgs.build(core, :sender, sink: plan.remote,
@@ -321,11 +310,7 @@ module AgeSh
                   protocol: PROTOCOL, verbose: options.verbose)
               end
       words = built[1..]
-      if program = options.rsync_path
-        [program] + words
-      else
-        [options.age_cp, CopyServer::MODE] + words
-      end
+      [options.age_cp, CopyServer::MODE] + words
     rescue ex : OpenRsyncCrystalCore::Error
       raise UsageError.new(ex.message || "the options cannot be combined")
     end
@@ -496,7 +481,7 @@ module AgeSh
 
     # A failure of the copy. Before the first byte from the far end, the far end
     # never ran the core: it is missing, or too old to have the server mode, and
-    # the message says so and names the way to reach a host with stock rsync.
+    # the message says so.
     private def self.failed(ex : Exception, stream : SessionStream, reader : TunnelReader,
                             plan : DirectPlan, program : String?) : Int32
       remote = reader.exit_code
@@ -504,8 +489,7 @@ module AgeSh
         program_name = program || REMOTE_PROGRAM
         report_error("#{plan.host} did not start the copy with #{program_name}" \
                      "#{remote ? " (exit status #{remote})" : ""}: #{ex.message}")
-        error_io.puts "The remote program must be installed on #{Sanitize.text(plan.host)} and be this version of age-cp. " \
-                      "For a host that has only the stock rsync, use --rsync-path=rsync."
+        error_io.puts "The remote program must be installed on #{Sanitize.text(plan.host)} and be this version of age-cp."
         return remote && remote != 0 ? remote : 1
       end
 
