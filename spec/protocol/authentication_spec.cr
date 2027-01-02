@@ -420,6 +420,35 @@ describe AgeSh::Authentication do
     right.try(&.close) rescue nil
   end
 
+  it "raises when the peer disconnects during the challenge send" do
+    identity = spec_identity
+    left, right = UNIXSocket.pair
+    client_io = DuplexIO.new(left, left)
+    key = Random::Secure.random_bytes(32)
+    client = AuthFlow.client_transport(key)
+    transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+    done = Channel(Exception?).new(1)
+    spawn do
+      AgeSh::Authentication.server(
+        AuthFlow.server_transport(key), DuplexIO.new(right, right), transcript,
+        AuthFlow.fixed_resolver("/nonexistent"))
+      done.send(nil)
+    rescue ex
+      done.send(ex)
+    end
+    request = AgeSh::Messages.write_auth_request("testuser", identity.public_key)
+    AgeSh::Framer.write_frame(client_io, client.send_frame(AgeSh::Constants::TAG_DATA, request))
+    # The peer leaves before the challenge goes out, so the server's write of
+    # the challenge fails. The failure must surface, not hang: the challenge,
+    # its plaintext and the proof key are wiped on the way out too (#164).
+    left.close
+    error = done.receive
+    assert_instance_of IO::Error, error
+  ensure
+    left.try(&.close) rescue nil
+    right.try(&.close) rescue nil
+  end
+
   it "refuses an auth result of the wrong size or type with AgeSh::Error" do
     identity = spec_identity
     confirmation = Random::Secure.random_bytes(32)

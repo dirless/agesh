@@ -183,12 +183,15 @@ module AgeSh
       end
       Age::Secure.zeroize(shared_secret)
 
-      # Send challenge. The challenge itself only ever travels inside the wrap.
-      challenge_msg = Messages.write_auth_challenge(enc, sealed)
-      Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, challenge_msg))
-
-      # Read response
+      # Send the challenge, then check the response, under one ensure: the
+      # challenge itself only ever travels inside the wrap, and a peer that
+      # resets the socket mid-send, or the pre-auth watchdog closing @socket,
+      # unwinds the send here, so the challenge, its plaintext and the proof
+      # key must not outlive the phase on that path either.
       verified = begin
+        challenge_msg = Messages.write_auth_challenge(enc, sealed)
+        Framer.write_frame(io, transport.send_frame(Constants::TAG_DATA, challenge_msg))
+
         encrypted_response = Framer.read_message(io, Messages::MAX_AUTH_RESPONSE_FRAME)
         tag, response_data = transport.recv_record(encrypted_response)
         check_data_tag(tag)
