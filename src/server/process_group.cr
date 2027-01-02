@@ -54,6 +54,14 @@ module AgeSh
       def signal(signal : Int32) : Nil
         return if @closed
         result = send_signal(signal)
+        if result == Errno::ESRCH.value && @fd >= 0
+          # ESRCH means the child leads no process group: its setsid failed
+          # (issue #166) and it runs in the server's group, which must not be
+          # signalled. The pidfd still names the child itself, so signal it
+          # directly rather than leave it running.
+          send_self_signal(signal)
+          return
+        end
         return unless result == Errno::EINVAL.value || result == Errno::ENOSYS.value ||
                       (@fd < 0 && (@open_errno == Errno::EMFILE.value || @open_errno == Errno::ENFILE.value))
         ExecTeardown.signal_group(@pid, signal)
@@ -68,11 +76,21 @@ module AgeSh
 
       # 0 on success, otherwise the errno.
       protected def send_signal(signal : Int32) : Int32
+        send_syscall(signal, group: true)
+      end
+
+      # Signals the process itself instead of the group it would lead, for
+      # the ESRCH non-leader case.
+      protected def send_self_signal(signal : Int32) : Int32
+        send_syscall(signal, group: false)
+      end
+
+      private def send_syscall(signal : Int32, group : Bool) : Int32
         {% if flag?(:linux) %}
           return Errno::EBADF.value if @closed
           return @open_errno if @fd < 0
           result = LibC.syscall(LibC::Long.new(SYS_PIDFD_SEND_SIGNAL), @fd, signal,
-            Pointer(Void).null, SIGNAL_PROCESS_GROUP)
+            Pointer(Void).null, group ? SIGNAL_PROCESS_GROUP : 0_u32)
           result == 0 ? 0 : Errno.value.value
         {% else %}
           Errno::ENOSYS.value

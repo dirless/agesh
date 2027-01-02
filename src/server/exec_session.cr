@@ -116,7 +116,7 @@ module AgeSh
       if pid == 0
         # === CHILD PROCESS — no Crystal GC calls past this point ===
         UserSession.die_with_parent(parent_pid)
-        LibC.setsid
+        UserSession.setsid_or_die
 
         # Wire up pipes: child reads from stdin, writes to stdout/stderr.
         # stderr is kept SEPARATE from stdout — merging them corrupts binary
