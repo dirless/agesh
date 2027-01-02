@@ -225,7 +225,7 @@ module AgeSh
         begin
           info = io.info
           SafePath.check_file(info, path, "identity file")
-          SafePath.check_directory(File.dirname(path), "identity directory")
+          SafePath.check_directory_tree(File.dirname(path), "identity directory")
           warn_and_tighten(io, info, path)
           read_capped(io, path)
         ensure
@@ -269,7 +269,7 @@ module AgeSh
       # swap a key file between the check and the write.
       def self.prepare_directory(dir : String) : Nil
         Dir.mkdir_p(dir, mode: 0o700) unless Dir.exists?(dir)
-        SafePath.check_directory(dir, "identity directory")
+        SafePath.check_directory_tree(dir, "identity directory")
       rescue ex : File::Error
         raise Error.new("cannot prepare identity directory #{dir}: #{ex.message}")
       end

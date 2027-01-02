@@ -66,7 +66,7 @@ module AgeSh
       # or blank: skipping it could make a pinned host look new.
       def lookup(host : String, port : Int32) : String?
         return unless File.info?(@path, follow_symlinks: false)
-        SafePath.check_directory(File.dirname(@path), "known_hosts directory")
+        SafePath.check_directory_tree(File.dirname(@path), "known_hosts directory")
         find_pin(read_verified, label_for(host, port))
       rescue ex : File::Error
         raise Error.new("cannot read known_hosts #{@path}: #{ex.message}")
@@ -83,7 +83,7 @@ module AgeSh
 
         dir = File.dirname(@path)
         Dir.mkdir_p(dir, mode: DIR_MODE) unless Dir.exists?(dir)
-        SafePath.check_directory(dir, "known_hosts directory")
+        SafePath.check_directory_tree(dir, "known_hosts directory")
 
         with_lock do
           content = File.info?(@path, follow_symlinks: false) ? read_verified : ""
