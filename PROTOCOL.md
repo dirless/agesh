@@ -113,8 +113,8 @@ The client starts a new X-Wing exchange inside the channel after one hour or
   commands such as `age-cp host -- command < /dev/null`, but not copies, which
   keep input open until the protocol ends.
 - Neither end writes after its session end: the client drops rekey records
-  after its end, and the server drops a rekey reply or a hangup heartbeat still
-  waiting when the exit code goes out, so the session ends on that record.
+  after its end, and the server drops any record still waiting when the exit
+  code goes out, so the session ends on that record.
 
 A rekey locks out someone who read the keys once and left. It does not help
 against an attacker who stays in the process's memory or takes over the
