@@ -71,7 +71,7 @@ jobs:
             adduser -D spec
             cp -r /src /tmp/agesh
             chown -R spec /tmp/agesh
-            su spec -c "cd /tmp/agesh && export USER=spec && shards install --frozen && crystal spec"'
+            su spec -c "cd /tmp/agesh && export USER=spec && shards install --frozen && crystal spec -Dno_zlib"'
 
       - run: sudo apt-get update && sudo apt-get install -y just
 

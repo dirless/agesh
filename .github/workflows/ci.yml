@@ -31,18 +31,18 @@ jobs:
       - name: Type check with warnings as errors
         run: |
           for entry in src/cli/*.cr spec/*/*_spec.cr; do
-            crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings "$entry" -o /dev/null
+            crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings -Dno_zlib "$entry" -o /dev/null
           done
 
       # Crystal's digest and openssl libraries link OpenSSL, which agesh does
       # without; one stray require is enough to bring it back.
-      - name: No OpenSSL in any binary
+      - name: No OpenSSL or zlib in any binary
         run: |
           for entry in src/cli/*.cr; do
-            crystal build "$entry" -o /tmp/bin
+            crystal build -Dno_zlib "$entry" -o /tmp/bin
             needed=$(readelf -d /tmp/bin | grep NEEDED)
-            if grep -E 'libcrypto|libssl' <<<"$needed"; then
-              echo "$entry links OpenSSL"; exit 1
+            if grep -E 'libcrypto|libssl|libz\.so' <<<"$needed"; then
+              echo "$entry links OpenSSL or zlib"; exit 1
             fi
           done
 
@@ -96,7 +96,7 @@ jobs:
         with:
           crystal: ${{ env.CRYSTAL_VERSION }}
       - run: shards install --frozen
-      - run: crystal spec
+      - run: crystal spec -Dno_zlib
 
   # Builds the .deb from the static binaries, as the release does, and installs
   # it on the runner (which runs systemd): service, host key, a real login,

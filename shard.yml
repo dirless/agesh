@@ -18,8 +18,9 @@ dependencies:
   openrsync-crystal-core:
     github: weirdbricks/openrsync-crystal-core
     # v0.8.5, pinned by commit because an upstream tag can be moved. ISC. Only
-    # age-cp requires it. zstd and lz4 are pure-Crystal shards (no libzstd or
-    # liblz4 to link) and MD5 comes from beryl (no OpenSSL).
+    # age-cp requires it, and it is built with -Dno_zlib so no libz is linked.
+    # zstd and lz4 are pure-Crystal shards (no libzstd or liblz4 to link) and
+    # MD5 comes from beryl (no OpenSSL).
     commit: d9480fcbf7f24d5b731be96351cb10a03e3ddb54
   toml:
     github: crystal-community/toml.cr

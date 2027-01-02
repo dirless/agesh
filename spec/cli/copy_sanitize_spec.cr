@@ -28,7 +28,8 @@ describe "age-cp escaping of peer text" do
       previous = AgeSh::CopyCLI.error_io
       AgeSh::CopyCLI.error_io = buffer
       begin
-        options = copy_spec_options(user, port, ["--no-compress", "--rsync-path=#{stub}"])
+        options = copy_spec_options(user, port, ["--no-compress"])
+        options.age_cp = stub
         plan = AgeSh::CopyCLI::DirectPlan.new(false, "127.0.0.1", port, user, dest, "/remote")
         status = AgeSh::CopyCLI.run_direct_copy(options, plan, client.next)
       ensure

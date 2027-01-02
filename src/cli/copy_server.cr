@@ -3,8 +3,8 @@ require "openrsync-crystal-core"
 module AgeSh
   # The far end of a direct copy: `age-cp --rsync-server ARGS...` runs the rsync
   # core's server role over standard input and output, the way `rsync --server`
-  # does for a stock client. The client sends the same words `ServerArgs` builds
-  # for `rsync --server`, after this mode word.
+  # does. The client sends the same words `ServerArgs` builds for
+  # `rsync --server`, after this mode word.
   #
   # The mode word is only recognised as the first argument, and the tunnel and
   # direct forms never start with it, so the two cannot be confused. The server

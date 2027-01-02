@@ -18,12 +18,12 @@ just lint
 just build-static
 
 # Run a single spec file
-crystal spec spec/protocol/handshake_spec.cr
+crystal spec -Dno_zlib spec/protocol/handshake_spec.cr
 
 # Debug build (faster compile, includes debug info)
-crystal build src/cli/server.cr -o bin/agesh-server
-crystal build src/cli/client.cr -o bin/agesh
-crystal build src/cli/copy_main.cr -o bin/age-cp  # links zlib (openrsync-crystal-core)
+crystal build -Dno_zlib src/cli/server.cr -o bin/agesh-server
+crystal build -Dno_zlib src/cli/client.cr -o bin/agesh
+crystal build -Dno_zlib src/cli/copy_main.cr -o bin/age-cp
 ```
 
 ## Architecture
@@ -56,7 +56,7 @@ On the data channel:
 
 **A wire change needs a new protocol version, unless that version has not been released yet.** Bump `PROTOCOL_VERSION` and the `age-terminal.org/vN/` labels in `src/util/constants.cr` together, and update README.md, PROTOCOL.md and SECURITY.md. An unreleased protocol version may absorb wire changes without a further bump; v11 was frozen at the `v0.8.0` release (commit `16d8979`), and v12 (the post-authentication ratchet, issue #119) is not released yet, so it may still absorb wire changes until the next release.
 
-**No shelling out.** `src/` never uses `system()`, backticks, or `Process.run`. Specs may start the stock rsync, and `crystal build`, through `Process`. The server uses `LibC.execve` directly.
+**No shelling out.** `src/` never uses `system()`, backticks, or `Process.run`. Specs may start `crystal build` through `Process`. The server uses `LibC.execve` directly.
 
 ### Module responsibilities
 
@@ -105,9 +105,9 @@ On the data channel:
 | `Client::Keepalive` | Client-side TCP keepalive tuning (15 s idle, 3 probes 5 s apart). |
 | `Client::Failure` / `Client::Writer` | First-failure hand-off between proxy fibers; serialised writes. |
 | `Client::SessionProxy` | The data channel of a shell session on the client: stdin, stdout and the exit status. |
-| `CopyCLI` (`src/cli/copy_direct.cr`) | Direct copies: parses the rsync switches into the core's options, plans the direction, and runs the `openrsync-crystal-core` Sender or Receiver in this process over `SessionStream`. The far end is `age-cp --rsync-server ARGS` (or `--rsync-path`). |
+| `CopyCLI` (`src/cli/copy_direct.cr`) | Direct copies: parses the rsync switches into the core's options, plans the direction, and runs the `openrsync-crystal-core` Sender or Receiver in this process over `SessionStream`. The far end is `age-cp --rsync-server ARGS`. |
 | `CopyCLI::SessionStream` (`src/cli/copy_stream.cr`) | The core's IO over one command session: reads data records, writes TAG_DATA through `Client::Writer`, ends the session once. Single reader fiber. |
-| `CopyCLI::TunnelReader` / `CopyCLI::CopyProgress` (`src/cli/copy.cr`, `copy_progress.cr`) | Data-record reader for the `age-cp` tunnel and proxy paths, and the single-line progress display. |
+| `CopyCLI::TunnelReader` / `CopyCLI::CopyProgress` (`src/cli/copy.cr`, `copy_progress.cr`) | Data-record reader for direct copies and the `age-cp` tunnel, and the single-line progress display. |
 | `CopyServer` (`src/cli/copy_server.cr`) | The far end: runs the core's Server role over stdin and stdout, flushes, and exits with its status. |
 | `Client::Terminal` | Raw mode, winsize queries, SIGWINCH → resize messages. |
 | `Address` / `Args` | `[user@]host[:rest]` splitting and the port/option rules the CLI entry points share. |
