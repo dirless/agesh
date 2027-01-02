@@ -27,7 +27,7 @@ module AgeSh
           (0...16).each { |i| masked[i] = bytes[i] }
           full_bytes = prefix // 8
           rest = prefix % 8
-          masked[full_bytes] &= ((0xff00 >> rest) & 0xff).to_u8 if rest > 0
+          masked[full_bytes] &= (0xff_u8 << (8 - rest)) if rest > 0
           ((full_bytes + (rest > 0 ? 1 : 0))...16).each { |i| masked[i] = 0 }
           return "#{masked.map(&.to_s(16).rjust(2, '0')).join}/#{prefix}"
         end

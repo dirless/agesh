@@ -48,6 +48,32 @@ describe AgeSh::Server::SourceKey do
     AgeSh::Server::SourceKey.of("2001:db8::1", 127).wont_equal AgeSh::Server::SourceKey.of("2001:db8::2", 127)
   end
 
+  it "masks IPv6 by prefixes that are not a multiple of 8" do
+    # A prefix whose remainder is not zero used to raise OverflowError while
+    # the boundary byte was masked, so every IPv6 connection was refused. The
+    # top `rest` bits of the boundary byte must survive, everything below zeroed.
+    addr = "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff"
+    # Prefix 1 is refused by the 32..127 range; the smallest valid non-multiple
+    # of 8 is 33.
+    assert_raises(ArgumentError) { AgeSh::Server::SourceKey.of(addr, 1) }
+    AgeSh::Server::SourceKey.of(addr, 33)
+      .must_equal "20010db8800000000000000000000000/33"
+    AgeSh::Server::SourceKey.of(addr, 53)
+      .must_equal "20010db8aaaab8000000000000000000/53"
+    AgeSh::Server::SourceKey.of(addr, 60)
+      .must_equal "20010db8aaaabbb00000000000000000/60"
+    AgeSh::Server::SourceKey.of(addr, 121)
+      .must_equal "20010db8aaaabbbbccccddddeeeeff80/121"
+  end
+
+  it "groups IPv6 by a prefix with a partial boundary byte" do
+    # Two addresses that agree on the first 53 bits share a source; a bit just
+    # past the boundary separates them.
+    a = AgeSh::Server::SourceKey.of("2001:db8:aaaa:b800::1", 53)
+    AgeSh::Server::SourceKey.of("2001:db8:aaaa:b8ff::2", 53).must_equal a
+    AgeSh::Server::SourceKey.of("2001:db8:aaaa:b000::1", 53).wont_equal a
+  end
+
   it "treats an IPv4-mapped IPv6 address as the IPv4 address" do
     AgeSh::Server::SourceKey.of("::ffff:192.0.2.7").must_equal "192.0.2.7"
   end
