@@ -457,6 +457,10 @@ command line, and the data is the rsync protocol's own bytes in data records.
 - A copy succeeds only if the local side did too. A local read or write error,
   or a session that ends before the protocol does, closes the connection and
   exits non-zero, even if the remote status was 0.
+- A finished copy waits up to thirty seconds for the far end to end the
+  session. A far end that stays alive but never ends it — answering TCP
+  keepalive but sending no session end — is cut off at that deadline, like a
+  failed copy, and exits non-zero.
 - `--progress` shows one line for the whole copy on standard output: bytes on
   the session (after compression), rate, time and file counts. There is no
   percentage. `--debug` logs the connection.

@@ -19,6 +19,13 @@ module AgeSh
     # How long a failed copy waits for the far end's status before it gives up.
     FAILURE_DRAIN = 2.seconds
 
+    # How long a finished copy waits for the far end to end the session. TCP
+    # keepalive cuts off a black-holed peer in about thirty seconds (15 s idle,
+    # then 3 probes 5 s apart), but a far end that stays alive and never ends
+    # the session answers the probes, so this bounds that wait to the same
+    # thirty seconds rather than letting it hang the copy forever.
+    SUCCESS_DRAIN = 30.seconds
+
     # The lowest bandwidth limit rsync accepts, in bytes per second.
     BWLIMIT_MIN = 512_i64
 
@@ -373,7 +380,13 @@ module AgeSh
       begin
         status = transfer(stream, options, plan)
         stream.close
-        stream.drain
+        unless stream.drain(SUCCESS_DRAIN)
+          # A far end that stays alive but never ends the session would hang the
+          # copy forever, so it is treated as a failed drain: the failure path
+          # reports the error and exits non-zero.
+          raise IO::Error.new("the far end never ended the session " \
+                              "(no session end within #{SUCCESS_DRAIN.total_seconds.round(0).to_i} seconds)")
+        end
         if failure = rekey_failure
           raise failure
         end
