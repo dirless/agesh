@@ -20,8 +20,21 @@ OOMPolicy=continue
 # The server runs as root: it forks a session for the account that logs in and
 # drops to that account's uid, gid and groups itself.
 #
-# There is deliberately no sandboxing here. Every login session is a child of
-# this service, so it inherits the unit's restrictions. NoNewPrivileges= and
+# Every login session is a child of this service, so it inherits the unit's
+# restrictions. The directives below are the ones that cost a session nothing:
+# the server and the shells it execs never write kernel tunables, load kernel
+# modules, manage control groups or set the clock; nothing here uses a
+# non-native syscall ABI or the personality() syscall; and 0022 is the default
+# umask, only made explicit.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0022
+#
+# There is deliberately no stronger sandboxing here. NoNewPrivileges= and
 # RestrictSUIDSGID= would break sudo, su and passwd; ProtectHome=,
 # ProtectSystem= and PrivateTmp= would give users a different file system than
 # the one they log in to; PrivateDevices= and DevicePolicy= risk the PTYs;
