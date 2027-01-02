@@ -78,6 +78,13 @@ module AgeSh
         @user_lookup || ->(name : String) { UserInfo.lookup(name, -> { @socket.closed? }) }
       end
 
+      # A record that is not sealed under the data tag is refused, like the
+      # authentication ones: a peer must not be able to slip a session-end,
+      # exit-code, rekey or undefined tag into the setup phase.
+      private def check_setup_tag(tag : UInt8) : Nil
+        tag == Constants::TAG_DATA || raise Error.new("Session setup failed: unexpected record tag 0x#{tag.to_s(16)}")
+      end
+
       def run : Nil
         # Phase 1: Handshake, which also makes the server prove it holds its
         # long-term host key to the client.
@@ -105,7 +112,8 @@ module AgeSh
 
         # Phase 3: Read next message to determine session type
         encrypted_setup = Framer.read_message(@socket)
-        _, setup_data = transport.recv_record(encrypted_setup)
+        tag, setup_data = transport.recv_record(encrypted_setup)
+        check_setup_tag(tag)
 
         msg_type = setup_data[0]?
 

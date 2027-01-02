@@ -244,6 +244,142 @@ ensure
   right.try(&.close) rescue nil
 end
 
+# Raised by the tag specs when a side never answers, so a regression fails the
+# test instead of hanging the suite.
+private class AuthTagNoAnswer < Exception
+end
+
+# Tags a peer must not be able to use for an authentication record.
+private AUTH_WRONG_TAGS = [
+  AgeSh::Constants::TAG_SESSION_END,
+  AgeSh::Constants::TAG_EXIT_CODE,
+  AgeSh::Constants::TAG_REKEY_REQUEST,
+  0x7f_u8,
+]
+
+# Runs the real client against a scripted server that sends the challenge
+# under `tag` instead of TAG_DATA. Returns the client's error, if any.
+private def run_client_with_challenge_tag(identity : AgeSh::Client::Identity, tag : UInt8) : Exception?
+  left, right = UNIXSocket.pair
+  client_io = DuplexIO.new(left, left)
+  server_io = DuplexIO.new(right, right)
+  key = Random::Secure.random_bytes(32)
+  client_transport = AuthFlow.client_transport(key)
+  server_transport = AuthFlow.server_transport(key)
+  transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+  spawn do
+    AgeSh::Framer.read_message(server_io)
+    message, _ = seal_challenge(identity, challenge_plaintext(Random::Secure.random_bytes(32), transcript))
+    AgeSh::Framer.write_frame(server_io, server_transport.send_frame(tag, message))
+  rescue
+    nil
+  end
+  begin
+    AgeSh::Authentication.client(client_transport, client_io, transcript, "testuser", identity)
+    nil
+  rescue ex
+    ex
+  end
+ensure
+  left.try(&.close) rescue nil
+  right.try(&.close) rescue nil
+end
+
+# Runs the real client against a scripted server that answers correctly up to
+# the challenge and then sends the result under `tag` instead of TAG_DATA.
+# Returns the client's error, if any.
+private def run_client_with_result_tag(identity : AgeSh::Client::Identity, tag : UInt8) : Exception?
+  left, right = UNIXSocket.pair
+  server_io = DuplexIO.new(right, right)
+  key = Random::Secure.random_bytes(32)
+  server = AuthFlow.server_transport(key)
+  transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+  spawn do
+    AgeSh::Framer.read_message(server_io)
+    message, _ = seal_challenge(identity, challenge_plaintext(Random::Secure.random_bytes(32), transcript))
+    AgeSh::Framer.write_frame(server_io, server.send_frame(AgeSh::Constants::TAG_DATA, message))
+    AgeSh::Framer.read_message(server_io)
+    result = AgeSh::Messages.write_auth_result(true, confirmation: Random::Secure.random_bytes(32))
+    AgeSh::Framer.write_frame(server_io, server.send_frame(tag, result))
+  rescue
+    nil
+  end
+  begin
+    AgeSh::Authentication.client(
+      AuthFlow.client_transport(key), DuplexIO.new(left, left), transcript, "testuser", identity)
+    nil
+  rescue ex
+    ex
+  end
+ensure
+  left.try(&.close) rescue nil
+  right.try(&.close) rescue nil
+end
+
+# Runs the real server against a client that sends its request under `tag`
+# instead of TAG_DATA. Returns what the server raised, if anything.
+private def run_server_with_request_tag(identity : AgeSh::Client::Identity, tag : UInt8) : Exception?
+  left, right = UNIXSocket.pair
+  client_io = DuplexIO.new(left, left)
+  key = Random::Secure.random_bytes(32)
+  client = AuthFlow.client_transport(key)
+  transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+  done = Channel(Exception?).new(1)
+  spawn do
+    AgeSh::Authentication.server(
+      AuthFlow.server_transport(key), DuplexIO.new(right, right), transcript,
+      AuthFlow.fixed_resolver("/nonexistent"))
+    done.send(nil)
+  rescue ex
+    done.send(ex)
+  end
+  request = AgeSh::Messages.write_auth_request("testuser", identity.public_key)
+  AgeSh::Framer.write_frame(client_io, client.send_frame(tag, request))
+  select
+  when error = done.receive
+    error
+  when timeout(5.seconds)
+    raise AuthTagNoAnswer.new("the server never answered the request")
+  end
+ensure
+  left.try(&.close) rescue nil
+  right.try(&.close) rescue nil
+end
+
+# Runs the real server against a client that answers the challenge under `tag`
+# instead of TAG_DATA. Returns what the server raised, if anything.
+private def run_server_with_response_tag(identity : AgeSh::Client::Identity, tag : UInt8) : Exception?
+  left, right = UNIXSocket.pair
+  client_io = DuplexIO.new(left, left)
+  key = Random::Secure.random_bytes(32)
+  client = AuthFlow.client_transport(key)
+  server = AuthFlow.server_transport(key)
+  transcript = Random::Secure.random_bytes(AgeSh::Crypto::Transcript::DIGEST_SIZE)
+  done = Channel(Exception?).new(1)
+  spawn do
+    AgeSh::Authentication.server(
+      server, DuplexIO.new(right, right), transcript,
+      AuthFlow.fixed_resolver("/nonexistent"))
+    done.send(nil)
+  rescue ex
+    done.send(ex)
+  end
+  request = AgeSh::Messages.write_auth_request("testuser", identity.public_key)
+  AgeSh::Framer.write_frame(client_io, client.send_frame(AgeSh::Constants::TAG_DATA, request))
+  AgeSh::Framer.read_message(client_io) # the challenge
+  response = AgeSh::Messages.write_auth_response(Random::Secure.random_bytes(32))
+  AgeSh::Framer.write_frame(client_io, client.send_frame(tag, response))
+  select
+  when error = done.receive
+    error
+  when timeout(5.seconds)
+    raise AuthTagNoAnswer.new("the server never answered the response")
+  end
+ensure
+  left.try(&.close) rescue nil
+  right.try(&.close) rescue nil
+end
+
 describe AgeSh::Authentication do
   it "refuses an auth response of the wrong size or type with AgeSh::Error" do
     identity = spec_identity
@@ -712,6 +848,44 @@ describe AgeSh::Authentication do
       # Read in full, then judged as a malformed request, not as too large.
       assert_includes error.message.to_s, "Malformed auth request"
       assert_equal frame.size, input.pos
+    end
+  end
+end
+
+describe "record tags on the authentication records" do
+  it "the client refuses a challenge sealed under a wrong tag" do
+    identity = spec_identity
+    AUTH_WRONG_TAGS.each do |tag|
+      error = run_client_with_challenge_tag(identity, tag)
+      assert_instance_of AgeSh::Error, error
+      assert_includes error.try(&.message).to_s, "unexpected record tag"
+    end
+  end
+
+  it "the client refuses a result sealed under a wrong tag" do
+    identity = spec_identity
+    AUTH_WRONG_TAGS.each do |tag|
+      error = run_client_with_result_tag(identity, tag)
+      assert_instance_of AgeSh::Error, error
+      assert_includes error.try(&.message).to_s, "unexpected record tag"
+    end
+  end
+
+  it "the server refuses a request sealed under a wrong tag" do
+    identity = spec_identity
+    AUTH_WRONG_TAGS.each do |tag|
+      error = run_server_with_request_tag(identity, tag)
+      assert_instance_of AgeSh::Error, error
+      assert_includes error.try(&.message).to_s, "unexpected record tag"
+    end
+  end
+
+  it "the server refuses a response sealed under a wrong tag" do
+    identity = spec_identity
+    AUTH_WRONG_TAGS.each do |tag|
+      error = run_server_with_response_tag(identity, tag)
+      assert_instance_of AgeSh::Error, error
+      assert_includes error.try(&.message).to_s, "unexpected record tag"
     end
   end
 end

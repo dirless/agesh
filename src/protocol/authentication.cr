@@ -23,6 +23,13 @@ module AgeSh
     # that serves connections hands every attempt the throttle of its listener.
     ATTEMPT_LOG = Server::LogThrottle.new(60.seconds)
 
+    # A record that is not sealed under the data tag is refused: a peer must
+    # not be able to slip a session-end, exit-code, rekey or undefined tag
+    # into the authentication phase.
+    private def self.check_data_tag(tag : UInt8) : Nil
+      tag == Constants::TAG_DATA || raise Error.new("Auth failed: unexpected record tag 0x#{tag.to_s(16)}")
+    end
+
     # Client-side authentication. Proves possession of the identity's secret
     # key. `transcript` is H2. Raises Error on auth failure.
     def self.client(
@@ -38,7 +45,8 @@ module AgeSh
 
       # Read auth challenge (or rejection if key is unauthorized)
       encrypted_challenge = Framer.read_message(io, Messages::MAX_AUTH_CHALLENGE_FRAME)
-      _, challenge_data = transport.recv_record(encrypted_challenge)
+      tag, challenge_data = transport.recv_record(encrypted_challenge)
+      check_data_tag(tag)
       first = challenge_data[0]?
       raise Error.new("Auth failed: empty auth payload") unless first
       if first == Constants::MSG_AUTH_RESULT
@@ -77,7 +85,8 @@ module AgeSh
 
       # Read auth result and verify the server's key confirmation
       encrypted_result = Framer.read_message(io, Messages::MAX_AUTH_RESULT_FRAME)
-      _, result_data = transport.recv_record(encrypted_result)
+      tag, result_data = transport.recv_record(encrypted_result)
+      check_data_tag(tag)
       success, message, confirmation = Messages.read_auth_result(result_data)
       raise Error.new("Auth failed: #{Sanitize.text(message)}") unless success
       expected_confirmation = Crypto::Transcript.confirmation(transport.recv, transcript)
@@ -126,7 +135,8 @@ module AgeSh
     ) : String
       # Read auth request
       encrypted_request = Framer.read_message(io, Messages::MAX_AUTH_REQUEST_FRAME)
-      _, request_data = transport.recv_record(encrypted_request)
+      tag, request_data = transport.recv_record(encrypted_request)
+      check_data_tag(tag)
       username, pubkey_str = begin
         Messages.read_auth_request(request_data)
       rescue ex : Error
@@ -170,7 +180,8 @@ module AgeSh
 
       # Read response
       encrypted_response = Framer.read_message(io, Messages::MAX_AUTH_RESPONSE_FRAME)
-      _, response_data = transport.recv_record(encrypted_response)
+      tag, response_data = transport.recv_record(encrypted_response)
+      check_data_tag(tag)
       response = Messages.read_auth_response(response_data)
 
       # Verify the proof is the MAC over this challenge and H2
