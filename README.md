@@ -126,7 +126,8 @@ Settings can also go in a TOML file passed with `-c`. See [`agesh-server.toml.ex
 
 If a login is refused, check the server log. Common causes:
 
-- `~/.age`, `authorized_keys` or the home directory is writable by other users.
+- `~/.age`, `authorized_keys`, the home directory or any directory above it is
+  writable by other users.
 - The key is not an `age1pq1...` key. Classical `age1...` keys are not supported.
 - The account is expired, or its shell is `nologin` or `false`.
 - `age-cp` only: the account has a restricted or unusual shell.

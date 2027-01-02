@@ -33,6 +33,34 @@ private def with_authorized_keys(contents : String, &)
   end
 end
 
+# Runs the block with a synthetic tree standing in for a home under a parent
+# the block can alter: `base` is a directory the block chmods or chowns to
+# exercise the checks on the directories above the home, `home` a home
+# directory inside it with an `.age` directory, and `path` the key file in
+# that `.age`, which the block writes itself. Restores what it changed and
+# removes the tree afterwards.
+private def with_ancestor_tree(&)
+  seed = Random.rand(1_000_000)
+  base = File.join(Dir.tempdir, "agesh-ak-anc-#{seed}")
+  home = File.join(base, "home")
+  dir = File.join(home, ".age")
+  path = File.join(dir, "authorized_keys")
+  Dir.mkdir(base, 0o755)
+  Dir.mkdir(home, 0o700)
+  Dir.mkdir(dir, 0o700)
+  begin
+    yield base, home, path
+  ensure
+    File.chmod(home, 0o700)
+    File.chmod(dir, 0o700)
+    File.chmod(base, 0o755)
+    File.delete(path) if File.exists?(path)
+    Dir.delete(dir)
+    Dir.delete(home)
+    Dir.delete(base)
+  end
+end
+
 # Comment lines without end, as a file still being appended to would look.
 private class EndlessIO < IO
   getter served = 0
@@ -409,6 +437,137 @@ describe AgeSh::AuthorizedKeys do
         File.write(path, "#{key}\n#{comment}x\n")
         refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
         assert AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
+      end
+    end
+  end
+
+  describe "ancestors above the home" do
+    it "refuses a home reached through a symbolic link above it, even when the target holds a valid key" do
+      # The finding's attack: a component above the home is a link the
+      # attacker planted in a parent they can write, pointing into a tree
+      # whose authorized_keys is valid, so the walk would read keys from
+      # somewhere other than the account's home. Every component of the home
+      # is opened with O_NOFOLLOW against the descriptor of the one above, so
+      # the link is refused whatever it points at.
+      key = age_recipient(0_u8)
+      target_seed = Random.rand(1_000_000)
+      target = File.join(Dir.tempdir, "agesh-ak-anctarget-#{target_seed}")
+      Dir.mkdir(target, 0o700)
+      Dir.mkdir(File.join(target, "home"), 0o700)
+      Dir.mkdir(File.join(target, "home", ".age"), 0o700)
+      File.write(File.join(target, "home", ".age", "authorized_keys"), "#{key}\n")
+      File.chmod(File.join(target, "home", ".age", "authorized_keys"), 0o600)
+      begin
+        with_ancestor_tree do |base, _home, _path|
+          File.symlink(target, File.join(base, "link"))
+          redirected = File.join(base, "link", "home", ".age", "authorized_keys")
+          begin
+            refute AgeSh::AuthorizedKeys.authorized?(redirected, key, spec_uid)
+            assert AgeSh::AuthorizedKeys.insecure_path_reason(redirected, spec_uid)
+          ensure
+            File.delete(File.join(base, "link"))
+          end
+        end
+      ensure
+        File.delete(File.join(target, "home", ".age", "authorized_keys"))
+        Dir.delete(File.join(target, "home", ".age"))
+        Dir.delete(File.join(target, "home"))
+        Dir.delete(target)
+      end
+    end
+
+    it "refuses a home under a directory the group can write" do
+      # A directory above the home is group-writable: anyone in the group can
+      # replace the home entry there and plant a .age of their own, so the
+      # walk refuses it like it refuses a writable home.
+      key = age_recipient(0_u8)
+      with_ancestor_tree do |base, _home, path|
+        File.write(path, "#{key}\n")
+        File.chmod(path, 0o600)
+        File.chmod(base, 0o770)
+        refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+        assert AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
+      end
+    end
+
+    it "accepts a sticky world-writable directory above the home, like /tmp" do
+      # The sticky exception that makes /tmp work as a home applies above the
+      # home too: a sticky directory stops anyone from replacing the entry
+      # that is already there.
+      key = age_recipient(0_u8)
+      with_ancestor_tree do |base, _home, path|
+        File.write(path, "#{key}\n")
+        File.chmod(path, 0o600)
+        File.chmod(base, 0o1777)
+        assert AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+      end
+    end
+
+    it "refuses a home under a component that is not a directory" do
+      # A directory above the home is a plain file: the walk cannot go through
+      # it, and the refusal names it rather than passing it off as an absence.
+      key = age_recipient(0_u8)
+      with_ancestor_tree do |base, _home, _path|
+        blocker = File.join(base, "blocker")
+        File.write(blocker, "")
+        File.chmod(blocker, 0o600)
+        path = File.join(blocker, "home", ".age", "authorized_keys")
+        begin
+          refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+          assert AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
+        ensure
+          File.delete(blocker)
+        end
+      end
+    end
+
+    it "refuses a home named by more components than the walk allows" do
+      # The walk is bounded so the helper's work is: a home deeper than the
+      # cap is refused instead of walked component by component.
+      key = age_recipient(0_u8)
+      seed = Random.rand(1_000_000)
+      root = File.join(Dir.tempdir, "agesh-ak-deep-#{seed}")
+      dirs = [] of String
+      dir = root
+      Dir.mkdir(root, 0o700)
+      (AgeSh::AuthorizedKeys::MAX_WALK_DEPTH + 1).times do |i|
+        dir = File.join(dir, "d#{i}")
+        Dir.mkdir(dir, 0o700)
+        dirs << dir
+      end
+      age_dir = File.join(dir, ".age")
+      path = File.join(age_dir, "authorized_keys")
+      Dir.mkdir(age_dir, 0o700)
+      File.write(path, "#{key}\n")
+      File.chmod(path, 0o600)
+      begin
+        refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+        assert AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
+      ensure
+        File.delete(path)
+        Dir.delete(age_dir)
+        dirs.reverse_each { |deep| Dir.delete(deep) }
+        Dir.delete(root)
+      end
+    end
+
+    it "refuses an ancestor of the home owned by another account" do
+      # Whoever owns a directory above the home can replace the entries below
+      # it, so it must belong to the account the session is for or to root,
+      # like the home itself. Changing an owner needs root.
+      skip "needs root to own the ancestor as another account" unless LibC.geteuid == 0
+      key = age_recipient(0_u8)
+      with_ancestor_tree do |base, _home, path|
+        File.write(path, "#{key}\n")
+        File.chmod(path, 0o600)
+        assert AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+        File.chown(base, 65534)
+        begin
+          refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+          assert AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
+        ensure
+          File.chown(base, spec_uid)
+        end
       end
     end
   end
