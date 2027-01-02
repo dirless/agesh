@@ -212,6 +212,30 @@ describe AgeSh::Client::KnownHosts do
     end
   end
 
+  # `record` must not push the file past the cap `read_verified` enforces: one
+  # more pin near the limit would make every later lookup for every host raise
+  # until the file is edited by hand.
+  it "refuses a pin that would push the file past the cap" do
+    with_known_hosts do |path|
+      known = AgeSh::Client::KnownHosts.new(path)
+      cap = AgeSh::Client::KnownHosts::MAX_FILE_BYTES
+
+      # Under the cap on its own, with only a few bytes of room left, so the
+      # new pin line would tip the file over.
+      File.write(path, "#{'#' + "a" * (cap - 8)}\n")
+      File.chmod(path, 0o600)
+      assert_nil known.lookup("example.com", 2202)
+
+      error = assert_raises(AgeSh::Error) { known.record("example.com", 2202, "age1new") }
+      assert_includes error.message.to_s, "larger than"
+      assert_includes error.message.to_s, path
+
+      # The refused write left the file alone, and lookups still work.
+      assert_equal cap - 6, File.size(path)
+      assert_nil known.lookup("other.example", 2202)
+    end
+  end
+
   # Another local user who can write the pin file, or the directory holding it,
   # can choose which server key this client trusts, so both are refused instead
   # of quietly used.

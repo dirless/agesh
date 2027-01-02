@@ -91,7 +91,13 @@ module AgeSh
               "another connection was given a different key, so this one is refused")
           end
           content += "\n" unless content.empty? || content.ends_with?('\n')
-          write_atomically(dir, "#{content}#{label} #{public_key}\n")
+          updated = "#{content}#{label} #{public_key}\n"
+          if updated.bytesize > MAX_FILE_BYTES
+            raise Error.new(
+              "recording #{label} would make known_hosts #{@path} larger than " \
+              "#{MAX_FILE_BYTES} bytes; trim it before pinning another host")
+          end
+          write_atomically(dir, updated)
         end
       rescue ex : File::Error
         raise Error.new("cannot write known_hosts #{@path}: #{ex.message}")
