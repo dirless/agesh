@@ -28,17 +28,41 @@ end
 # accept. The identity is the one the session authenticates with.
 record CopySpecIdentity, identity : AgeSh::Client::Identity, path : String
 
+# One fresh identity per authentication: `Authentication.client` wipes the
+# private key of the identity it proves with, so a spec that opens more than
+# one session needs one identity per session.
+class CopySpecIdentitySet
+  @identities = [] of AgeSh::Client::Identity
+  getter path : String
+
+  def initialize(@path : String)
+  end
+
+  def next : AgeSh::Client::Identity
+    identity = AgeSh::Client::Identity.load(path)
+    @identities << identity
+    identity
+  end
+
+  def wipe_all : Nil
+    @identities.each(&.wipe)
+  end
+end
+
 # A server in this process: a TCP listener that serves each connection with the
 # agesh connection handler, against an authorized_keys file of the spec's own.
-# Yields the port and the client identity; the client's known hosts are a file
-# in the same private directory, reached through AGESH_KNOWN_HOSTS.
-def with_copy_server(& : Int32, CopySpecIdentity ->) : Nil
+# Yields the port and a set of fresh client identities (one per session: the
+# previous identity's private key is wiped when its session authenticates); the
+# client's known hosts are a file in the same private directory, reached
+# through AGESH_KNOWN_HOSTS.
+def with_copy_server(& : Int32, CopySpecIdentitySet ->) : Nil
   host_key = spec_host_key
   dir = File.tempname("agesh-copy-spec")
   Dir.mkdir_p(dir, 0o700)
-  identity = copy_spec_identity(dir)
+  seed = copy_spec_identity(dir)
+  identities = CopySpecIdentitySet.new(seed.path)
   key_path = File.join(dir, "authorized_keys")
-  File.write(key_path, "#{identity.identity.public_key}\n")
+  File.write(key_path, "#{seed.identity.public_key}\n")
   File.chmod(key_path, 0o600)
 
   listener = TCPServer.new("127.0.0.1", 0)
@@ -68,8 +92,9 @@ def with_copy_server(& : Int32, CopySpecIdentity ->) : Nil
   previous = ENV["AGESH_KNOWN_HOSTS"]?
   ENV["AGESH_KNOWN_HOSTS"] = File.join(dir, "known_hosts")
   begin
-    yield port, identity
+    yield port, identities
   ensure
+    identities.wipe_all
     if previous
       ENV["AGESH_KNOWN_HOSTS"] = previous
     else

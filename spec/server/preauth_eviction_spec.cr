@@ -84,7 +84,14 @@ private class Harness
 
   def login(source : String) : Socket
     client = connect(source)
-    log_in(client, @host_key, @identity)
+    # Authentication.client wipes the identity's private key once the
+    # challenge has been opened, so every login proves with a fresh identity
+    # whose public key is appended to the authorized_keys file first.
+    identity = spec_identity
+    File.open(@path, "a") do |file|
+      file.puts(identity.public_key)
+    end
+    log_in(client, @host_key, identity)
     client
   end
 

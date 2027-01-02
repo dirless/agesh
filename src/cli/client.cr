@@ -55,6 +55,7 @@ module AgeSh
     # prints peer-safe text and exits; nothing here returns normally.
     private def self.run_session(config : Client::Config, identity : Client::Identity) : Nil
       socket : TCPSocket? = nil
+      transport : Transport::Session? = nil
       begin
         socket = TCPSocket.new(config.host, config.port, connect_timeout: CONNECT_TIMEOUT)
         socket.tcp_nodelay = true
@@ -71,8 +72,10 @@ module AgeSh
           # A host key that changed aborts here, before any credentials are sent.
           known_hosts = Client::KnownHosts.new(File.expand_path(config.known_hosts_file, home: true))
           session, transcript = Client::Connect.establish(socket, config.host, config.port, known_hosts, strict: config.strict_host_keys?)
+          transport = session
 
-          # Phase 2: Authenticate
+          # Phase 2: Authenticate. Authentication wipes the identity's private
+          # key once the challenge has been opened.
           Authentication.client(session, socket, transcript, config.username, identity)
 
           # Phase 3: Session setup
@@ -108,6 +111,10 @@ module AgeSh
         LibC.exit(1)
       ensure
         socket.try(&.close) rescue nil
+        # The transport keys live only for the session's length; zeroize them
+        # before the process exits so a core dump cannot carry them.
+        transport.try(&.wipe) rescue nil
+        identity.wipe
       end
     end
 

@@ -23,12 +23,12 @@ describe "age-cp direct copies over a real session" do
         options = copy_spec_options(user, port)
 
         push = AgeSh::CopyCLI::DirectPlan.new(true, "127.0.0.1", port, user, "#{src}/", remote)
-        assert_equal 0, AgeSh::CopyCLI.run_direct_copy(options, push, client.identity)
+        assert_equal 0, AgeSh::CopyCLI.run_direct_copy(options, push, client.next)
         assert_equal copy_spec_snapshot(src), copy_spec_snapshot(remote)
 
         pull = AgeSh::CopyCLI::DirectPlan.new(false, "127.0.0.1", port, user, back, "#{remote}/")
         Dir.mkdir_p(back)
-        assert_equal 0, AgeSh::CopyCLI.run_direct_copy(options, pull, client.identity)
+        assert_equal 0, AgeSh::CopyCLI.run_direct_copy(options, pull, client.next)
         assert_equal copy_spec_snapshot(src), copy_spec_snapshot(back)
       ensure
         FileUtils.rm_rf(src) rescue nil
@@ -50,7 +50,7 @@ describe "age-cp direct copies over a real session" do
         File.write(source, content)
         dest = File.join(dir, "copy.bin")
         plan = AgeSh::CopyCLI::DirectPlan.new(false, "127.0.0.1", port, user, dest, source)
-        assert_equal 0, AgeSh::CopyCLI.run_direct_copy(copy_spec_options(user, port), plan, client.identity)
+        assert_equal 0, AgeSh::CopyCLI.run_direct_copy(copy_spec_options(user, port), plan, client.next)
         assert_equal content, File.read(dest).to_slice
       ensure
         FileUtils.rm_rf(dir) rescue nil
@@ -77,7 +77,7 @@ describe "age-cp direct copies over a real session" do
         File.write(File.join(src, "file.bin"), small)
 
         plan = AgeSh::CopyCLI::DirectPlan.new(true, "127.0.0.1", port, user, "#{src}/", "#{remote}/")
-        assert_equal 0, AgeSh::CopyCLI.run_direct_copy(copy_spec_options(user, port), plan, client.identity)
+        assert_equal 0, AgeSh::CopyCLI.run_direct_copy(copy_spec_options(user, port), plan, client.next)
         assert_equal small, File.read(File.join(remote, "file.bin")).to_slice
       ensure
         FileUtils.rm_rf(dir) rescue nil
@@ -104,7 +104,7 @@ describe "age-cp direct copies over a real session" do
           Dir.mkdir_p(sink)
           sinks << sink
           plan = AgeSh::CopyCLI::DirectPlan.new(false, "127.0.0.1", port, user, sink, "#{src}/")
-          assert_equal 0, AgeSh::CopyCLI.run_direct_copy(copy_spec_options(user, port, args), plan, client.identity)
+          assert_equal 0, AgeSh::CopyCLI.run_direct_copy(copy_spec_options(user, port, args), plan, client.next)
           sink
         end
 
@@ -136,7 +136,7 @@ describe "age-cp direct copies over a real session" do
       Dir.mkdir_p(dir)
       begin
         plan = AgeSh::CopyCLI::DirectPlan.new(false, "127.0.0.1", port, user, dir, File.join(dir, "absent"))
-        refute_equal 0, AgeSh::CopyCLI.run_direct_copy(copy_spec_options(user, port), plan, client.identity)
+        refute_equal 0, AgeSh::CopyCLI.run_direct_copy(copy_spec_options(user, port), plan, client.next)
       ensure
         FileUtils.rm_rf(dir) rescue nil
       end

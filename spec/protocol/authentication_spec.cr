@@ -662,17 +662,21 @@ describe AgeSh::Authentication do
         assert_equal 4, input.pos
       end
 
-      server = AuthFlow.server_transport(key)
       plaintext = Bytes.new(AgeSh::Constants::CHALLENGE_SIZE + AgeSh::Crypto::Transcript::DIGEST_SIZE)
       transcript.copy_to(plaintext[AgeSh::Constants::CHALLENGE_SIZE, AgeSh::Crypto::Transcript::DIGEST_SIZE])
-      enc, sealed, _, _ = AgeSh::Crypto::KemWrap.seal(plaintext, identity.public_bytes, AgeSh::Crypto::KemWrap::AUTH)
-      challenge = server.send_frame(AgeSh::Constants::TAG_DATA, AgeSh::Messages.write_auth_challenge(enc, sealed)).dup
       {result_bound + 1, result_bound + 4096, UInt32::MAX}.each do |length|
         # The client's transport must be fresh for every attempt, and so must
-        # the server's, as the challenge was sealed under counter 0.
+        # the server's, as the challenge was sealed under counter 0. So must
+        # the identity: Authentication.client wipes the private key once it
+        # has opened the challenge, and a wiped key cannot open another
+        # challenge, so every attempt builds its own challenge and identity.
+        attempt_identity = spec_identity
+        attempt_server = AuthFlow.server_transport(key)
+        enc, sealed, _, _ = AgeSh::Crypto::KemWrap.seal(plaintext, attempt_identity.public_bytes, AgeSh::Crypto::KemWrap::AUTH)
+        challenge = attempt_server.send_frame(AgeSh::Constants::TAG_DATA, AgeSh::Messages.write_auth_challenge(enc, sealed)).dup
         input = spec_stream_with_header(challenge, length.to_u32)
         error = assert_raises(AgeSh::Error) do
-          AgeSh::Authentication.client(AuthFlow.client_transport(key), DuplexIO.new(input, IO::Memory.new), transcript, "alice", identity)
+          AgeSh::Authentication.client(AuthFlow.client_transport(key), DuplexIO.new(input, IO::Memory.new), transcript, "alice", attempt_identity)
         end
         assert_includes error.message.to_s, "Frame too large: #{length} > #{result_bound}"
         assert_equal challenge.size + 4, input.pos

@@ -159,6 +159,7 @@ module AgeSh
       ident = Client::Identity.load_or_exit(File.expand_path(identity))
 
       socket : TCPSocket? = nil
+      transport : Transport::Session? = nil
       begin
         socket, transport = open_tunnel(host, port, username, ident, strict, command)
 
@@ -177,6 +178,10 @@ module AgeSh
         LibC.exit(1)
       ensure
         socket.try(&.close) rescue nil
+        # The transport keys live only for the transfer; zeroize them before
+        # the process exits so a core dump cannot carry them.
+        transport.try(&.wipe) rescue nil
+        ident.wipe
       end
     end
 
@@ -190,6 +195,7 @@ module AgeSh
                          ident : Client::Identity, strict : Bool,
                          command : Array(String)) : {TCPSocket, Transport::Session}
       socket = TCPSocket.new(host, port, connect_timeout: CONNECT_TIMEOUT)
+      transport : Transport::Session? = nil
       begin
         socket.tcp_nodelay = true
         # Dead-peer detection from here on: a copy can idle while the peer
@@ -207,7 +213,8 @@ module AgeSh
           known_hosts = Client::KnownHosts.new(Client::KnownHosts.default_path)
           session, transcript = Client::Connect.establish(socket, host, port, known_hosts, strict: strict)
 
-          # Phase 2: Authenticate
+          # Phase 2: Authenticate. Authentication wipes the identity's private
+          # key once the challenge has been opened.
           Authentication.client(session, socket, transcript, username, ident)
 
           # Phase 3: Exec setup
@@ -216,8 +223,11 @@ module AgeSh
         end
 
         socket.read_timeout = nil
-        {socket, transport}
+        {socket, transport.as(Transport::Session)}
       rescue ex
+        # The socket may be dead by now, but a failed setup can leave a live
+        # transport behind: zeroize its keys before the caller gives up on it.
+        transport.try(&.wipe) rescue nil
         socket.close rescue nil
         raise ex
       end

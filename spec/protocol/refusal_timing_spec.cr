@@ -48,11 +48,13 @@ end
 
 describe "the refusal after a valid proof" do
   it "takes the same time whether the user or the key file is missing" do
-    identity = spec_identity
     uid = LibC.getuid
 
-    unknown_user, accepted_a = exchange(->(_name : String) { nil.as({String, LibC::UidT}?) }, identity)
-    no_file, accepted_b = exchange(->(_name : String) { {"/nonexistent-agesh/.age/authorized_keys", uid}.as({String, LibC::UidT}?) }, identity)
+    # A fresh identity per exchange: Authentication.client wipes the private
+    # key once the challenge has been opened, and a wiped key cannot answer
+    # the next challenge.
+    unknown_user, accepted_a = exchange(->(_name : String) { nil.as({String, LibC::UidT}?) }, spec_identity)
+    no_file, accepted_b = exchange(->(_name : String) { {"/nonexistent-agesh/.age/authorized_keys", uid}.as({String, LibC::UidT}?) }, spec_identity)
 
     [{unknown_user, accepted_a}, {no_file, accepted_b}].each do |elapsed, accepted|
       refute accepted
@@ -64,11 +66,12 @@ describe "the refusal after a valid proof" do
 
   it "takes the same time for an unlisted key, and does not delay success" do
     identity = spec_identity
-    other = spec_identity.public_key
     uid = LibC.getuid
 
-    keys_file(other) do |path|
-      elapsed, accepted = exchange(->(_name : String) { {path, uid}.as({String, LibC::UidT}?) }, identity)
+    # Every exchange proves with a fresh identity: Authentication.client
+    # wipes the private key once the challenge has been opened.
+    keys_file(identity.public_key) do |path|
+      elapsed, accepted = exchange(->(_name : String) { {path, uid}.as({String, LibC::UidT}?) }, spec_identity)
       refute accepted
       assert elapsed >= 290.milliseconds, "refused after only #{elapsed.total_milliseconds}ms"
       assert elapsed < 600.milliseconds
@@ -82,23 +85,21 @@ describe "the refusal after a valid proof" do
   end
 
   it "waits for the next multiple when the lookup took longer" do
-    identity = spec_identity
     slow = ->(_name : String) do
       sleep 130.milliseconds
       nil.as({String, LibC::UidT}?)
     end
-    elapsed, accepted = exchange(slow, identity, 100.milliseconds)
+    elapsed, accepted = exchange(slow, spec_identity, 100.milliseconds)
     refute accepted
     assert elapsed >= 190.milliseconds, "refused after only #{elapsed.total_milliseconds}ms"
     assert elapsed < 400.milliseconds
   end
 
   it "refuses at the same moment when a lookup fails" do
-    identity = spec_identity
     failing = ->(_name : String) : {String, LibC::UidT}? do
       raise AgeSh::Server::Blocking::Failure.new("passwd lookup timed out")
     end
-    elapsed, accepted = exchange(failing, identity)
+    elapsed, accepted = exchange(failing, spec_identity)
     refute accepted
     assert elapsed >= 290.milliseconds
     assert elapsed < 600.milliseconds
