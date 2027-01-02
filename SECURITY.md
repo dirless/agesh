@@ -65,6 +65,15 @@ session, but the copy still trusts its bytes as little as the protocol allows:
 - The library refuses a read longer than its allocation ceiling (`max_alloc`,
   1 GiB by default) before allocating. That ceiling is high for a session that
   one peer can drive, so a lower limit is a candidate for a later change.
+- A receiver's block list is bounded per requested file: the sending end holds
+  at most 1,048,576 of its rows -- about 130 to 160 MB of blocks -- and parses
+  at most that many, whatever total the list describes. A list declaring more
+  rows is not held at all: the rows are drained without being retained and the
+  file is sent whole instead, so a destination basis larger than about 128 GiB
+  still copies, just without delta compression. The wire bounds cap any single
+  list at 16,777,216 rows, which is the most a peer can make one file's drain
+  read, and a block shorter than the builder's 700-byte minimum is refused
+  wherever the file's size is named, which the sender always does.
 - Symbolic links are written as sent unless `--safe-links` is given, the same
   as stock rsync. A link that points outside the destination can be created, and
   a name below it is never written through it. Pass `--safe-links` when the
