@@ -58,6 +58,33 @@ describe "age-cp direct copies over a real session" do
     end
   end
 
+  it "pushes a small file over a much larger one already at the destination" do
+    skip copy_spec_far_end_skip_reason.to_s if copy_spec_far_end_skip_reason
+    with_copy_server do |port, client|
+      user = copy_spec_username
+      dir = File.tempname("agesh-copy-shrink")
+      src = File.join(dir, "src")
+      remote = File.join(dir, "remote")
+      begin
+        Dir.mkdir_p(src)
+        Dir.mkdir_p(remote)
+        # The block list describes the copy at the destination, which is
+        # routinely far larger than the file replacing it -- a rotation, a
+        # config shrunk -- and the sender must not refuse the list for that
+        # (issue 84); stock rsync completes the same transfer.
+        File.write(File.join(remote, "file.bin"), Random::Secure.random_bytes(2 * 1024 * 1024))
+        small = Random::Secure.random_bytes(8 * 1024)
+        File.write(File.join(src, "file.bin"), small)
+
+        plan = AgeSh::CopyCLI::DirectPlan.new(true, "127.0.0.1", port, user, "#{src}/", "#{remote}/")
+        assert_equal 0, AgeSh::CopyCLI.run_direct_copy(copy_spec_options(user, port), plan, client.identity)
+        assert_equal small, File.read(File.join(remote, "file.bin")).to_slice
+      ensure
+        FileUtils.rm_rf(dir) rescue nil
+      end
+    end
+  end
+
   it "leaves device nodes and fifos out unless -D is given" do
     skip copy_spec_far_end_skip_reason.to_s if copy_spec_far_end_skip_reason
     with_copy_server do |port, client|
