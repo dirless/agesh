@@ -44,6 +44,15 @@ private record E2ESession,
   reader : AgeSh::RecordReader,
   finished : Channel(Nil)
 
+# Waits (bounded) for a spec's connection fiber to finish, so the lines it
+# writes as it ends are written before the spec does.
+private def wait_for_fiber(done : Channel(Nil)) : Nil
+  select
+  when done.receive
+  when timeout(10.seconds)
+  end
+end
+
 # Runs the real client phases (handshake, authentication, exec setup) against a
 # `Connection` serving the other end of a loopback TCP pair, and yields once the
 # session is ready. `command` is the argv the server executes.
@@ -73,12 +82,19 @@ private def with_e2e_session(command : Array(String)?, shell : String? = nil, re
       server_socket, AgeSh::Server::Config.new(nologin_path: nologin_path, rekey_min_gap: rekey_gap), host_key, resolver, user_lookup: lookup)
 
     finished = Channel(Nil).new(1)
+    # The fiber also signals `done` once it is entirely finished, including
+    # the log lines it writes as it ends. The helper waits for that signal
+    # before the spec does: a line written after the spec ends lands in the
+    # log capture of whatever test runs next.
+    done = Channel(Nil).new(1)
     spawn do
       connection.run
       finished.send(nil)
     rescue ex
       AgeSh::Logger.debug("Connection spec handler error: #{ex.message}")
       finished.send(nil)
+    ensure
+      done.send(nil)
     end
 
     begin
@@ -107,6 +123,10 @@ private def with_e2e_session(command : Array(String)?, shell : String? = nil, re
       socket.close rescue nil
       server_socket.close rescue nil
       listener.close rescue nil
+      # The closing sockets above end the connection fiber, which logs whatever
+      # it has to say as it ends; wait for it so none of that is written after
+      # this spec is over.
+      wait_for_fiber(done)
     end
   end
 end
@@ -282,12 +302,18 @@ describe "exec session over a real TCP connection" do
   end
 end
 
+# The stream ended before the marker arrived: the child exited early without
+# sending it. A corrupt record or a broken socket raises something else, which
+# is a failure of the data path itself and never a fork-room skip.
+private class E2EStreamEnded < Exception
+end
+
 # Reads data records until the output holds `marker`.
 private def read_until(session : E2ESession, marker : String) : Nil
   dst = Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE)
   output = IO::Memory.new
   until output.to_s.includes?(marker)
-    record = session.reader.next(dst) || raise "the stream ended before #{marker}"
+    record = session.reader.next(dst) || raise E2EStreamEnded.new("the stream ended before #{marker}")
     output.write(record[1]) if record[0] == AgeSh::Constants::TAG_DATA
   end
 end
@@ -329,7 +355,11 @@ describe "a client that disconnects during an upload" do
         begin
           read_until(session, "half")
         rescue ex
-          if reason = spec_fork_room_skip_reason
+          # Only a stream that ends cleanly before the echo can be the child
+          # unable to fork cat; a corrupt record or a broken socket is a
+          # failure of the data path and must fail the spec even on a busy
+          # machine.
+          if ex.is_a?(E2EStreamEnded) && (reason = spec_fork_room_skip_reason)
             raise Minitest::Skip.new("the command could not start cat: #{reason}")
           end
           raise ex

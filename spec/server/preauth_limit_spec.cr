@@ -42,7 +42,7 @@ private def with_server(
     clients << client
     client
   end
-  begin
+  spec_quiesced_log do
     yield connect
   ensure
     clients.each { |client| client.close rescue nil }

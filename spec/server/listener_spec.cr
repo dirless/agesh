@@ -74,7 +74,7 @@ private def with_listener(&)
   server = TCPServer.new("127.0.0.1", 0)
   config = AgeSh::Server::Config.new(max_connections: 1, max_connections_per_address: 1)
   listener = AgeSh::Server::Listener.new(server, config, listener_host_key)
-  begin
+  spec_quiesced_log do
     yield listener, server, server.local_address.port
   ensure
     server.close rescue nil

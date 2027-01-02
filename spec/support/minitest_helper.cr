@@ -26,7 +26,7 @@ end
 # failing the spec on a full process table. `room` is how many free threads
 # the spec asks for, as a margin for the work it does itself.
 def spec_fork_room_skip_reason(room : Int64 = 32) : String?
-  limit = 1024_i64
+  limit = spec_fork_room_limit
   threads = 0_i64
   uid = LibC.getuid.to_s
   Dir.each_child("/proc") do |entry|
@@ -41,6 +41,57 @@ def spec_fork_room_skip_reason(room : Int64 = 32) : String?
     nil
   else
     "needs thread room under RLIMIT_NPROC: this user has #{threads} threads of #{limit}"
+  end
+end
+
+# The thread ceiling a fork a spec makes is measured against: the smaller of
+# the real RLIMIT_NPROC of the spec process (read with LibC.getrlimit) and the
+# cap every session child is held to (UserSession::RLIMIT_NPROC_MAX, read from
+# the server code so the check and the server cannot drift apart). The child's
+# forks — the cat and sleep an e2e script runs — are counted against its cap
+# however generous the system limit is, so a machine with the common 128 K or
+# unlimited limit still binds at the cap; a machine whose real limit is below
+# the cap binds at that. RLIM_INFINITY (~0 on a 64-bit platform, reading back
+# as -1) leaves no system ceiling, so the cap is the only limit, and a failed
+# getrlimit is treated the same way.
+private def spec_fork_room_limit : Int64
+  cap = AgeSh::UserSession::RLIMIT_NPROC_MAX.to_i64
+  rlim = uninitialized LibC::Rlimit
+  return cap unless LibC.getrlimit(LibC::RLIMIT_NPROC, pointerof(rlim)) == 0
+  cur = rlim.rlim_cur.to_i64
+  return cap if cur < 0
+  cur < cap ? cur : cap
+end
+
+# Runs `block` with the log captured at INFO. Before the previous log is put
+# back, the capture is given a chance to drain: a server-side connection
+# fiber writes its last lines (error, closed, penalty) when its client goes
+# away, and a line written after the spec ends lands in the log capture of
+# whichever test runs next, which is how a log-count assertion in a later
+# spec fails at random. The wait ends once the log has stopped growing.
+def spec_quiesced_log(& : IO::Memory ->) : Nil
+  io = IO::Memory.new
+  previous_io, previous_level = AgeSh::Logger.io, AgeSh::Logger.level
+  AgeSh::Logger.io = io
+  AgeSh::Logger.level = AgeSh::Logger::INFO
+  begin
+    yield io
+  ensure
+    stable_for = 0.milliseconds
+    lines = -1
+    deadline = Time.instant + 5.seconds
+    while Time.instant < deadline && stable_for < 150.milliseconds
+      sleep 25.milliseconds
+      current = io.to_s.lines.size
+      if current == lines
+        stable_for += 25.milliseconds
+      else
+        stable_for = 0.milliseconds
+        lines = current
+      end
+    end
+    AgeSh::Logger.io = previous_io
+    AgeSh::Logger.level = previous_level
   end
 end
 
