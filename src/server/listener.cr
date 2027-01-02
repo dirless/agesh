@@ -160,7 +160,7 @@ module AgeSh
       # slot already went to the newcomer.
       private def evict(victim : PreAuthSlot, newcomer : String) : Nil
         age = (@clock.call - victim.started).total_seconds.round(1)
-        if line = @refusal_log.line("evict", "Evicting an unauthenticated connection from #{victim.source} (open #{age}s) for one from #{newcomer}: #{@config.max_unauthenticated} unauthenticated connections open")
+        if line = @refusal_log.line("evict", "Evicting an unauthenticated connection from #{victim.source} (open #{age}s) for one from #{newcomer}: #{@config.max_unauthenticated} unauthenticated connections open", forensic: true)
           Logger.warn(line)
         end
         victim.socket.try(&.close) rescue nil
@@ -169,7 +169,7 @@ module AgeSh
       # Closes a refused client. The warning is rate-limited per reason, so a
       # flood of refused connections costs one line per interval, with a count.
       private def refuse(client : TCPSocket, client_addr : Socket::IPAddress, reason : String, detail : String) : Nil
-        if line = @refusal_log.line(reason, "Refusing connection from #{client_addr}: #{detail}")
+        if line = @refusal_log.line(reason, "Refusing connection from #{client_addr}: #{detail}", forensic: true)
           Logger.warn(line)
         end
         client.close rescue nil
@@ -179,7 +179,7 @@ module AgeSh
       # interval; the line that gets through says how many similar ones were
       # swallowed. `level` picks the log level, as in `Logger`.
       private def log_connection_line(key : String, message : String, level : Symbol = :info) : Nil
-        return unless line = @connection_log.line(key, message)
+        return unless line = @connection_log.line(key, message, forensic: true)
         case level
         when :warn
           Logger.warn(line)

@@ -588,7 +588,7 @@ module AgeSh
                  in .too_long?    then "has a name too long to look up"
                  in .done?        then "finished"
                  end
-        if line = FAILURE_LOG.line("#{what}:#{outcome.result}", "Refusing a login: the #{what} for #{Sanitize.text(subject)} #{reason}")
+        if line = FAILURE_LOG.line("#{what}:#{outcome.result}", "Refusing a login: the #{what} for #{Sanitize.text(subject)} #{reason}", forensic: true)
           Logger.error(line)
         end
         raise Failure.new("#{what} #{reason}")

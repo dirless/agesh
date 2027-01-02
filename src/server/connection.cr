@@ -150,7 +150,7 @@ module AgeSh
       # the interval; the line that gets through says how many similar ones
       # were swallowed, so a flood of failed handshakes stays cheap to log.
       private def log_connection_error(message : String) : Nil
-        return unless line = @error_log.line("connection-error", message)
+        return unless line = @error_log.line("connection-error", message, forensic: true)
         Logger.error(line)
       end
 

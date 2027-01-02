@@ -9,7 +9,7 @@ module AgeSh
       UNKNOWN_TAG_LOG = LogThrottle.new(60.seconds)
 
       def self.warn_unknown(tag : UInt8, throttle : LogThrottle = UNKNOWN_TAG_LOG) : Nil
-        if line = throttle.line("tag", "Unknown data channel tag: #{tag}")
+        if line = throttle.line("tag", "Unknown data channel tag: #{tag}", forensic: true)
           Logger.warn(line)
         end
       end
