@@ -119,8 +119,8 @@ describe AgeSh::Server::DataChannel do
       framed = Bytes.new(1 + 20_000, 'o'.ord.to_u8)
       framed[0] = AgeSh::Constants::TAG_DATA
       channel.send_bulk(framed)
-      channel.send_exec(AgeSh::Constants::TAG_EXIT_CODE, Bytes[3])
       channel.send_padded(AgeSh::Constants::TAG_DATA, Bytes.empty)
+      channel.send_exec(AgeSh::Constants::TAG_EXIT_CODE, Bytes[3])
 
       header = Bytes.new(4)
       sizes = [] of Int32
@@ -141,8 +141,8 @@ describe AgeSh::Server::DataChannel do
       reader = AgeSh::RecordReader.new(client_transport, peek)
       first = reader.next(data_channel_dst) || flunk "expected the data record"
       assert_equal 20_000, first[1].size
-      assert_equal({AgeSh::Constants::TAG_EXIT_CODE, Bytes[3]}, reader.next(data_channel_dst))
       assert_equal({AgeSh::Constants::TAG_DATA, Bytes.empty}, reader.next(data_channel_dst))
+      assert_equal({AgeSh::Constants::TAG_EXIT_CODE, Bytes[3]}, reader.next(data_channel_dst))
     end
   end
 
@@ -246,6 +246,40 @@ describe AgeSh::Server::DataChannel do
   ensure
     socket.try(&.close) rescue nil
     shell_socket.try(&.close) rescue nil
+  end
+
+  it "seals no record of any path after the exit code" do
+    server_transport, _client_transport = data_channel_transports
+    socket = SpecSocket.new
+    channel = AgeSh::Server::DataChannel.new(server_transport, socket)
+
+    channel.send_frame(AgeSh::Constants::TAG_DATA, "before".to_slice)
+    before = socket.wire.size
+    assert before > 0
+
+    bulk = Bytes.new(1 + 64, 'b'.ord.to_u8)
+    bulk[0] = AgeSh::Constants::TAG_DATA
+    prefaced = Bytes.new(1 + 64, 'p'.ord.to_u8)
+    prefaced[0] = AgeSh::Constants::TAG_STDERR
+
+    # The exit code is the server's session end: the client's output pump
+    # returns there and reads nothing more.
+    channel.send_exec(AgeSh::Constants::TAG_EXIT_CODE, Bytes[3])
+    ended = socket.wire.size
+    assert ended > before
+
+    # An abandoned exec output pump must not seal anything more, whatever
+    # path its record takes: one the client never reads makes its close reset
+    # the connection, losing the output and the status still on the way.
+    channel.send_bulk(bulk)
+    channel.send_prefaced(prefaced)
+    channel.send_frame(AgeSh::Constants::TAG_DATA, "after".to_slice)
+    channel.send_padded(AgeSh::Constants::TAG_DATA, Bytes.empty)
+    channel.send_exec(AgeSh::Constants::TAG_DATA, Bytes.empty)
+    channel.send_heartbeat
+    assert_equal ended, socket.wire.size
+  ensure
+    socket.try(&.close) rescue nil
   end
 
   it "seals nothing after the exit code when a rekey reply waits on the lock" do
