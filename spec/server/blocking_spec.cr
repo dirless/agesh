@@ -307,6 +307,23 @@ describe AgeSh::Server::Blocking do
     gate.close
   end
 
+  it "detaches its helpers, so an exited one leaves no thread behind" do
+    pool = new_pool
+    gate = Gate.new
+    before = Dir.children("/proc/self/task").size
+    done = call_async(pool, "a", BlockingSpecWork::GATE, gate.read_fd.to_i64)
+    sleep 50.milliseconds
+    gate.open
+    done.receive
+    500.times do
+      break if Dir.children("/proc/self/task").size <= before
+      sleep 10.milliseconds
+    end
+    assert Dir.children("/proc/self/task").size <= before
+    assert drained?(pool)
+    gate.close
+  end
+
   it "reports a name too long to be anyone's as such" do
     outcome = new_pool.call("x" * 300, BlockingSpecWork::NAP, arg: 1_i64)
     assert outcome.result.too_long?
