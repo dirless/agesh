@@ -44,10 +44,13 @@ module AgeSh
       getter path : String
 
       # `AGESH_KNOWN_HOSTS` overrides the default so both binaries (and tests)
-      # can point at one file without a flag on every command line.
+      # can point at one file without a flag on every command line. The value is
+      # expanded here, the single point both binaries read: `~` becomes the home
+      # directory and a relative path resolves against the working directory, so
+      # `agesh` and `age-cp` can never disagree about which file it is.
       def self.default_path : String
         if path = ENV["AGESH_KNOWN_HOSTS"]?
-          return path unless path.empty?
+          return File.expand_path(path, home: true) unless path.empty?
         end
         File.expand_path(Constants::DEFAULT_KNOWN_HOSTS, home: true)
       end
