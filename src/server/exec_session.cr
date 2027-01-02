@@ -71,6 +71,28 @@ module AgeSh
         raise Error.new("pipe(stderr) failed: #{Errno.value}")
       end
 
+      # A server started with 0-2 closed would have handed the pipes those
+      # numbers; the child closes the wrong ends and duplicates the right
+      # ones onto 0-2 below, so a pipe sitting on one of those numbers would
+      # be dup2'd onto itself (keeping FD_CLOEXEC, closing the stream at
+      # execve) or clobbered by an earlier dup2. Move every end out of the
+      # low range first (issue #158). The assignments are inlined because a
+      # StaticArray passed to a method is a copy: the new numbers would be
+      # lost while the old ones were already closed.
+      begin
+        stdin_fds[0] = ChildFds.relocate_low(stdin_fds[0])
+        stdin_fds[1] = ChildFds.relocate_low(stdin_fds[1])
+        stdout_fds[0] = ChildFds.relocate_low(stdout_fds[0])
+        stdout_fds[1] = ChildFds.relocate_low(stdout_fds[1])
+        stderr_fds[0] = ChildFds.relocate_low(stderr_fds[0])
+        stderr_fds[1] = ChildFds.relocate_low(stderr_fds[1])
+      rescue ex : Error
+        close_pipe(stdin_fds)
+        close_pipe(stdout_fds)
+        close_pipe(stderr_fds)
+        raise ex
+      end
+
       pid = LibC.fork
       if pid < 0
         close_pipe(stdin_fds)

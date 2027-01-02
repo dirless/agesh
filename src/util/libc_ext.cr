@@ -33,6 +33,9 @@ lib LibC
   {% end %}
 
   # Process control
+  # Crystal declares F_GETFD and F_SETFD but not F_DUPFD, which duplicates a
+  # descriptor onto the lowest free number at or above its argument.
+  F_DUPFD = 0
   fun setsid : PidT
   fun setgid(gid : GidT) : Int32
   fun setuid(uid : UidT) : Int32
@@ -186,10 +189,42 @@ module AgeSh
   module ChildFds
     MAX_FD = 65_536
 
+    # The descriptor range a session's own pipes and PTY stay out of: the
+    # forked child duplicates them onto 0, 1 and 2, and dup2 of a descriptor
+    # onto itself is a no-op that keeps FD_CLOEXEC, closing the stream at
+    # execve. A server started with 0-2 closed would otherwise hand one of
+    # those numbers to a pipe or PTY descriptor (issue #158).
+    MIN_CHILD_FD = 3
+
     def self.max_open_fds : Int32
       rlimit = uninitialized LibC::Rlimit
       return MAX_FD unless LibC.getrlimit(LibC::RLIMIT_NOFILE, pointerof(rlimit)) == 0
       rlimit.rlim_cur < MAX_FD ? rlimit.rlim_cur.to_i32 : MAX_FD
+    end
+
+    # Moves `fd` above the standard streams' range and returns its new number;
+    # a descriptor already at or above MIN_CHILD_FD is returned unchanged.
+    # The duplicate keeps the close-on-exec flag of the original, which is
+    # closed. Runs in the parent before the fork, where the runtime is safe;
+    # raises Error when the descriptor cannot be moved.
+    def self.relocate_low(fd : Int32) : Int32
+      return fd if fd >= MIN_CHILD_FD
+
+      flags = LibC.fcntl(fd, LibC::F_GETFD)
+      raise Error.new("fcntl(F_GETFD) of fd #{fd} failed: #{Errno.value}") if flags < 0
+
+      moved = LibC.fcntl(fd, LibC::F_DUPFD, MIN_CHILD_FD)
+      if moved < 0
+        raise Error.new("fcntl(F_DUPFD) of fd #{fd} failed: #{Errno.value}")
+      end
+
+      if LibC.fcntl(moved, LibC::F_SETFD, flags) < 0
+        LibC.close(moved)
+        raise Error.new("fcntl(F_SETFD) of fd #{fd} failed: #{Errno.value}")
+      end
+
+      LibC.close(fd)
+      moved
     end
 
     # Close every fd above 2 in a forked child. close_range is one syscall and

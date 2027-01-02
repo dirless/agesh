@@ -4,6 +4,15 @@ require "socket"
 module AgeSh
   module ServerCLI
     def self.run(args : Array(String)) : Nil
+      # sshd's hygiene (issue #158): a daemon may be started with its standard
+      # streams closed — a script that closes them, a supervisor that never
+      # opens them. The host key file, the listening socket and every session
+      # pipe would then take the numbers 0-2, and the forked session children
+      # would find their own streams duplicated onto descriptors the server
+      # itself is using. Open /dev/null on every closed slot, in order, so
+      # each open takes the number it is meant for.
+      ensure_stdio_open
+
       # The standard library ends the process when the reader of a stderr pipe is
       # gone. That suits a command, not a server: the next log line, which any
       # peer can cause by connecting, would end every session.
@@ -71,6 +80,21 @@ module AgeSh
       Logger.info("Listening on #{config.bind_address}:#{config.port}")
 
       Server::Listener.new(server, config, host_key).run
+    end
+
+    # Puts /dev/null on every standard stream the process does not have.
+    # Runs before anything else opens a file; a stream that cannot be filled
+    # is fatal, because the process is then out of descriptors entirely.
+    private def self.ensure_stdio_open : Nil
+      (0...3).each do |target|
+        next if LibC.fcntl(target, LibC::F_GETFD) >= 0
+        fd = LibC.open("/dev/null", LibC::O_RDWR)
+        next if fd == target
+        LibC.close(fd) if fd >= 0
+        # Logger rescues write errors, so a closed stderr cannot raise here.
+        Logger.error("cannot open /dev/null for standard stream #{target}: #{Errno.value}")
+        LibC.exit(1)
+      end
     end
 
     private def self.print_help(io : IO) : Nil
