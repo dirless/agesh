@@ -45,7 +45,7 @@ jobs:
           persist-credentials: false
       - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
         with:
-          crystal: latest
+          crystal: 1.22.3
       - run: shards install --frozen
       - name: Parser corpus
         run: AGESH_FUZZ_ITERATIONS=50000 crystal spec spec/protocol/fuzz_spec.cr
