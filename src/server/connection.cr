@@ -489,6 +489,27 @@ module AgeSh
         ExecTeardown.receive_within(sent, TEARDOWN_GRACE)
       end
 
+      # Sends the exec session's exit status, waiting a bounded time for a
+      # client that is not reading. An abandoned pump can hold the channel lock
+      # parked inside the transport, so the send has to wait for neither the
+      # pump nor a stalled write: once the grace is up the socket is closed,
+      # which is what fails a write parked inside Framer.write_frame, releases
+      # the lock, and lets the connection go.
+      private def send_exit_code_bounded(
+        socket : TCPSocket,
+        status : Int32?,
+        send_locked : Proc(UInt8, Bytes, Nil)?,
+      ) : Nil
+        sent = Channel(Nil).new(1)
+        spawn do
+          report_exit_code(status, send_locked)
+          sent.send(nil)
+        end
+        return if ExecTeardown.receive_within(sent, TEARDOWN_GRACE)
+        Logger.debug("Exec exit status send timed out, closing the connection")
+        socket.close rescue nil
+      end
+
       private def pump_pty_input(
         reader : RecordReader,
         pty_io : IO::FileDescriptor,
@@ -591,7 +612,7 @@ module AgeSh
         stderr_io.try(&.close) rescue nil
         stdin_io.try(&.close) rescue nil
         exec_result.group.close
-        report_exit_code(status, send_locked)
+        send_exit_code_bounded(socket, status, send_locked)
       end
 
       private def pump_output(
