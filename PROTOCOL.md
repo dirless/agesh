@@ -72,10 +72,12 @@ there is no negotiation and no classical mode.
 - **Labels.** All are in the `age-terminal.org/v12/` namespace, distinct from
   age's, so an age file stanza cannot be presented as a challenge. The host and
   auth wraps do not open as each other.
-- **Exact sizes.** Every handshake and auth message has an exact length (2 to
-  2337 bytes) and is read with a cap at that size, so an unauthenticated peer
-  cannot make the server read or allocate more. An auth request's key is capped
-  at 1959 characters before decoding.
+- **Bounded sizes.** Handshake messages have exact lengths, and every handshake
+  and auth message is read with a cap at its maximum (2 to 2337 bytes, plus the
+  17-byte record overhead for sealed auth records), so an unauthenticated peer
+  cannot make the server read or allocate more. An auth request's username is
+  capped at 256 bytes and its key at 1959 characters before decoding; an auth
+  result carries a refusal message of at most 256 bytes.
 - **Uniform errors.** Any X-Wing failure on a peer's value gives one error
   without a backtrace.
 
@@ -433,11 +435,12 @@ threads:
   fallback is never used for `--allow-groups` or `--deny-groups`.
 
 Refusal log lines are rate-limited to one per reason per minute (per path for
-`authorized_keys`). The per-connection lines (new, closed, errored, penalized,
-dropped, session started, rejected, aborted, malformed setup, and closed at
-the pre-authentication deadline) are rate-limited the same way, and auth
-attempt lines one per source per minute, so a peer churning failed
-connections cannot raise a line per attempt.
+`authorized_keys`). The listener and per-connection lines (accept failures,
+new, closed, errored, penalized, dropped, evicted, session started/rejected/
+aborted, malformed setup, spawn failure, and closed at the pre-authentication
+deadline) are rate-limited the same way, and auth attempt lines one per source
+per minute, so a peer churning failed connections cannot raise a line per
+attempt.
 
 Successful-auth lines are the deliberate exception: they are not throttled,
 one per authenticated connection. Each is the per-login forensic audit record,
