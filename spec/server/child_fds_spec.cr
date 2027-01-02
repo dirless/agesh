@@ -27,6 +27,39 @@ require "../support/minitest_helper"
       end
     end
 
+    # Closes 0-2 and runs the block with those numbers free, then puts the
+    # original streams back: what a daemon looks like from the inside when a
+    # script started it with the standard streams closed (issue #158). The
+    # originals are duplicated above fd 2 first, so the suite's own output
+    # survives the window.
+    private def with_stdio_closed(&)
+      saved = uninitialized LibC::Int[3]
+      (0..2).each do |target|
+        fd = LibC.dup(target)
+        if fd < 0
+          (0...target).each { |t| LibC.close(saved[t]) }
+          raise "dup of fd #{target} failed: #{Errno.value}"
+        end
+        saved[target] = fd
+      end
+
+      begin
+        (0..2).each { |target| LibC.close(target) }
+        yield
+      ensure
+        # Whatever the block left on 0-2 — a spawn that failed part-way can
+        # have handed a pipe one of those numbers — goes, and the originals
+        # are duplicated back onto their numbers.
+        (0..2).each do |target|
+          LibC.close(target) if LibC.fcntl(target, LibC::F_GETFD) >= 0
+        end
+        (0..2).each do |target|
+          LibC.dup2(saved[target], target)
+          LibC.close(saved[target])
+        end
+      end
+    end
+
     # The user the exec child runs as, taken from passwd rather than invented so
     # that the home directory it chdirs into exists.
     private def spec_user : AgeSh::UserInfo
@@ -109,6 +142,121 @@ require "../support/minitest_helper"
       assert_equal 0, code, "the child failed: #{stderr.inspect}"
       assert_equal "got:#{marker}\n", stdout
       assert_equal "", stderr
+    end
+
+    # The following examples stand in for a daemon started with 0-2 closed:
+    # the pipes and the PTY slave it opens for a session child would then
+    # land on those numbers, and the child's dup2 of a descriptor onto itself
+    # is a no-op that keeps FD_CLOEXEC, closing the stream at execve.
+    it "leaves a descriptor at or above fd 3 where it is" do
+      fd = LibC.open("/dev/null", LibC::O_RDONLY)
+      assert fd > 2
+      assert_equal fd, AgeSh::ChildFds.relocate_low(fd)
+      # The descriptor is untouched: still open.
+      assert LibC.fcntl(fd, LibC::F_GETFD) >= 0
+      LibC.close(fd)
+    end
+
+    it "moves a descriptor below fd 3 out of the standard streams' range" do
+      with_stdio_closed do
+        fds = uninitialized LibC::Int[2]
+        assert_equal 0, LibC.pipe2(fds, LibC::O_CLOEXEC), "pipe2 failed: #{Errno.value}"
+        # With 0-2 closed the pipe took 0 and 1.
+        moved = AgeSh::ChildFds.relocate_low(fds[0])
+        assert moved >= AgeSh::ChildFds::MIN_CHILD_FD
+        # The original number is closed...
+        assert_equal(-1, LibC.fcntl(fds[0], LibC::F_GETFD))
+        # ...and the new one is the same pipe, still close-on-exec: bytes
+        # written at the other end read back from it.
+        assert (LibC.fcntl(moved, LibC::F_GETFD) & LibC::FD_CLOEXEC) != 0
+        assert_equal 2, LibC.write(fds[1], "ok".to_unsafe, 2)
+        buf = Bytes.new(2)
+        assert_equal 2, LibC.read(moved, buf.to_unsafe, 2)
+        assert_equal "ok", String.new(buf)
+        LibC.close(moved)
+        LibC.close(fds[1])
+      end
+    end
+
+    it "spawns a command with working streams when the server's own are closed" do
+      marker = "agesh-stdio-#{Random.rand(1_000_000)}"
+      # Resolved before the window: the lookup may reach the name service.
+      user = spec_user
+      result : AgeSh::ExecSession::ExecResult? = nil
+      with_stdio_closed do
+        result = AgeSh::ExecSession.spawn_with_pipes(
+          ["/bin/sh", "-c", "read line; echo \"out:$line\"; echo \"err:$line\" >&2"],
+          user,
+        )
+      end
+      exec = result.not_nil!
+      stdin_io = IO::FileDescriptor.new(exec.stdin_fd)
+      stdout_io = IO::FileDescriptor.new(exec.stdout_fd)
+      stderr_io = IO::FileDescriptor.new(exec.stderr_fd)
+      begin
+        stdin_io.write("#{marker}\n".to_slice)
+        stdin_io.close
+        stdout_io.read_timeout = 10.seconds
+        stderr_io.read_timeout = 10.seconds
+        stdout = stdout_io.gets_to_end
+        stderr = stderr_io.gets_to_end
+        status = AgeSh::UserSession.wait(exec.child_pid)
+      ensure
+        stdin_io.close rescue nil
+        stdout_io.close rescue nil
+        stderr_io.close rescue nil
+      end
+
+      assert_equal 0, AgeSh::UserSession.exit_code(status), "the child failed: #{stderr.inspect}"
+      # The child's fd 0 must be the session's stdin pipe: on a server whose
+      # own streams were closed it would have been a descriptor that closes at
+      # execve, and `read` would have come up empty.
+      assert_equal "out:#{marker}\n", stdout
+      assert_equal "err:#{marker}\n", stderr
+    end
+
+    # The same for a shell session: the slave PTY the spawn opens would land
+    # on a low number when the server's own streams are closed, and the
+    # child's dup2 of it onto itself would close the shell's streams.
+    it "starts a shell on a pty when the server's own streams are closed" do
+      marker = "agesh-pty-stdio-#{Random.rand(1_000_000)}"
+      user = spec_user
+      # Allocated before the window: the master would otherwise take one of
+      # the freed numbers, and the dance's restore would close it.
+      master_fd, slave_path = AgeSh::PTY.allocate
+
+      pid = -1
+      with_stdio_closed do
+        pid = AgeSh::UserSession.spawn_with_master(master_fd, slave_path, user, "xterm", 24_u32, 80_u32)
+      end
+
+      io = IO::FileDescriptor.new(master_fd)
+      io.sync = true
+      begin
+        # Type into the shell once it has had a moment to start.
+        spawn do
+          sleep 200.milliseconds
+          io.write("echo #{marker}\n".to_slice) rescue nil
+        end
+
+        output = IO::Memory.new
+        buf = Bytes.new(4096)
+        io.read_timeout = 15.seconds
+        loop do
+          count = io.read(buf)
+          break if count == 0
+          output.write(buf[0, count])
+          break if output.to_s.includes?(marker)
+        end
+
+        assert output.to_s.includes?(marker), "the shell never echoed the marker, got: #{output.inspect}"
+      ensure
+        io.close rescue nil
+        if pid > 0
+          LibC.kill(pid, LibC::SIGKILL) rescue nil
+          AgeSh::UserSession.wait(pid) rescue nil
+        end
+      end
     end
   end
 {% end %}

@@ -90,6 +90,10 @@ module AgeSh
       # before it printed a prompt.
       slave_fd = LibC.open(slave_path, LibC::O_RDWR | LibC::O_NOCTTY | LibC::O_CLOEXEC)
       raise Error.new("Failed to open slave PTY: #{Errno.value}") if slave_fd < 0
+      # A server started with 0-2 closed would have handed the slave one of
+      # those numbers, and the child's dup2 of it onto itself would keep
+      # FD_CLOEXEC, closing the session's standard streams at execve.
+      slave_fd = ChildFds.relocate_low(slave_fd)
 
       # grantpt left the terminal owned by the server. A server that is going to
       # drop privileges hands it to the session user first, or the user cannot
