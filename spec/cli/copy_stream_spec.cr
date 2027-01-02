@@ -59,6 +59,25 @@ private class SilentIO < IO
   end
 end
 
+# Exposes the stream's buffers and records every payload chunk it zeroizes, so
+# the spec can see the wipes land on the buffers that held session plaintext.
+private class SessionStreamView < AgeSh::CopyCLI::SessionStream
+  getter zeroed = [] of Bytes
+
+  def zeroize_chunk(chunk : Bytes) : Nil
+    @zeroed << chunk
+    super
+  end
+
+  def in_buffer : Bytes
+    @in_buffer
+  end
+
+  def out : Bytes
+    @out
+  end
+end
+
 describe AgeSh::CopyCLI::SessionStream do
   it "returns the data the peer sent, in order, and then ends cleanly" do
     client, server = stream_transport_pair
@@ -186,6 +205,52 @@ describe AgeSh::CopyCLI::SessionStream do
       AgeSh::Client::Writer.new(client, IO::Memory.new))
 
     refute stream.drain(100.milliseconds)
+  end
+
+  it "zeroizes the payloads it read and the record buffer once the stream ends" do
+    client, server = stream_transport_pair
+    wire = IO::Memory.new
+    wire.write(stream_frame(server, AgeSh::Constants::TAG_DATA, "secret".to_slice))
+    wire.rewind
+
+    view = SessionStreamView.new(AgeSh::CopyCLI::TunnelReader.new(client, wire),
+      AgeSh::Client::Writer.new(client, IO::Memory.new))
+    assert_equal "secret", String.new(stream_read_all(view))
+
+    refute view.zeroed.empty?, "the consumed payload must go through the wipe"
+    assert view.zeroed.all?(&.all?(&.zero?)),
+      "consumed payloads must not outlive the read"
+    assert view.in_buffer.all?(&.zero?), "the record buffer must not outlive the reader"
+  end
+
+  it "zeroizes the payloads a drain discards" do
+    client, server = stream_transport_pair
+    wire = IO::Memory.new
+    wire.write(stream_frame(server, AgeSh::Constants::TAG_DATA, "first".to_slice))
+    wire.write(stream_frame(server, AgeSh::Constants::TAG_DATA, "second".to_slice))
+    wire.rewind
+
+    view = SessionStreamView.new(AgeSh::CopyCLI::TunnelReader.new(client, wire),
+      AgeSh::Client::Writer.new(client, IO::Memory.new))
+    assert view.drain(1.second)
+
+    assert_equal 2, view.zeroed.size
+    assert view.zeroed.all?(&.all?(&.zero?)),
+      "discarded payloads must not outlive the drain"
+    assert view.in_buffer.all?(&.zero?), "the record buffer must not outlive the reader"
+  end
+
+  it "zeroizes the gather buffer when the session ends" do
+    client, _server = stream_transport_pair
+    view = SessionStreamView.new(AgeSh::CopyCLI::TunnelReader.new(client, IO::Memory.new),
+      AgeSh::Client::Writer.new(client, IO::Memory.new))
+
+    view.write("secret".to_slice)
+    refute view.out.all?(&.zero?), "the spec must start from a buffer that holds data"
+
+    view.close
+
+    assert view.out.all?(&.zero?), "the gather buffer must not outlive the session"
   end
 end
 

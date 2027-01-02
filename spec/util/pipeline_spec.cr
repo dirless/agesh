@@ -146,6 +146,93 @@ describe AgeSh::Pipeline do
       sleep 10.milliseconds
       assert_equal settled, calls
     end
+
+    it "zeroizes the chunk data it hands to the consumer once the stream ends" do
+      source = ChunkedReader.new([Bytes[1, 2], Bytes[3], Bytes[4, 5, 6]])
+      seen = [] of String
+      held = [] of Bytes
+
+      AgeSh::Pipeline.run(source, window: 2) do |chunk|
+        seen << String.new(chunk)
+        held << chunk
+      end
+
+      assert_equal ["\x01\x02", "\x03", "\x04\x05\x06"], seen
+      refute held.empty?, "the spec must start from chunks that held data"
+      assert held.all?(&.all?(&.zero?)),
+        "recycled buffers must not outlive the stream"
+    end
+
+    it "zeroizes its recycled buffers when the filling producer ends the stream" do
+      payloads = ["ab", "cde", "f"]
+      produced = 0
+      captured = [] of Bytes
+      fill = ->(buffer : Bytes) : Bytes? do
+        captured << buffer
+        return if produced >= payloads.size
+        payload = payloads[produced]
+        produced += 1
+        payload.to_slice.copy_to(buffer[1, payload.bytesize])
+        refute buffer.all?(&.zero?), "the fill must start from a buffer that holds the payload"
+        buffer[1, payload.bytesize]
+      end
+      seen = [] of String
+
+      AgeSh::Pipeline.run_filled(fill, window: 1, buffer_size: 64) { |chunk| seen << String.new(chunk) }
+
+      assert_equal payloads, seen
+      refute captured.empty?, "the spec must start from buffers that held payloads"
+      assert captured.all?(&.all?(&.zero?)),
+        "recycled buffers must not outlive the stream"
+    end
+
+    it "zeroizes the buffer in hand when the producer fails" do
+      produced = 0
+      captured = [] of Bytes
+      fill = ->(buffer : Bytes) : Bytes? do
+        captured << buffer
+        produced += 1
+        raise AgeSh::Error.new("decrypt failed") if produced == 3
+        Bytes[produced.to_u8].to_slice.copy_to(buffer[0, 1])
+        buffer[0, 1]
+      end
+
+      error = assert_raises(AgeSh::Error) do
+        AgeSh::Pipeline.run_filled(fill, window: 1, buffer_size: 4) { }
+      end
+
+      assert_equal "decrypt failed", error.message
+      assert captured.all?(&.all?(&.zero?)),
+        "a failed producer must not leave plaintext in its buffers"
+    end
+
+    it "zeroizes the chunks queued behind a consumer that failed" do
+      produced = 0
+      captured = [] of Bytes
+      fill = ->(buffer : Bytes) : Bytes? do
+        captured << buffer
+        produced += 1
+        return if produced > 4
+        Bytes[(produced * 16).to_u8].to_slice.copy_to(buffer[0, 1])
+        buffer[0, 1]
+      end
+
+      error = assert_raises(AgeSh::Error) do
+        AgeSh::Pipeline.run_filled(fill, window: 3, buffer_size: 4) do |_chunk|
+          # Let the producer fill the whole window first, so chunks are really
+          # queued behind the failure when the consumer stops.
+          sleep 5.milliseconds
+          raise AgeSh::Error.new("write failed")
+        end
+      end
+
+      assert_equal "write failed", error.message
+      # The producer's own hand-off is what wipes the buffer it holds when the
+      # channel has closed, so let its fiber settle before checking.
+      sleep 20.milliseconds
+      assert captured.all?(&.all?(&.zero?)),
+        "queued chunks must not outlive a failed consumer"
+    end
   end
 
   describe ".run_copy" do

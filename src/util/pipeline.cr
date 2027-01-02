@@ -24,7 +24,9 @@ module AgeSh
     #
     # The chunk is only valid until the block returns: it is one of `window`
     # recycled buffers, so a sink that keeps the slice (rather than consuming it)
-    # must copy it first.
+    # must copy it first. The buffers are zeroized once the stream ends: the
+    # consumer wipes each chunk before recycling it, and a producer that stops
+    # without handing its buffer over wipes it on the way out.
     #
     # `prefix` reserves that many bytes in front of the payload, zeroed for every
     # chunk and not counted in the bytes read. A sink that puts a header byte
@@ -36,8 +38,14 @@ module AgeSh
 
       produce = -> : Chunk? do
         buffer = recycle.receive
-        count = source.read(buffer[prefix, buffer.size - prefix])
+        begin
+          count = source.read(buffer[prefix, buffer.size - prefix])
+        rescue ex
+          Age::Secure.zeroize(buffer)
+          raise ex
+        end
         if count == 0
+          Age::Secure.zeroize(buffer)
           nil
         else
           buffer.fill(0u8, 0, prefix)
@@ -54,7 +62,8 @@ module AgeSh
     # into it, such as a receiver decrypting a record in place. The slice it
     # returns must point into that buffer.
     #
-    # Like `run(source, ...)`, the chunk is only valid until the block returns.
+    # Like `run(source, ...)`, the chunk is only valid until the block returns,
+    # and the buffers are zeroized once the stream ends.
     def self.run_filled(
       fill : Proc(Bytes, Bytes?),
       window : Int32 = DEFAULT_WINDOW,
@@ -66,8 +75,16 @@ module AgeSh
 
       produce = -> : Chunk? do
         buffer = recycle.receive
-        if payload = fill.call(buffer)
-          Chunk.new(buffer, payload)
+        begin
+          if payload = fill.call(buffer)
+            Chunk.new(buffer, payload)
+          else
+            Age::Secure.zeroize(buffer)
+            nil
+          end
+        rescue ex
+          Age::Secure.zeroize(buffer)
+          raise ex
         end
       end
 
@@ -199,10 +216,15 @@ module AgeSh
         error = nil
         begin
           while chunk = produce.call
-            chunks.send(chunk)
+            begin
+              chunks.send(chunk)
+            rescue Channel::ClosedError
+              # The consumer stopped early; the chunk it will never take is
+              # wiped here so its plaintext does not linger in the buffer.
+              Age::Secure.zeroize(chunk.buffer) if recycle
+              break
+            end
           end
-        rescue Channel::ClosedError
-          # The consumer stopped early; there is nobody left to deliver to.
         rescue ex
           error = ex
         ensure
@@ -216,12 +238,23 @@ module AgeSh
           begin
             consume.call(chunk.data)
           ensure
-            recycle.try(&.send(chunk.buffer))
+            # The buffer belongs to the pipeline only when it allocated the
+            # buffers itself; with no recycle channel the caller owns them and
+            # zeroizes them itself.
+            if owner = recycle
+              Age::Secure.zeroize(chunk.buffer)
+              owner.send(chunk.buffer)
+            end
           end
         end
       rescue ex
-        # Unblock the producer's next send, then report why the consumer stopped.
+        # Unblock the producer's next send, then report why the consumer
+        # stopped. Chunks queued behind the failure never reach the block, so
+        # their buffers are wiped here instead.
         chunks.close
+        while queued = chunks.receive?
+          Age::Secure.zeroize(queued.buffer) if recycle
+        end
         raise ex
       end
 
