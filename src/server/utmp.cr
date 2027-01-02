@@ -168,11 +168,28 @@ module AgeSh
         private def self.with_file(path : String, flags : Int32, & : Int32 ->) : Nil
           fd = LibC.open(path, flags | LibC::O_NOFOLLOW | LibC::O_NONBLOCK | LibC::O_NOCTTY | LibC::O_CLOEXEC)
           return if fd < 0
+          unless trusted_target?(fd)
+            LibC.close(fd)
+            Logger.warn("utmp: refusing to write to #{path}: not a regular file owned by root or this server")
+            return
+          end
           begin
             yield fd
           ensure
             LibC.close(fd)
           end
+        end
+
+        # The path can sit in a directory another local user can write to, so
+        # it may hold a planted file: the descriptor must be a regular file
+        # owned by the uid that writes, or by root, before anything goes
+        # through it.
+        private def self.trusted_target?(fd : Int32) : Bool
+          stat = uninitialized LibC::Stat
+          return false unless LibC.fstat(fd, pointerof(stat)) == 0
+          return false unless (stat.st_mode & LibC::S_IFMT) == LibC::S_IFREG
+          return true if stat.st_uid == 0
+          stat.st_uid.to_i64 == LibC.geteuid.to_i64
         end
 
         private def self.lock(fd : Int32) : Bool
