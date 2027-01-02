@@ -55,8 +55,16 @@ end
 
 # Runs the real client phases (handshake, authentication, exec setup) against a
 # `Connection` serving the other end of a loopback TCP pair, and yields once the
-# session is ready. `command` is the argv the server executes.
-private def with_e2e_session(command : Array(String)?, shell : String? = nil, rekey_gap : Time::Span = AgeSh::Rekey::SERVER_MIN_GAP, &block : E2ESession ->) : Nil
+# session is ready. `command` is the argv the server executes. `configure` runs
+# once on the (client, server) socket pair before the handshake, so a spec can
+# tune the sockets the session will run over.
+private def with_e2e_session(
+  command : Array(String)?,
+  shell : String? = nil,
+  rekey_gap : Time::Span = AgeSh::Rekey::SERVER_MIN_GAP,
+  configure : Proc(TCPSocket, TCPSocket, Nil)? = nil,
+  &block : E2ESession ->
+) : Nil
   # The session's child is forked under this user's RLIMIT_NPROC, which counts
   # every thread: without room the fork fails and the spec cannot tell a
   # server fault from a full process table, so it skips like the copy specs.
@@ -72,6 +80,7 @@ private def with_e2e_session(command : Array(String)?, shell : String? = nil, re
     listener = TCPServer.new("127.0.0.1", 0)
     socket = TCPSocket.new("127.0.0.1", listener.local_address.port)
     server_socket = listener.accept
+    configure.try(&.call(socket, server_socket))
     resolver = Proc(String, {String, LibC::UidT}?).new { |_uname| {key_path, LibC.getuid} }
     lookup = Proc(String, AgeSh::UserInfo?).new do |name|
       info = AgeSh::UserInfo.lookup(name)
@@ -297,6 +306,39 @@ describe "exec session over a real TCP connection" do
         assert elapsed < 5.seconds, "teardown took #{elapsed}"
       when timeout(5.seconds)
         flunk "the connection stayed allocated after the client disconnected"
+      end
+    end
+  end
+end
+
+# A client that stops reading while the session's output is still flowing: the
+# socket buffers fill, an output pump parks inside the transport holding the
+# channel lock, and the teardown must not wait on that client forever.
+describe "a stalled client of an exec session" do
+  it "does not pin the connection when the exit status cannot be delivered" do
+    # The child backgrounds a producer that never stops and exits at once, so
+    # the output keeps coming no matter what: the socket buffers fill, the
+    # output pump parks on the write holding the channel lock, and the exit
+    # status send has to be bounded regardless. The producer holds the pipe
+    # open, so only the bounded teardown can end the session.
+    with_e2e_session(
+      ["sh", "-c", "yes 2>/dev/null & exit 0"],
+      configure: ->(client : TCPSocket, server : TCPSocket) do
+        # Tiny buffers so a stalled client fills the transport quickly: the
+        # kernel doubles what it is given and stops its autotuning.
+        size = 4096
+        LibC.setsockopt(client.fd, LibC::SOL_SOCKET, LibC::SO_RCVBUF, pointerof(size), sizeof(Int32))
+        LibC.setsockopt(server.fd, LibC::SOL_SOCKET, LibC::SO_SNDBUF, pointerof(size), sizeof(Int32))
+      end,
+    ) do |session|
+      # The spec never reads the session's output.
+      stalled_at = Time.instant
+      select
+      when session.finished.receive
+        elapsed = Time.instant - stalled_at
+        assert elapsed < 20.seconds, "the connection outlived the stalled client by #{elapsed}"
+      when timeout(20.seconds)
+        flunk "the connection stayed allocated while the client was not reading"
       end
     end
   end
