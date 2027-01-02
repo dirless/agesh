@@ -109,16 +109,14 @@ describe AgeSh::WriteLock do
     raised = Channel(Nil).new
 
     spawn do
-      begin
-        lock.urgent do
-          order.send("urgent")
-          hold.receive
-          raise AgeSh::Error.new("boom")
-        end
-      rescue AgeSh::Error
-        order.send("raised")
-        raised.send(nil)
+      lock.urgent do
+        order.send("urgent")
+        hold.receive
+        raise AgeSh::Error.new("boom")
       end
+    rescue AgeSh::Error
+      order.send("raised")
+      raised.send(nil)
     end
 
     committed = false
