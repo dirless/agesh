@@ -40,6 +40,41 @@ module AgeSh
           raise Error.new("#{what} #{path} is group or world writable (mode 0#{mode.to_s(8)}); chmod 700 it before use")
         end
       end
+
+      # The directory a file lives in is only as safe as the path to it: whoever
+      # owns a directory above it, or can write to it, can swap that directory —
+      # and everything under it — behind the checks on the directory itself. So
+      # the whole chain up to the root is checked. A sticky directory on the way
+      # up (like /tmp) is the exception, as in `AuthorizedKeys`: sticky means
+      # another user cannot rename or replace an entry they do not own. The
+      # directory holding the file itself gets no such exemption.
+      def self.check_directory_tree(path : String, what : String, uid : Int32 = LibC.getuid.to_i32) : Nil
+        check_directory(path, what, uid)
+        current = File.dirname(path)
+        loop do
+          check_ancestor(current, what, uid)
+          parent = File.dirname(current)
+          break if parent == current
+          current = parent
+        end
+      end
+
+      # As `check_directory`, but a sticky directory on the way up may be group
+      # or world writable: there another user can only add entries of their own,
+      # not replace ones they do not own. Ownership has no such exemption: the
+      # owner of a directory can swap the directory itself, sticky or not.
+      private def self.check_ancestor(path : String, what : String, uid : Int32) : Nil
+        info = File.info(path, follow_symlinks: false)
+        raise Error.new("#{what} #{path} is a symbolic link") if info.symlink?
+        raise Error.new("#{what} #{path} is not a directory") unless info.directory?
+        unless trusted_owner?(info, uid)
+          raise Error.new("#{what} #{path} is owned by uid #{info.owner_id}, not this user or root")
+        end
+        mode = info.permissions.value.to_i32
+        if (mode & UNSAFE_BITS) != 0 && !info.flags.sticky?
+          raise Error.new("#{what} #{path} is group or world writable (mode 0#{mode.to_s(8)}); chmod 700 it before use")
+        end
+      end
     end
 
     # A decoded post-quantum AGE identity file: the public key and the expanded

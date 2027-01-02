@@ -504,7 +504,7 @@ module AgeSh
         program_name = program || REMOTE_PROGRAM
         report_error("#{plan.host} did not start the copy with #{program_name}" \
                      "#{remote ? " (exit status #{remote})" : ""}: #{ex.message}")
-        error_io.puts "The remote program must be installed on #{plan.host} and be this version of age-cp. " \
+        error_io.puts "The remote program must be installed on #{Sanitize.text(plan.host)} and be this version of age-cp. " \
                       "For a host that has only the stock rsync, use --rsync-path=rsync."
         return remote && remote != 0 ? remote : 1
       end
