@@ -51,15 +51,16 @@ end
 # forks — the cat and sleep an e2e script runs — are counted against its cap
 # however generous the system limit is, so a machine with the common 128 K or
 # unlimited limit still binds at the cap; a machine whose real limit is below
-# the cap binds at that. RLIM_INFINITY (~0 on a 64-bit platform, reading back
-# as -1) leaves no system ceiling, so the cap is the only limit, and a failed
-# getrlimit is treated the same way.
+# the cap binds at that. RLIM_INFINITY (~0 on a 64-bit platform, greater than
+# Int64::MAX) leaves no system ceiling, so the cap is the only limit, and a
+# failed getrlimit is treated the same way.
 private def spec_fork_room_limit : Int64
   cap = AgeSh::UserSession::RLIMIT_NPROC_MAX.to_i64
   rlim = uninitialized LibC::Rlimit
   return cap unless LibC.getrlimit(LibC::RLIMIT_NPROC, pointerof(rlim)) == 0
-  cur = rlim.rlim_cur.to_i64
-  return cap if cur < 0
+  raw = rlim.rlim_cur
+  return cap if raw > Int64::MAX.to_u64
+  cur = raw.to_i64
   cur < cap ? cur : cap
 end
 
