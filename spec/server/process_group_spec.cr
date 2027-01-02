@@ -15,6 +15,23 @@ module StubbedKernel
   end
 end
 
+# A ProcessGroup whose `pidfd_open` failed, standing in for FD exhaustion:
+# no descriptor was ever obtained and the open's errno is all `send_signal`
+# can report. The real open runs in `super`, so any descriptor it obtained is
+# closed again before the stub takes over.
+module StubbedOpenFailure
+  class Handle < AgeSh::Server::ProcessGroup
+    def initialize(pid : Int32, @open_failure : Int32)
+      super(pid)
+      if (opened = @fd) >= 0
+        LibC.close(opened)
+      end
+      @fd = -1
+      @open_errno = @open_failure
+    end
+  end
+end
+
 # The pid-based fallback is observable only against a child that is alive and
 # still leads its group, so every case here drives a real exec child through
 # the handle and watches whether the runtime reaps it.
@@ -95,6 +112,46 @@ describe AgeSh::Server::ProcessGroup do
       handle.signal(LibC::SIGKILL)
       refute dies_within?(child.child_pid, 200.milliseconds),
         "an EBADF errno took the pid-based fallback"
+    ensure
+      handle.close
+      release(child)
+    end
+  end
+
+  it "falls back when pidfd_open failed with EMFILE" do
+    child = spawn_group_leader
+    handle = StubbedOpenFailure::Handle.new(child.child_pid, Errno::EMFILE.value)
+    begin
+      handle.signal(LibC::SIGKILL)
+      assert dies_within?(child.child_pid, 2.seconds),
+        "the fallback never reached the child's group"
+    ensure
+      handle.close
+      release(child)
+    end
+  end
+
+  it "falls back when pidfd_open failed with ENFILE" do
+    child = spawn_group_leader
+    handle = StubbedOpenFailure::Handle.new(child.child_pid, Errno::ENFILE.value)
+    begin
+      handle.signal(LibC::SIGKILL)
+      assert dies_within?(child.child_pid, 2.seconds),
+        "the fallback never reached the child's group"
+    ensure
+      handle.close
+      release(child)
+    end
+  end
+
+  it "sends nothing through a closed handle even when the open failed" do
+    child = spawn_group_leader
+    handle = StubbedOpenFailure::Handle.new(child.child_pid, Errno::EMFILE.value)
+    begin
+      handle.close
+      handle.signal(LibC::SIGKILL)
+      refute dies_within?(child.child_pid, 200.milliseconds),
+        "a closed open-failure handle fell back to the pid-based kill"
     ensure
       handle.close
       release(child)
