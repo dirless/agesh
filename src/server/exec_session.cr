@@ -130,7 +130,11 @@ module AgeSh
         # Built before the log line: writing it may yield, and the child must
         # not have been reaped when its pidfd is opened.
         result = ExecResult.new(pid, stdin_fds[1], stdout_fds[0], stderr_fds[0])
-        Logger.debug("Exec spawned: pid=#{pid} #{log_summary(argv)}")
+        # envp, exec_paths and c_argv_ptr hold only raw pointers into
+        # child_env, candidates and c_argv, so all three objects are named in
+        # the log line to keep them reachable until the fork is done, as
+        # `login_name` does in the shell session.
+        Logger.debug("Exec spawned: pid=#{pid} #{log_summary(argv)} env=#{child_env.strings.size} paths=#{candidates.size} argv_slots=#{c_argv.size}")
         result
       end
     end

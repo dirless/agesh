@@ -148,9 +148,11 @@ module AgeSh
       else
         # === PARENT PROCESS ===
         LibC.close(slave_fd)
-        # c_argv holds only a raw pointer into login_name, so the string is
-        # named here to keep it reachable until the fork is done.
-        Logger.debug("Child process spawned: pid=#{pid} argv0=#{login_name}")
+        # envp and c_argv hold only raw pointers into child_env and
+        # login_name, so both objects are named here to keep them reachable
+        # until the fork is done: under --release the GC must not reclaim the
+        # buffers the child's execve reads.
+        Logger.debug("Child process spawned: pid=#{pid} argv0=#{login_name} env=#{child_env.strings.size}")
         pid
       end
     end
