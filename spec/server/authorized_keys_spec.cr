@@ -324,6 +324,49 @@ describe AgeSh::AuthorizedKeys do
       end
     end
 
+    it "refuses a home directory that is a symlink, even when the target holds a valid key" do
+      # The finding's attack: the home entry under a writable parent is a link
+      # to another directory whose authorized_keys is valid, so the walk would
+      # read keys from somewhere other than the account's home. The home must be
+      # a real directory, not a link, whatever it points at.
+      key = age_recipient(0_u8)
+      seed = Random.rand(1_000_000)
+      home = File.join(Dir.tempdir, "agesh-ak-homelink-#{seed}")
+      target = File.join(Dir.tempdir, "agesh-ak-hometarget-#{seed}")
+      Dir.mkdir(target, 0o700)
+      Dir.mkdir(File.join(target, ".age"), 0o700)
+      File.write(File.join(target, ".age", "authorized_keys"), "#{key}\n")
+      File.chmod(File.join(target, ".age", "authorized_keys"), 0o600)
+      File.symlink(target, home)
+      path = File.join(home, ".age", "authorized_keys")
+      begin
+        refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+        assert AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
+      ensure
+        File.delete(home)
+        File.delete(File.join(target, ".age", "authorized_keys"))
+        Dir.delete(File.join(target, ".age"))
+        Dir.delete(target)
+      end
+    end
+
+    it "refuses a home directory that is a regular file" do
+      # A home that is not a directory at all cannot hold the account's keys;
+      # the walk refuses it with a logged reason rather than passing it off as a
+      # quiet absence.
+      key = age_recipient(0_u8)
+      home = File.join(Dir.tempdir, "agesh-ak-homefile-#{Random.rand(1_000_000)}")
+      File.write(home, "")
+      File.chmod(home, 0o600)
+      path = File.join(home, ".age", "authorized_keys")
+      begin
+        refute AgeSh::AuthorizedKeys.authorized?(path, key, spec_uid)
+        assert AgeSh::AuthorizedKeys.insecure_path_reason(path, spec_uid)
+      ensure
+        File.delete(home)
+      end
+    end
+
     it "refuses a FIFO without waiting for a writer" do
       key = age_recipient(0_u8)
       with_authorized_keys("") do |path|
