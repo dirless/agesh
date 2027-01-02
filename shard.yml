@@ -20,7 +20,7 @@ dependencies:
     # v0.8.4, pinned by commit because an upstream tag can be moved. ISC. Only
     # age-cp requires it. Zstd compression is now pure-Crystal zstd.cr (no
     # libzstd to link) and MD5 comes from beryl (no OpenSSL).
-    commit: 66a1d279c4bab9d4e20a2baa171f9bea1c9f6965
+    commit: acbb4c7812cba8119d3f0fa22c5ab723562d690b
   toml:
     github: crystal-community/toml.cr
     # v0.8.1, pinned by commit because an upstream tag can be moved. Pure
