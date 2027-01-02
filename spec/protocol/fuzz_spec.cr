@@ -466,8 +466,9 @@ end
 private class FuzzSink
   include AgeSh::Rekey::Sink
 
-  def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Nil
+  def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Bool
     yield
+    true
   end
 end
 

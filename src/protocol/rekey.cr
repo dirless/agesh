@@ -45,11 +45,11 @@ module AgeSh
 
     # Where the records go. `send_rekey` seals and writes one padded record and,
     # while it still holds the lock that orders the writes of the session, runs
-    # the block: that is where the sender switches its key. A writer whose
-    # session has ended drops the record instead, so that nothing trails the
-    # record the peer stops reading at.
+    # the block: that is where the sender switches its key. It returns whether
+    # the record was written: a writer whose session has ended drops the record
+    # instead, so that nothing trails the record the peer stops reading at.
     module Sink
-      abstract def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Nil
+      abstract def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Bool
     end
 
     # What `RecordReader` hands the rekey records to. An error raised here ends
@@ -127,8 +127,24 @@ module AgeSh
           @stage = Stage::Requested
           key.public_key
         end
-        @sink.send_rekey(Constants::TAG_REKEY_REQUEST, ek) { }
-        true
+        if @sink.send_rekey(Constants::TAG_REKEY_REQUEST, ek) { }
+          true
+        else
+          # The writer dropped the record because the session has ended. The
+          # exchange did not start: give the ephemeral key back now instead of
+          # holding it until the teardown's wipe.
+          key = @mutex.synchronize do
+            if @stage.requested?
+              @stage = Stage::Idle
+              taken = @ephemeral
+              @ephemeral = nil
+              @ek = nil
+              taken
+            end
+          end
+          key.try(&.wipe)
+          false
+        end
       end
 
       # One fiber that looks every `policy.check` and ends when `stop` is closed.
@@ -268,26 +284,27 @@ module AgeSh
       end
 
       # Every check comes before the expensive part, so a peer cannot make the
-      # server do more than one exchange per `min_gap`.
+      # server do more than one exchange per `min_gap`. The encapsulation and
+      # the storing of its secret are one acquisition, so a `wipe` that runs in
+      # between cannot miss the copy, and a request that arrives after one is
+      # dropped rather than kept past it.
       private def request(ek : Bytes) : Nil
         raise Error.new("Rekey request has the wrong size") unless ek.size == Crypto::PQKey::PUBLIC_KEY_SIZE
         now = @clock.call
-        @mutex.synchronize do
+        secret, ct, binding = @mutex.synchronize do
           raise Error.new("Rekey request while an exchange is in flight") if @in_flight || @replying
           if last = @last_request
             raise Error.new("Rekey request too soon after the last") if now - last < @min_gap
           end
+          return if @stopped
           @last_request = now
           @in_flight = true
           @replying = true
-        end
-
-        secret, ct = Crypto::PQKey.encap(ek)
-        binding = Rekey.binding(ek, ct)
-        kept = secret.dup
-        @mutex.synchronize do
-          @secret = kept
-          @binding = binding
+          secret, ct = Crypto::PQKey.encap(ek)
+          bound = Rekey.binding(ek, ct)
+          @secret = secret.dup
+          @binding = bound
+          {secret, ct, bound}
         end
 
         spawn do

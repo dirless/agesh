@@ -61,11 +61,12 @@ module AgeSh
       # This direction carries nothing more that a new key could protect. The
       # server's direction keeps the key it has, so the output of a command that
       # runs on after the end of its input gets no further exchange.
-      def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Nil
+      def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Bool
         @lock.urgent do
-          return if @ended
+          next false if @ended
           Framer.write_frame(@io, @transport.send_padded(tag, payload))
           yield
+          true
         end
       end
 

@@ -67,11 +67,12 @@ module AgeSh
       # closes makes the kernel reset the connection. A reply that waits for
       # the lock when the end goes out is dropped, not written behind it; this
       # direction keeps the key it has, and the exchange simply does not finish.
-      def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Nil
+      def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Bool
         @lock.urgent do
-          return if @ended
+          next false if @ended
           Framer.write_frame(@socket, @transport.send_padded(tag, payload))
           yield
+          true
         end
       end
 

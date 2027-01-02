@@ -17,6 +17,10 @@ module AgeSh
       INTERVAL    = 250.milliseconds
       STALL_AFTER = 1.second
 
+      # The writing fiber marks and clears the stall, the watching fiber reads
+      # them and decides about a heartbeat, and a heartbeat fiber clears the
+      # sending flag. The mutex makes each fiber see the others' state whole.
+      @mutex = Mutex.new
       @stalled_since : Time::Instant?
       @sending = false
 
@@ -35,11 +39,11 @@ module AgeSh
 
       # Marks the block as a write to the child, which may stall.
       def writing(& : -> T) : T forall T
-        @stalled_since = Time.instant
+        @mutex.synchronize { @stalled_since = Time.instant }
         begin
           yield
         ensure
-          @stalled_since = nil
+          @mutex.synchronize { @stalled_since = nil }
         end
       end
 
@@ -71,16 +75,17 @@ module AgeSh
       # Sent on its own fiber: a client that is not reading can block the send,
       # and the watch has to go on meanwhile.
       private def send_heartbeat : Nil
-        since = @stalled_since
-        return if @sending || since.nil? || Time.instant - since < STALL_AFTER
-
-        @sending = true
+        @mutex.synchronize do
+          since = @stalled_since
+          return if @sending || since.nil? || Time.instant - since < STALL_AFTER
+          @sending = true
+        end
         spawn do
           @heartbeat.call
         rescue ex
           Logger.debug("Heartbeat failed: #{ex.message}")
         ensure
-          @sending = false
+          @mutex.synchronize { @sending = false }
         end
       end
     end

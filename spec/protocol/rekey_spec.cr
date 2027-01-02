@@ -8,9 +8,10 @@ private class RecordingSink
 
   getter sent = [] of {UInt8, Bytes}
 
-  def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Nil
+  def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Bool
     @sent << {tag, payload.dup}
     yield
+    true
   end
 end
 
@@ -22,10 +23,11 @@ private class StalledSink
   getter sent = [] of {UInt8, Bytes}
   getter release = Channel(Nil).new
 
-  def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Nil
+  def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Bool
     @release.receive
     @sent << {tag, payload.dup}
     yield
+    true
   end
 end
 
@@ -343,6 +345,15 @@ describe AgeSh::Rekey do
       server.wipe
       assert_raises_message(AgeSh::Error, /without a request/) { server.handle(DONE, Bytes.empty) }
     end
+
+    it "drops a request that arrives after the session is wiped" do
+      server, sink, _ = server_with
+      server.wipe
+      server.handle(REQUEST, fresh_encapsulation_key)
+      sleep 20.milliseconds
+      assert_empty sink.sent
+      assert_raises_message(AgeSh::Error, /without a request/) { server.handle(DONE, Bytes.empty) }
+    end
   end
 
   describe "the client's strictness" do
@@ -419,14 +430,37 @@ describe AgeSh::Rekey do
       client.wipe
       assert_raises(AgeSh::Error) { client.handle(REPLY, reply) }
     end
+
+    it "gives the ephemeral key back when the writer drops the request" do
+      client_t, _ = rekey_sessions
+      clock = SpecClock.new
+      client = AgeSh::Rekey::Client.new(client_t, DroppingSink.new, ignore_failure, rekey_policy(interval: 1.minute), clock.proc)
+      clock.advance(2.minutes)
+
+      # The writer dropped the record because the session has ended: the
+      # exchange did not start, and the stage went back to Idle.
+      refute client.request_if_due
+      assert client.due?
+      assert_raises_message(AgeSh::Error, /Unsolicited/) { client.handle(REPLY, Bytes.new(AgeSh::Crypto::PQKey::CIPHERTEXT_SIZE)) }
+    end
   end
 end
 
 private class FailingSink
   include AgeSh::Rekey::Sink
 
-  def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Nil
+  def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Bool
     raise IO::Error.new("Broken pipe")
+  end
+end
+
+# A sink of a writer whose session has ended: it drops the record instead of
+# writing it.
+private class DroppingSink
+  include AgeSh::Rekey::Sink
+
+  def send_rekey(tag : UInt8, payload : Bytes, & : ->) : Bool
+    false
   end
 end
 
