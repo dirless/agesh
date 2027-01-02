@@ -1,6 +1,6 @@
 module AgeSh
   module Constants
-    VERSION          = "0.8.2"
+    VERSION          = "0.9.0"
     PROTOCOL_VERSION = 12_u8
     DEFAULT_PORT     =  2202
 
