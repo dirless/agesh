@@ -17,10 +17,10 @@ dependencies:
     commit: 8ea5e615b95ccc5e70ebdf6cec4aede522958fa6
   openrsync-crystal-core:
     github: weirdbricks/openrsync-crystal-core
-    # v0.8.4, pinned by commit because an upstream tag can be moved. ISC. Only
-    # age-cp requires it. Zstd compression is now pure-Crystal zstd.cr (no
-    # libzstd to link) and MD5 comes from beryl (no OpenSSL).
-    commit: 05330b2350816cf22647c3b3168fb1fb1c39d2e0
+    # v0.8.5, pinned by commit because an upstream tag can be moved. ISC. Only
+    # age-cp requires it. zstd and lz4 are pure-Crystal shards (no libzstd or
+    # liblz4 to link) and MD5 comes from beryl (no OpenSSL).
+    commit: d9480fcbf7f24d5b731be96351cb10a03e3ddb54
   toml:
     github: crystal-community/toml.cr
     # v0.8.1, pinned by commit because an upstream tag can be moved. Pure
