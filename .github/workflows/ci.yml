@@ -55,10 +55,13 @@ jobs:
           fi
 
   # Issue #97: a test key leaked once and still sits in the published history,
-  # so every new commit and pull request is scanned for secrets. The scan runs
-  # over the commits of the push/PR, not the whole history, so the classical
-  # test key from the first round (which cannot be rotated from the repository
-  # and which the server refuses) does not fail the job.
+  # so the whole git history is scanned for secrets. The open-source gitleaks
+  # CLI is used directly (issue #103): the gitleaks-action requires a paid
+  # license for organizations and exited before scanning anything. Known
+  # historical findings (the classical test key from the first round, which
+  # cannot be rotated from the repository and which the server refuses) are
+  # allowlisted in .gitleaks.toml; anything new fails the job. The job runs on
+  # every push to main and every pull request against main (the on: triggers).
   secret-scan:
     runs-on: ubuntu-latest
     steps:
@@ -66,9 +69,16 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install gitleaks (pinned)
+        run: |
+          set -euo pipefail
+          curl -sSfL -o gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz" | sha256sum -c -
+          gunzip -c gitleaks.tar.gz | tar -x gitleaks
+          ./gitleaks version
+      - name: Scan the git history for secrets
+        run: ./gitleaks detect --source . --config .gitleaks.toml --exit-code 1
 
   spec:
     runs-on: ubuntu-latest
