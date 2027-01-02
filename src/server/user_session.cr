@@ -22,6 +22,10 @@ module AgeSh
     PRIVILEGE_MISMATCH_FAILED      = "agesh: server is not running as the requested user\n"
     PRIVILEGE_MISMATCH_FAILED_SIZE = PRIVILEGE_MISMATCH_FAILED.bytesize
 
+    # The refusal of a session whose connection is already gone: a child forked
+    # for a closed socket would run with nobody to read or write it.
+    CONNECTION_CLOSED = "connection closed before the session could start"
+
     # The only variables a client may set, besides the LC_* locale categories:
     # terminal, locale and time zone settings. Everything else in the session
     # environment comes from the passwd record and the server.
@@ -55,6 +59,9 @@ module AgeSh
     # All Crystal heap allocations (strings, arrays, hashes) are done in the
     # PARENT before fork so the child can go straight to execve using only
     # raw LibC calls. Crystal's GC is not fork-safe.
+    #
+    # `closed` ends the group and tty lookups early and refuses the session
+    # before the fork once the connection is gone.
     def self.spawn_with_master(
       master_fd : Int32,
       slave_path : String,
@@ -63,6 +70,7 @@ module AgeSh
       rows : UInt32,
       cols : UInt32,
       env : Hash(String, String) = {} of String => String,
+      closed : Proc(Bool) = Server::Blocking::NEVER_CLOSED,
     ) : Int32
       # --- PARENT: build all C data before fork ---
       shell_str = user_info.shell || "/bin/sh"
@@ -79,7 +87,7 @@ module AgeSh
       ws = PTY::Winsize.new(PTY.clamp_dimension(rows), PTY.clamp_dimension(cols))
       # Supplementary groups are resolved here for the same reason: the child
       # may only make non-allocating calls.
-      groups = root_groups(user_info)
+      groups = root_groups(user_info, closed)
       parent_pid = LibC.getpid
       check_forking_thread
 
@@ -100,11 +108,18 @@ module AgeSh
       # reopen their own tty; a session without that does not start.
       if LibC.geteuid == 0
         begin
-          assign_terminal(slave_fd, user_info.uid, tty_group_id(local: Server::LocalAccounts.passwd.matches?(user_info.username, user_info.uid), subject: user_info.uid.to_s))
+          assign_terminal(slave_fd, user_info.uid, tty_group_id(local: Server::LocalAccounts.passwd.matches?(user_info.username, user_info.uid), closed: closed, subject: user_info.uid.to_s))
         rescue ex
           LibC.close(slave_fd)
           raise ex
         end
+      end
+
+      # The lookups are behind: a connection that went away while they ran
+      # gets no child, which would run with nobody on either end of it.
+      if closed.call
+        LibC.close(slave_fd)
+        raise Error.new(CONNECTION_CLOSED)
       end
 
       pid = LibC.fork
@@ -181,10 +196,11 @@ module AgeSh
     # The gid of the tty group, nil on a system without one.
     # The name service may block, so this runs on a helper thread too; a lookup
     # that fails or times out is nil, which only keeps the terminal group out of
-    # its access.
+    # its access. `closed` ends the wait when the connection is gone.
     def self.tty_group_id(pool : Server::Blocking::Pool = Server::Blocking.pool, local : Bool = false,
+                          closed : Proc(Bool) = Server::Blocking::NEVER_CLOSED,
                           subject : String? = nil) : LibC::GidT?
-      outcome = pool.call("group:tty", Server::Blocking::GROUP_ID, "tty".to_slice, local: local, subject: subject)
+      outcome = pool.call("group:tty", Server::Blocking::GROUP_ID, "tty".to_slice, closed: closed, local: local, subject: subject)
       begin
         Server::Blocking.require_done(outcome, "group lookup", "tty")
       rescue Server::Blocking::Failure
@@ -270,9 +286,16 @@ module AgeSh
     #
     # The one exception is a local account whose getgrouplist call did not
     # finish: see `GroupList.resolve_for_session`.
-    def self.root_groups(user_info : UserInfo) : GroupList?
+    #
+    # `closed` ends the lookup when the connection is gone; a session that lost
+    # its connection is refused rather than forked for a socket nobody reads.
+    def self.root_groups(user_info : UserInfo, closed : Proc(Bool) = Server::Blocking::NEVER_CLOSED,
+                         pool : Server::Blocking::Pool = Server::Blocking.pool) : GroupList?
       return unless LibC.geteuid == 0
-      GroupList.resolve_for_session(user_info) || raise Error.new("cannot resolve the groups of #{Sanitize.text(user_info.username)}")
+      groups = GroupList.resolve_for_session(user_info, closed, pool)
+      return groups if groups
+      raise Error.new(CONNECTION_CLOSED) if closed.call
+      raise Error.new("cannot resolve the groups of #{Sanitize.text(user_info.username)}")
     end
 
     # Session children ask the kernel to be killed when the server dies

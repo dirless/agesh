@@ -820,6 +820,38 @@ describe AgeSh::Server::Blocking do
       gate.close
     end
 
+    it "cancels the tty group lookup a shell session needs" do
+      gate = Gate.new
+      pool = GatePool.new(gate)
+      gone = Atomic(Bool).new(false)
+      spawn do
+        sleep 100.milliseconds
+        gone.set(true)
+      end
+      started = Time.instant
+      assert_nil AgeSh::UserSession.tty_group_id(pool, closed: -> { gone.get })
+      assert Time.instant - started < 2.seconds, "the lookup waited instead of cancelling"
+      gate.open
+      assert drained?(pool)
+      gate.close
+    end
+
+    it "cancels the group list lookup a session child installs" do
+      gate = Gate.new
+      pool = GatePool.new(gate)
+      gone = Atomic(Bool).new(false)
+      spawn do
+        sleep 100.milliseconds
+        gone.set(true)
+      end
+      started = Time.instant
+      assert_nil AgeSh::UserSession::GroupList.resolve_for_session(alice_info, -> { gone.get }, pool)
+      assert Time.instant - started < 2.seconds, "the lookup waited instead of cancelling"
+      gate.open
+      assert drained?(pool)
+      gate.close
+    end
+
     {% if flag?(:linux) %}
       it "cancels the shadow lookup of the account policy" do
         gate = Gate.new
@@ -868,5 +900,59 @@ describe AgeSh::Server::Blocking do
         end
       end
     {% end %}
+  end
+
+  # The spawn of a session runs the same lookups the policy does, so it takes
+  # the connection's closed predicate too and refuses before the fork: a child
+  # forked for a closed socket would run with nobody on either end of it. The
+  # marker files below prove no child ran, for a forked one would exec the
+  # command or shell and leave its marker behind.
+  describe "no session is forked for a connection that is gone" do
+    it "does not fork a command session for a closed connection" do
+      dir = File.tempname("agesh-closed-exec")
+      Dir.mkdir(dir, 0o700)
+      mark = File.join(dir, "mark")
+      begin
+        info = AgeSh::UserInfo.new("agesh-closed", LibC.getuid, LibC.getgid, dir, "/bin/sh")
+        started = Time.instant
+        error = assert_raises(AgeSh::Error) do
+          AgeSh::ExecSession.spawn_with_pipes(["/bin/touch", mark], info, closed: -> { true })
+        end
+        assert_includes error.message.to_s, AgeSh::UserSession::CONNECTION_CLOSED
+        assert Time.instant - started < 2.seconds, "the spawn waited instead of aborting"
+        sleep 300.milliseconds
+        refute File.exists?(mark), "a child was forked for the closed connection"
+      ensure
+        File.delete?(mark)
+        Dir.delete?(dir)
+      end
+    end
+
+    it "does not fork a shell session for a closed connection" do
+      dir = File.tempname("agesh-closed-shell")
+      Dir.mkdir(dir, 0o700)
+      mark = File.join(dir, "mark")
+      shell = File.join(dir, "shell")
+      begin
+        File.write(shell, "#!/bin/sh\n: > #{mark}\n")
+        File.chmod(shell, 0o755)
+        info = AgeSh::UserInfo.new("agesh-closed", LibC.getuid, LibC.getgid, dir, shell)
+        master_fd, slave_path = AgeSh::PTY.allocate
+        begin
+          error = assert_raises(AgeSh::Error) do
+            AgeSh::UserSession.spawn_with_master(master_fd, slave_path, info, "dumb", 24_u32, 80_u32, closed: -> { true })
+          end
+          assert_includes error.message.to_s, AgeSh::UserSession::CONNECTION_CLOSED
+        ensure
+          LibC.close(master_fd)
+        end
+        sleep 300.milliseconds
+        refute File.exists?(mark), "a child was forked for the closed connection"
+      ensure
+        File.delete?(shell)
+        File.delete?(mark)
+        Dir.delete?(dir)
+      end
+    end
   end
 end

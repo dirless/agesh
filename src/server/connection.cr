@@ -151,9 +151,9 @@ module AgeSh
 
         case msg_type
         when Constants::MSG_SESSION_SETUP
-          handle_shell_session(transport, user_info, username, setup_data)
+          handle_shell_session(transport, user_info, username, setup_data, closed)
         when Constants::MSG_EXEC_SETUP
-          handle_exec_session(transport, user_info, username, setup_data)
+          handle_exec_session(transport, user_info, username, setup_data, closed)
         else
           raise Error.new("Unknown session setup type: #{msg_type ? "0x#{msg_type.to_s(16)}" : "empty"}")
         end
@@ -197,6 +197,7 @@ module AgeSh
         user_info : UserInfo,
         username : String,
         setup_data : Bytes,
+        closed : Proc(Bool),
       ) : Nil
         channel = DataChannel.new(transport, @socket)
 
@@ -221,7 +222,7 @@ module AgeSh
         begin
           master_fd, slave_path = PTY.allocate
           child_pid = UserSession.spawn_with_master(
-            master_fd, slave_path, user_info, term_type, rows16.to_u32, cols16.to_u32, env
+            master_fd, slave_path, user_info, term_type, rows16.to_u32, cols16.to_u32, env, closed
           )
           # Straight after the fork, before anything yields: the pidfd pins the
           # child's process group even if the runtime reaps the child first, so
@@ -282,6 +283,7 @@ module AgeSh
         user_info : UserInfo,
         username : String,
         setup_data : Bytes,
+        closed : Proc(Bool),
       ) : Nil
         channel = DataChannel.new(transport, @socket)
 
@@ -298,7 +300,7 @@ module AgeSh
         end
 
         begin
-          exec_result = ExecSession.spawn_with_pipes(argv, user_info, env)
+          exec_result = ExecSession.spawn_with_pipes(argv, user_info, env, closed)
         rescue ex
           ready = Messages.write_session_ready(false, "Failed to start command")
           channel.send_frame(Constants::TAG_DATA, ready) rescue nil
