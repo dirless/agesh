@@ -39,6 +39,26 @@ private def stream_records_written(server : AgeSh::Transport::Session, sink : IO
   records
 end
 
+# An IO whose reads never return a byte: a far end that stays alive and sends
+# nothing, the case TCP keepalive cannot cut off.
+private class SilentIO < IO
+  def initialize
+    @never = Channel(Nil).new
+  end
+
+  def read(slice : Bytes) : Int32
+    @never.receive
+    slice.size
+  end
+
+  def write(slice : Bytes) : Nil
+    raise IO::Error.new("the silent peer writes nothing")
+  end
+
+  def flush : Nil
+  end
+end
+
 describe AgeSh::CopyCLI::SessionStream do
   it "returns the data the peer sent, in order, and then ends cleanly" do
     client, server = stream_transport_pair
@@ -157,6 +177,15 @@ describe AgeSh::CopyCLI::SessionStream do
     writer.send_rekey(AgeSh::Constants::TAG_REKEY_REQUEST, Bytes.new(4)) { }
     records = stream_records_written(server, sink)
     assert_equal [AgeSh::Constants::TAG_SESSION_END], records.map(&.[0])
+  end
+
+  it "gives up on a far end that stays alive but never ends the stream" do
+    client, _server = stream_transport_pair
+    stream = AgeSh::CopyCLI::SessionStream.new(
+      AgeSh::CopyCLI::TunnelReader.new(client, SilentIO.new),
+      AgeSh::Client::Writer.new(client, IO::Memory.new))
+
+    refute stream.drain(100.milliseconds)
   end
 end
 

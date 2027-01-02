@@ -94,3 +94,8 @@ session, but the copy still trusts its bytes as little as the protocol allows:
   end's diagnostics. Tunnel mode is the exception: `age-cp host -- command`
   proxies the remote command's stderr as it is, the way a shell session
   carries its output, because that command is the one the user ran.
+- A direct copy that finished its protocol waits up to thirty seconds for the
+  far end to end the session. TCP keepalive cannot cut off a far end that
+  stays alive but never ends the session, since its kernel answers the
+  probes; that deadline bounds the wait, and a copy that runs past it exits
+  non-zero like any failed copy.
