@@ -38,6 +38,14 @@ describe AgeSh::Server::SourceKey do
       .wont_equal AgeSh::Server::SourceKey.of("2001:db8:1:3::1", 64)
     assert_raises(ArgumentError) { AgeSh::Server::SourceKey.of("2001:db8::1", 0) }
     assert_raises(ArgumentError) { AgeSh::Server::SourceKey.of("2001:db8::1", 129) }
+    # Narrower than /32 would pool whole IPv6 allocations into one source,
+    # and /128 names a single address: neither groups anything usable.
+    assert_raises(ArgumentError) { AgeSh::Server::SourceKey.of("2001:db8::1", 3) }
+    assert_raises(ArgumentError) { AgeSh::Server::SourceKey.of("2001:db8::1", 128) }
+    # The bounds themselves still group.
+    AgeSh::Server::SourceKey.of("2001:db8::1", 32)
+      .must_equal AgeSh::Server::SourceKey.of("2001:db8:ffff::1", 32)
+    AgeSh::Server::SourceKey.of("2001:db8::1", 127).wont_equal AgeSh::Server::SourceKey.of("2001:db8::2", 127)
   end
 
   it "treats an IPv4-mapped IPv6 address as the IPv4 address" do

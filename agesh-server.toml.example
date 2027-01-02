@@ -59,5 +59,6 @@
 # limits and penalties count one source per IPv4 address or per IPv6 prefix.
 # The default /48 covers a typical ISP delegation (/56 or /48); a narrower
 # prefix would let one holder of a /56 or /48 present many independent sources
-# and defeat the per-source limits. 1 to 128.
+# and defeat the per-source limits. 32 to 127: narrower than /32 would pool
+# whole IPv6 allocations into one source, and /128 groups nothing at all.
 #source_ipv6_prefix = 48

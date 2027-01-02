@@ -6,10 +6,12 @@ module AgeSh
     # "sources"), and an IPv4-mapped IPv6 address as the IPv4 address it
     # stands for.
     module SourceKey
-      # The smallest prefix a source may be grouped by; anything narrower
-      # groups the whole IPv6 space into one source.
-      MIN_PREFIX =   1
-      MAX_PREFIX = 128
+      # Grouping narrower than /32 would pool whole RIR or LIR allocations
+      # into one source, so one attacker's failures could refuse a large
+      # slice of the IPv6 Internet at accept; /32 matches the IPv4 /32
+      # grouping. /128 names a single address, which is no grouping at all.
+      MIN_PREFIX =  32
+      MAX_PREFIX = 127
       # A typical ISP delegation is a /56 or a /48; a group narrower than the
       # delegation would let one holder present many "sources".
       DEFAULT_PREFIX = 48
@@ -25,7 +27,7 @@ module AgeSh
           (0...16).each { |i| masked[i] = bytes[i] }
           full_bytes = prefix // 8
           rest = prefix % 8
-          masked[full_bytes] &= (0xff << (8 - rest)).to_u8 if rest > 0
+          masked[full_bytes] &= ((0xff00 >> rest) & 0xff).to_u8 if rest > 0
           ((full_bytes + (rest > 0 ? 1 : 0))...16).each { |i| masked[i] = 0 }
           return "#{masked.map(&.to_s(16).rjust(2, '0')).join}/#{prefix}"
         end

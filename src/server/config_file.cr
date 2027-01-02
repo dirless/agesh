@@ -173,7 +173,7 @@ module AgeSh
         number.to_i32
       end
 
-      # The IPv6 source prefix, 1 to 128 bits (see SourceKey).
+      # The IPv6 source prefix, 32 to 127 bits (see SourceKey).
       private def self.source_prefix(table : TOML::Table, contents : String, path : String) : Int32?
         return unless value = table["source_ipv6_prefix"]?
         number = value.as_i64? || raise error(path, contents, "source_ipv6_prefix", "must be an integer")
