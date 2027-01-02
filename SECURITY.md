@@ -65,8 +65,10 @@ session, but the copy still trusts its bytes as little as the protocol allows:
 - Names and link targets are capped at 4096 bytes, and a received name is
   checked against the destination before anything is created below it.
 - The library refuses a read longer than its allocation ceiling (`max_alloc`,
-  1 GiB by default) before allocating. That ceiling is high for a session that
-  one peer can drive, so a lower limit is a candidate for a later change.
+  1 GiB by default) before allocating. That default is the one in force:
+  `age-cp` never sends the switch, and the far-end copy server refuses
+  `--max-alloc=0` -- rsync's spelling of "no limit" -- so a crafted command
+  line cannot drop the per-read caps or lift the file list's ceiling.
 - A receiver's block list is bounded per requested file: the sending end holds
   at most 1,048,576 of its rows -- about 130 to 160 MB of blocks -- and parses
   at most that many, whatever total the list describes. A list declaring more

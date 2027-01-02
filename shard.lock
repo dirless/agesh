@@ -18,7 +18,7 @@ shards:
 
   openrsync-crystal-core:
     git: https://github.com/weirdbricks/openrsync-crystal-core.git
-    version: 0.8.4+git.commit.8010ddad0418928fda6644af6c01a9922a472e39
+    version: 0.8.4+git.commit.05330b2350816cf22647c3b3168fb1fb1c39d2e0
 
   toml:
     git: https://github.com/crystal-community/toml.cr.git
