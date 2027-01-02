@@ -15,6 +15,23 @@ module AgeSh
     # The first argument that selects this mode.
     MODE = "--rsync-server"
 
+    # The one core option a crafted far-end command line must not carry:
+    # `--max-alloc` raises the per-read and file-list allocation ceilings the
+    # core would otherwise hold at its one-gibibyte default (issue #145).
+    # age-cp never emits the word — the core's `ServerArgs.build` writes it
+    # only when the client's options carry a value other than the default,
+    # and agesh's client never sets one — so its presence can only come from
+    # a peer crafting the command line itself, and the run is refused before
+    # a single byte moves.
+    MAX_ALLOC_OPTION = "--max-alloc"
+
+    # The first word that sets the allocation ceiling, if any. Both the
+    # `--max-alloc=SIZE` spelling the core's parser accepts and the bare word
+    # are refused here, so the rule lives in one place.
+    def self.max_alloc_word(words : Array(String)) : String?
+      words.find { |word| word == MAX_ALLOC_OPTION || word.starts_with?(MAX_ALLOC_OPTION + "=") }
+    end
+
     # Runs one connection and exits with its status. Diagnostics go to standard
     # error, which the session carries back to the client as its own stream, so
     # they are never read as protocol data. Both streams are flushed first: the
@@ -24,6 +41,12 @@ module AgeSh
       # The server writes its log to standard error, and a line there reaches
       # the client's terminal. Only what the core reports is worth showing.
       Logger.level = Logger::WARN
+      if word = max_alloc_word(words)
+        STDERR.puts("age-cp: refusing #{Sanitize.text(word)}: server mode does not " \
+                    "accept --max-alloc; the allocation ceiling is fixed")
+        STDERR.flush
+        LibC._exit(1)
+      end
       status = OpenRsyncCrystalCore::Server.run(words, STDIN, STDOUT, STDERR)
       STDOUT.flush
       STDERR.flush
