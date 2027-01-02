@@ -96,6 +96,64 @@ describe "AgeSh::Client::Terminal across an external SIGTSTP" do
   end
 end
 
+# The ensure of `raw` clears the suspend state under STATE_LOCK before it
+# restores the terminal and resets the traps, so a SIGCONT trap fiber that
+# lands in the window between the session ending and the traps being reset
+# finds the state already cleared and cannot flip the tty back to raw. The
+# hooks below run the trap bodies the same way their fibers would.
+describe "AgeSh::Client::Terminal a late SIGCONT after the session ended" do
+  private def with_pty_fd(&)
+    master_fd, slave_path = AgeSh::PTY.allocate
+    slave = File.open(slave_path, "r+")
+    begin
+      yield slave.fd
+    ensure
+      slave.close rescue nil
+      IO::FileDescriptor.new(master_fd).close rescue nil
+    end
+  end
+
+  private def raw_active?(fd : Int32) : Bool
+    termios = LibC::Termios.new
+    assert_equal 0, LibC.tcgetattr(fd, pointerof(termios))
+    !termios.c_lflag.bits_set?(LibC::ICANON)
+  end
+
+  it "re-enters raw mode on SIGCONT while the session is still running" do
+    with_pty_fd do |slave_fd|
+      AgeSh::Client::Terminal.raw(fd: slave_fd) do
+        # The SIGTSTP trap handed the tty back and marked the session
+        # suspended; `fg` delivers SIGCONT, which puts raw back.
+        AgeSh::Client::Terminal.simulate_suspend
+        refute raw_active?(slave_fd), "the suspend trap left the terminal raw"
+
+        AgeSh::Client::Terminal.late_sigcont
+        assert raw_active?(slave_fd), "SIGCONT did not re-enter raw mode"
+      end
+    end
+  end
+
+  it "leaves the terminal cooked when the trap runs after raw mode exited" do
+    with_pty_fd do |slave_fd|
+      ran_in_window = false
+      hook = -> {
+        AgeSh::Client::Terminal.late_sigcont
+        ran_in_window = true
+        nil
+      }
+      AgeSh::Client::Terminal.hook_ensure(hook) do
+        AgeSh::Client::Terminal.raw(fd: slave_fd) do
+          AgeSh::Client::Terminal.simulate_suspend
+        end
+      end
+
+      assert ran_in_window, "the hook never ran in the ensure window"
+      refute raw_active?(slave_fd),
+        "the late SIGCONT flipped the terminal back to raw after the session ended"
+    end
+  end
+end
+
 # The suspend traps must exist only for the duration of raw mode: trapped
 # while active, reset on exit so no handler is left behind for the shell or a
 # later session to trip over.
