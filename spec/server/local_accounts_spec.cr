@@ -193,4 +193,39 @@ describe AgeSh::Server::LocalAccounts::Groups do
       assert_equal [1_u32, 10_u32, 20_u32], table.groups_for("alice", 1_u32)
     end
   end
+
+  it "hands every concurrent reader a whole generation of the table" do
+    with_file("wheel:x:10:alice\n") do |path|
+      table = AgeSh::Server::LocalAccounts::Groups.new(path)
+      # One generation lists alice in wheel only, the other in wheel and
+      # staff. A reader must see one whole generation, never a mix and never
+      # nil while the file is there.
+      first = [1_u32, 10_u32]
+      second = [1_u32, 10_u32, 99_u32]
+      ok = Channel(Bool).new(1024)
+      done = Channel(Nil).new
+      4.times do
+        spawn do
+          200.times do
+            ok.send([first, second].includes?(table.groups_for("alice", 1_u32)))
+          end
+          done.send(nil)
+        end
+      end
+      100.times do
+        File.write(path, "wheel:x:10:alice\nstaff:x:99:alice\n")
+        Fiber.yield
+        File.write(path, "wheel:x:10:alice\n")
+        Fiber.yield
+      end
+      4.times { done.receive }
+      bad = 0
+      loop do
+        verdict = ok.receive?
+        break if verdict.nil?
+        bad += 1 unless verdict
+      end
+      assert_equal 0, bad
+    end
+  end
 end
