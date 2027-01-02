@@ -54,7 +54,8 @@ module AgeSh
       def signal(signal : Int32) : Nil
         return if @closed
         result = send_signal(signal)
-        return unless result == Errno::EINVAL.value || result == Errno::ENOSYS.value
+        return unless result == Errno::EINVAL.value || result == Errno::ENOSYS.value ||
+                      (@fd < 0 && (@open_errno == Errno::EMFILE.value || @open_errno == Errno::ENFILE.value))
         ExecTeardown.signal_group(@pid, signal)
       end
 
