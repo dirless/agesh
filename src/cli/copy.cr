@@ -130,13 +130,15 @@ module AgeSh
     end
 
     # rsync runs its --rsh as `<rsh> <host> <remote-command>...`, and the remote
-    # command always starts with the rsync program it wants on the far end. Any
-    # other command line with a first operand is a direct copy, which is what
-    # keeps a trailing flag or a colon inside a path from misrouting it.
+    # command is always the rsync program it wants on the far end followed by
+    # `--server`. Any other command line with a first operand is a direct copy,
+    # which is what keeps a trailing flag or a colon inside a path — or a local
+    # path named rsync — from misrouting it.
     def self.rsync_invocation?(host : String, command : Array(String)) : Bool
       return false if host.empty?
       program = command.first?
-      !program.nil? && File.basename(program) == "rsync"
+      return false if program.nil? || File.basename(program) != "rsync"
+      command[1]? == "--server"
     end
 
     # Tunnel mode: connect, auth, exec remote command, proxy stdin/stdout.
@@ -572,8 +574,9 @@ module AgeSh
     end
 
     # Parse SSH-style args: [flags] host [command...].
-    # Only `VALUE_OPTIONS` (with their values) are consumed as age-cp flags.
-    # Parsing STOPS at the first non-flag argument (the host).
+    # The options that take a value (`DIRECT_VALUE_OPTIONS`, which covers
+    # `VALUE_OPTIONS`) are consumed with their value, so a value is not taken
+    # for the host. Parsing STOPS at the first non-flag argument (the host).
     # Everything after the host is the remote command (and may start with '-').
     private def self.parse_rsh_args(args : Array(String)) : {Array(String), String, Array(String)}
       flags = [] of String
@@ -583,7 +586,7 @@ module AgeSh
       while i < args.size
         arg = args[i]
         if host.empty?
-          if VALUE_OPTIONS.includes?(arg)
+          if DIRECT_VALUE_OPTIONS.includes?(arg)
             flags << arg
             i += 1
             flags << args[i] if i < args.size

@@ -169,6 +169,51 @@ describe AgeSh::CopyCLI do
 
       assert_nil AgeSh::CopyCLI.tunnel_invocation(head, remote)
     end
+
+    it "does not let a value option's value become the host of a direct copy" do
+      # Regression for #129: `--exclude foo ./dir/rsync host:dest` read `foo`
+      # as the host and `./dir/rsync` as the remote command, misrouting the
+      # copy into a tunnel.
+      head, remote = AgeSh::CopyCLI.split_remote_command(
+        ["--exclude", "foo", "./dir/rsync", "host:dest"])
+
+      assert_nil AgeSh::CopyCLI.tunnel_invocation(head, remote)
+      assert_equal ["./dir/rsync", "host:dest"],
+        AgeSh::CopyCLI.parse_direct_args(head).positional
+    end
+
+    it "does not take a value option's value for the host when the tail shapes a tunnel" do
+      # Without consuming the value, the host would be "pat" and the tail
+      # `rsync --server .` would shape a tunnel to the wrong host.
+      head, remote = AgeSh::CopyCLI.split_remote_command(
+        ["--include", "pat", "rsync", "--server", "."])
+
+      assert_nil AgeSh::CopyCLI.tunnel_invocation(head, remote)
+    end
+
+    it "keeps a path named rsync out of tunnel mode without the --server shape" do
+      # A local source or destination named rsync is not an --rsh invocation:
+      # the remote command rsync builds is always `rsync --server ...`.
+      [["src", "rsync"], ["src", "./rsync", "dst"]].each do |args|
+        head, remote = AgeSh::CopyCLI.split_remote_command(args)
+
+        assert_nil AgeSh::CopyCLI.tunnel_invocation(head, remote),
+          "#{args.join(" ")} misrouted into a tunnel"
+      end
+    end
+
+    it "recognises the tunnel only when --server follows the rsync program" do
+      head, remote = AgeSh::CopyCLI.split_remote_command(["host", "rsync", "--fake-server", "."])
+
+      assert_nil AgeSh::CopyCLI.tunnel_invocation(head, remote)
+
+      head, remote = AgeSh::CopyCLI.split_remote_command(
+        ["-l", "bob", "host", "/usr/bin/rsync", "--server", "--sender", "."])
+      invocation = AgeSh::CopyCLI.tunnel_invocation(head, remote)
+
+      assert_equal ["-l", "bob", "host"], invocation.try(&.flags)
+      assert_equal ["/usr/bin/rsync", "--server", "--sender", "."], invocation.try(&.command)
+    end
   end
 
   describe ".rsh_quote" do
