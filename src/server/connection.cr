@@ -24,8 +24,8 @@ module AgeSh
       # address for the log lines; by default it is read here, while the socket
       # is still open. `source` is the source key the auth attempt line is
       # throttled under; the listener knows it, a bare connection has only the
-      # peer address. `error_log` and `attempt_log` rate-limit the per-connection
-      # and per-auth-attempt lines.
+      # peer address. `error_log` and `attempt_log` rate-limit the session,
+      # connection error and per-auth-attempt lines.
       def initialize(
         @socket : TCPSocket,
         @config : Config,
@@ -119,13 +119,13 @@ module AgeSh
         if reason = @config.access.denial(user_info) { AccessPolicy.group_names(user_info) }
           ready = Messages.write_session_ready(false, AccessPolicy::REFUSAL)
           DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
-          Logger.warn("Session rejected from #{@peer}: user=#{Sanitize.text(username)}: #{reason}")
+          log_session_line("session-denied", "Session rejected from #{@peer}: user=#{Sanitize.text(username)}: #{reason}", :warn)
           return
         end
         if refusal = AccountPolicy.refusal(user_info, command, @config.nologin_path, @config.access.permit_locked?)
           ready = Messages.write_session_ready(false, refusal)
           DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
-          Logger.warn("Session rejected from #{@peer}: user=#{Sanitize.text(username)} shell=#{Sanitize.text(user_info.shell || "")}: #{refusal}")
+          log_session_line("session-refused", "Session rejected from #{@peer}: user=#{Sanitize.text(username)} shell=#{Sanitize.text(user_info.shell || "")}: #{refusal}", :warn)
           return
         end
 
@@ -154,6 +154,23 @@ module AgeSh
         Logger.error(line)
       end
 
+      # Writes a session line unless `key` was logged within the interval; the
+      # line that gets through says how many similar ones were swallowed. The
+      # keys are fixed forensic keys, so a peer that churns one kind of
+      # session cannot evict the lines of another, and `level` picks the log
+      # level, as in `Logger`.
+      private def log_session_line(key : String, message : String, level : Symbol = :info) : Nil
+        return unless line = @error_log.line(key, message, forensic: true)
+        case level
+        when :warn
+          Logger.warn(line)
+        when :error
+          Logger.error(line)
+        else
+          Logger.info(line)
+        end
+      end
+
       # Interactive shell session: PTY + forked shell.
       private def handle_shell_session(
         transport : Transport::Session,
@@ -172,7 +189,7 @@ module AgeSh
         rescue ex : Error
           ready = Messages.write_session_ready(false, "Malformed session setup")
           channel.send_frame(Constants::TAG_DATA, ready) rescue nil
-          Logger.info("Session rejected: malformed setup for user=#{Sanitize.text(username)}: #{Sanitize.text(ex.message || "")}")
+          log_session_line("session-malformed-setup", "Session rejected: malformed setup for user=#{Sanitize.text(username)}: #{Sanitize.text(ex.message || "")}")
           return
         end
 
@@ -189,7 +206,7 @@ module AgeSh
           LibC.close(master_fd) if master_fd >= 0
           ready = Messages.write_session_ready(false, "Failed to start shell")
           channel.send_frame(Constants::TAG_DATA, ready) rescue nil
-          Logger.error("Shell spawn failed for user=#{Sanitize.text(username)}: #{Sanitize.text(ex.message || "")}")
+          log_session_line("shell-spawn-failed", "Shell spawn failed for user=#{Sanitize.text(username)}: #{Sanitize.text(ex.message || "")}", :error)
           raise ex
         end
 
@@ -205,11 +222,11 @@ module AgeSh
           # started yet and its ensure is the only other place that does it.
           LibC.close(master_fd) rescue nil
           ExecTeardown.terminate_child(child_pid, TEARDOWN_GRACE)
-          Logger.info("Session aborted before it started: user=#{Sanitize.text(username)} pid=#{child_pid}")
+          log_session_line("session-aborted", "Session aborted before it started: user=#{Sanitize.text(username)} pid=#{child_pid}")
           return
         end
 
-        Logger.info("Session started: user=#{Sanitize.text(username)} pid=#{child_pid} term=#{Sanitize.text(term_type)} #{rows16}x#{cols16}")
+        log_session_line("session-started", "Session started: user=#{Sanitize.text(username)} pid=#{child_pid} term=#{Sanitize.text(term_type)} #{rows16}x#{cols16}")
 
         mark_session_started
 
@@ -242,7 +259,7 @@ module AgeSh
         rescue ex : Error
           ready = Messages.write_session_ready(false, "Malformed exec setup")
           channel.send_frame(Constants::TAG_DATA, ready)
-          Logger.info("Exec rejected: malformed setup for user=#{Sanitize.text(username)}: #{Sanitize.text(ex.message || "")}")
+          log_session_line("exec-malformed-setup", "Exec rejected: malformed setup for user=#{Sanitize.text(username)}: #{Sanitize.text(ex.message || "")}")
           return
         end
 
@@ -251,7 +268,7 @@ module AgeSh
         rescue ex
           ready = Messages.write_session_ready(false, "Failed to start command")
           channel.send_frame(Constants::TAG_DATA, ready) rescue nil
-          Logger.error("Exec failed: user=#{Sanitize.text(username)} error=#{Sanitize.text(ex.message || "")}")
+          log_session_line("exec-spawn-failed", "Exec failed: user=#{Sanitize.text(username)} error=#{Sanitize.text(ex.message || "")}", :error)
           return
         end
 
@@ -268,11 +285,11 @@ module AgeSh
           LibC.close(exec_result.stderr_fd) rescue nil
           ExecTeardown.terminate_child(exec_result.child_pid, TEARDOWN_GRACE, exec_result.group)
           exec_result.group.close
-          Logger.info("Exec aborted before it started: user=#{Sanitize.text(username)} pid=#{exec_result.child_pid}")
+          log_session_line("exec-aborted", "Exec aborted before it started: user=#{Sanitize.text(username)} pid=#{exec_result.child_pid}")
           return
         end
 
-        Logger.info("Exec started: user=#{Sanitize.text(username)} pid=#{exec_result.child_pid} #{ExecSession.log_summary(argv)}")
+        log_session_line("exec-started", "Exec started: user=#{Sanitize.text(username)} pid=#{exec_result.child_pid} #{ExecSession.log_summary(argv)}")
 
         mark_session_started
 
@@ -725,7 +742,16 @@ module AgeSh
       @waiters = [] of Waiter
       @mutex = Mutex.new
 
-      def initialize(@deadline : Time::Span, @sweep : Time::Span = SWEEP_INTERVAL)
+      # `expiry_log` rate-limits the line written when a connection is closed
+      # for missing its deadline, so a peer churning silent connections costs
+      # one line per interval instead of one per connection. The listener
+      # shares the throttle of its per-connection lines; a bare watchdog
+      # falls back to one of its own.
+      def initialize(
+        @deadline : Time::Span,
+        @sweep : Time::Span = SWEEP_INTERVAL,
+        @expiry_log : LogThrottle = LogThrottle.new(60.seconds),
+      )
       end
 
       # Number of connections still waiting for a session. A connection that
@@ -781,7 +807,9 @@ module AgeSh
 
         expired.each do |waiter|
           next if waiter.connection.session_started?
-          Logger.warn("Closing connection from #{waiter.label}: no session within its deadline")
+          if line = @expiry_log.line("preauth-deadline", "Closing connection from #{waiter.label}: no session within its deadline", forensic: true)
+            Logger.warn(line)
+          end
           waiter.socket.close rescue nil
         end
       end
