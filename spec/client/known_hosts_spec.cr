@@ -85,6 +85,40 @@ describe AgeSh::Client::KnownHosts do
     end
   end
 
+  # A hand-added pin in a spelling `label_for` never writes would be dead:
+  # the lookup would find nothing and first contact would fall back to TOFU.
+  it "matches a bracketed hostname that has no colon" do
+    with_known_hosts do |path|
+      File.write(path, "[example.com]:2202 age1pinned\n")
+      File.chmod(path, 0o600)
+
+      known = AgeSh::Client::KnownHosts.new(path)
+      assert_equal "age1pinned", known.lookup("example.com", 2202)
+      assert_nil known.lookup("example.com", 2222)
+
+      # Recording the same key leaves the line alone; a different one is refused.
+      known.record("example.com", 2202, "age1pinned")
+      assert_equal "[example.com]:2202 age1pinned\n", File.read(path)
+      assert_raises(AgeSh::Client::KnownHosts::Error) do
+        known.record("example.com", 2202, "age1other")
+      end
+    end
+  end
+
+  it "matches a zero-padded port against the canonical port" do
+    with_known_hosts do |path|
+      File.write(path, "example.com:02202 age1pinned\n")
+      File.chmod(path, 0o600)
+
+      known = AgeSh::Client::KnownHosts.new(path)
+      assert_equal "age1pinned", known.lookup("example.com", 2202)
+      assert_nil known.lookup("example.com", 2222)
+
+      known.record("example.com", 2202, "age1pinned")
+      assert_equal "example.com:02202 age1pinned\n", File.read(path)
+    end
+  end
+
   it "ignores blank lines and comments" do
     with_known_hosts do |path|
       File.write(path, "# a pinned host\n\nexample.com:2202 age1pinned\n")

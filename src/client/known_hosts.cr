@@ -257,14 +257,15 @@ module AgeSh
       end
 
       # A label as the file spells it, in the form `label_for` builds, so that a
-      # pin written with capitals or a trailing dot still matches.
+      # pin written with capitals, a trailing dot, brackets around a hostname
+      # that has no colon, or a zero-padded port still matches. A dead spelling
+      # would silently drop the pin and make first contact fall back to TOFU.
       private def normalize_label(label : String) : String
         host, _, port = label.rpartition(':')
-        if host.starts_with?('[')
-          "[#{normalize_host(host[1...-1])}]:#{port}"
-        else
-          "#{normalize_host(host)}:#{port}"
-        end
+        host = host[1...-1] if host.starts_with?('[')
+        host = normalize_host(host)
+        port = port.to_i64?.try(&.to_s) || port
+        host.includes?(':') ? "[#{host}]:#{port}" : "#{host}:#{port}"
       end
 
       # Host names are case-insensitive (in ASCII only) and a trailing dot names
