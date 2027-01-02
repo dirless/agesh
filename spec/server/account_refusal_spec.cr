@@ -105,6 +105,26 @@ private def shell_setup : Bytes
   AgeSh::Messages.write_session_setup("xterm", 24_u32, 80_u32, {} of String => String)
 end
 
+# Captures the log at INFO, so the warn and error refusal lines are counted.
+private def with_refusal_log_captured(& : IO::Memory ->) : Nil
+  io = IO::Memory.new
+  previous_io, previous_level = AgeSh::Logger.io, AgeSh::Logger.level
+  AgeSh::Logger.io = io
+  AgeSh::Logger.level = AgeSh::Logger::INFO
+  begin
+    yield io
+  ensure
+    AgeSh::Logger.io = previous_io
+    AgeSh::Logger.level = previous_level
+  end
+end
+
+# The shadow helper's answer for a locked account with no expiry: the expiry
+# as an Int64 (-1, unset) and the lock flag last, nine bytes in all.
+private def locked_shadow_entry : Bytes
+  Bytes.new(8) { 0xFF_u8 } + Bytes[1_u8]
+end
+
 describe "sessions for an account that may not log in" do
   it "refuses a command for a nologin shell" do
     ready, message = session_answer("/usr/sbin/nologin", exec_setup)
@@ -305,6 +325,124 @@ describe AgeSh::Server::AccountPolicy do
           "aged-account", true, LibC::UidT.new(1000), false,
           pool: StubShadowPool.new(Errno::ENOENT.value), root: false)
         assert_nil refusal
+      end
+    end
+
+    # The refusal lines are rate-limited per fixed forensic key, so a key
+    # holder whose account is locked, expired or unreadable can reconnect in a
+    # tight loop without flooding the log (issue #148).
+    describe "throttled refusal log lines" do
+      it "logs one locked-account line per interval, however often the account is refused" do
+        now = Time.instant
+        log = AgeSh::Server::LogThrottle.new(60.seconds, clock: -> { now })
+        with_refusal_log_captured do |log_out|
+          3.times do
+            refusal = AgeSh::Server::AccountPolicy.shadow_refusal(
+              "aged-account", false, LibC::UidT.new(1000), false,
+              pool: StubShadowEntryPool.new(0, locked_shadow_entry), root: true, log: log)
+            assert_equal AgeSh::Server::AccessPolicy::REFUSAL, refusal
+          end
+          lines = log_out.to_s.lines
+          assert_equal 1, lines.size
+          assert_includes lines[0], "the account is locked"
+
+          # The next window logs again, and says how many lines it swallowed.
+          now += 61.seconds
+          AgeSh::Server::AccountPolicy.shadow_refusal(
+            "aged-account", false, LibC::UidT.new(1000), false,
+            pool: StubShadowEntryPool.new(0, locked_shadow_entry), root: true, log: log)
+          lines = log_out.to_s.lines
+          assert_equal 2, lines.size
+          assert_includes lines.last, "2 similar suppressed"
+        end
+      end
+
+      it "logs one too-short-entry line per interval" do
+        now = Time.instant
+        log = AgeSh::Server::LogThrottle.new(60.seconds, clock: -> { now })
+        with_refusal_log_captured do |log_out|
+          3.times do
+            refusal = AgeSh::Server::AccountPolicy.shadow_refusal(
+              "aged-account", true, LibC::UidT.new(1000), false,
+              pool: StubShadowEntryPool.new(0, Bytes.new(8)), root: true, log: log)
+            assert_equal AgeSh::Server::AccountPolicy::UNKNOWN_REFUSAL, refusal
+          end
+          assert_equal 1, log_out.to_s.lines.size
+
+          now += 61.seconds
+          AgeSh::Server::AccountPolicy.shadow_refusal(
+            "aged-account", true, LibC::UidT.new(1000), false,
+            pool: StubShadowEntryPool.new(0, Bytes.new(8)), root: true, log: log)
+          lines = log_out.to_s.lines
+          assert_equal 2, lines.size
+          assert_includes lines.last, "2 similar suppressed"
+        end
+      end
+
+      it "logs one lock-unchecked line per interval when the entry cannot be read" do
+        now = Time.instant
+        log = AgeSh::Server::LogThrottle.new(60.seconds, clock: -> { now })
+        with_refusal_log_captured do |log_out|
+          3.times do
+            refusal = AgeSh::Server::AccountPolicy.shadow_refusal(
+              "aged-account", false, LibC::UidT.new(1000), false,
+              pool: StubShadowPool.new(Errno::EACCES.value), root: false, log: log)
+            assert_equal AgeSh::Server::AccessPolicy::REFUSAL, refusal
+          end
+          lines = log_out.to_s.lines
+          assert_equal 1, lines.size
+          assert_includes lines[0], "its lock cannot be checked"
+
+          now += 61.seconds
+          AgeSh::Server::AccountPolicy.shadow_refusal(
+            "aged-account", false, LibC::UidT.new(1000), false,
+            pool: StubShadowPool.new(Errno::EACCES.value), root: false, log: log)
+          lines = log_out.to_s.lines
+          assert_equal 2, lines.size
+          assert_includes lines.last, "2 similar suppressed"
+        end
+      end
+
+      it "logs one unreadable-entry line per interval for a root server" do
+        now = Time.instant
+        log = AgeSh::Server::LogThrottle.new(60.seconds, clock: -> { now })
+        with_refusal_log_captured do |log_out|
+          3.times do
+            refusal = AgeSh::Server::AccountPolicy.shadow_refusal(
+              "aged-account", true, LibC::UidT.new(1000), false,
+              pool: StubShadowPool.new(Errno::ENOENT.value), root: true, log: log)
+            assert_equal AgeSh::Server::AccountPolicy::UNKNOWN_REFUSAL, refusal
+          end
+          assert_equal 1, log_out.to_s.lines.size
+
+          now += 61.seconds
+          AgeSh::Server::AccountPolicy.shadow_refusal(
+            "aged-account", true, LibC::UidT.new(1000), false,
+            pool: StubShadowPool.new(Errno::ENOENT.value), root: true, log: log)
+          lines = log_out.to_s.lines
+          assert_equal 2, lines.size
+          assert_includes lines.last, "2 similar suppressed"
+        end
+      end
+
+      it "keeps one kind of refusal from evicting the lines of another" do
+        now = Time.instant
+        log = AgeSh::Server::LogThrottle.new(60.seconds, clock: -> { now })
+        with_refusal_log_captured do |log_out|
+          3.times do
+            AgeSh::Server::AccountPolicy.shadow_refusal(
+              "aged-account", false, LibC::UidT.new(1000), false,
+              pool: StubShadowEntryPool.new(0, locked_shadow_entry), root: true, log: log)
+          end
+          AgeSh::Server::AccountPolicy.shadow_refusal(
+            "aged-account", true, LibC::UidT.new(1000), false,
+            pool: StubShadowPool.new(Errno::ENOENT.value), root: true, log: log)
+
+          lines = log_out.to_s.lines
+          assert_equal 2, lines.size
+          assert lines.any?(&.includes?("the account is locked"))
+          assert lines.any?(&.includes?("Cannot read the shadow entry"))
+        end
       end
     end
   {% end %}
