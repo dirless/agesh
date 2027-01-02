@@ -174,15 +174,19 @@ module AgeSh
     # Connects, runs the handshake and authentication, and starts `command` on
     # the far end. Returns the socket and the transport the data stream runs
     # over, with the socket's read deadline cleared. Shared by tunnel mode and
-    # direct mode, so both have the same host key pinning, strictness and the
-    # same absolute deadline on the pre-session exchange. The socket is closed
-    # when this raises.
+    # direct mode, so both have the same host key pinning, strictness, TCP
+    # keepalive and the same absolute deadline on the pre-session exchange. The
+    # socket is closed when this raises.
     def self.open_tunnel(host : String, port : Int32, username : String,
                          ident : Client::Identity, strict : Bool,
                          command : Array(String)) : {TCPSocket, Transport::Session}
       socket = TCPSocket.new(host, port, connect_timeout: CONNECT_TIMEOUT)
       begin
         socket.tcp_nodelay = true
+        # Dead-peer detection from here on: a copy can idle while the peer
+        # works, and a black-holed route would otherwise hold it until TCP
+        # retransmission gives up, tens of minutes later.
+        Client::Keepalive.apply(socket)
         socket.read_timeout = PROTOCOL_TIMEOUT
 
         # Phases 1-3 run under one absolute deadline: a peer that dribbles bytes
