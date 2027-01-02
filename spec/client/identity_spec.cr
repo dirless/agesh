@@ -319,6 +319,51 @@ describe AgeSh::Client::Identity do
     end
   end
 
+  # An ancestor of the identity directory can swap that directory — and the
+  # identity inside it — behind the checks on the directory itself, so the
+  # whole chain up to the root is checked, as in `Server::HostKey`.
+  it "refuses an identity in a group or world writable directory above the identity directory" do
+    with_temp_dir do |dir|
+      inner = File.join(dir, "keys")
+      Dir.mkdir(inner, 0o700)
+      path = File.join(inner, "identity")
+      begin
+        write_identity(path, "#{AgeSh::Crypto::PQKey.generate[0]}\n")
+        File.chmod(dir, 0o777)
+
+        error = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.load(path) }
+        assert_includes error.message.to_s, "writable"
+      ensure
+        File.chmod(dir, 0o700)
+        File.delete(path) if File.exists?(path)
+        Dir.delete(inner)
+      end
+    end
+  end
+
+  # A sticky directory on the way up (like /tmp) stops another user renaming or
+  # replacing the entry, so it is allowed even when it is world writable.
+  it "allows a sticky directory on the way up, as /tmp does" do
+    with_temp_dir do |dir|
+      sticky = File.join(dir, "sticky")
+      Dir.mkdir(sticky, 0o700)
+      File.chmod(sticky, 0o1777)
+      inner = File.join(sticky, "keys")
+      Dir.mkdir(inner, 0o700)
+      path = File.join(inner, "identity")
+      begin
+        write_identity(path, "#{AgeSh::Crypto::PQKey.generate[0]}\n")
+
+        AgeSh::Client::Identity.load(path)
+      ensure
+        File.chmod(sticky, 0o700)
+        File.delete(path) if File.exists?(path)
+        Dir.delete(inner)
+        Dir.delete(sticky)
+      end
+    end
+  end
+
   it "refuses a FIFO at the identity path without waiting for a writer" do
     with_temp_dir do |dir|
       path = File.join(dir, "identity")
@@ -373,6 +418,21 @@ describe AgeSh::Client::Identity do
 
         error = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.prepare_directory(dir) }
         assert_includes error.message.to_s, "writable"
+      end
+    end
+
+    it "refuses a key directory with a group or world writable directory above it" do
+      with_temp_dir do |dir|
+        inner = File.join(dir, "keys")
+        begin
+          File.chmod(dir, 0o777)
+
+          error = assert_raises(AgeSh::Error) { AgeSh::Client::Identity.prepare_directory(inner) }
+          assert_includes error.message.to_s, "writable"
+        ensure
+          File.chmod(dir, 0o700)
+          Dir.delete(inner) if Dir.exists?(inner)
+        end
       end
     end
 

@@ -320,6 +320,45 @@ describe AgeSh::Client::KnownHosts do
     end
   end
 
+  # An ancestor of the pin directory can swap that directory — and the pin file
+  # inside it — behind the checks on the directory itself, so the whole chain
+  # up to the root is checked, as in `Server::HostKey`.
+  it "refuses a pin file in a group or world writable directory above the pin directory" do
+    with_known_hosts do |path|
+      dir = File.dirname(path)
+      inner = File.join(dir, "age")
+      Dir.mkdir(inner, 0o700)
+      pin = File.join(inner, "known_hosts")
+      known = AgeSh::Client::KnownHosts.new(pin)
+      File.chmod(dir, 0o777)
+
+      error = assert_raises(AgeSh::Error) { known.record("example.com", 2202, "age1first") }
+      assert_includes error.message.to_s, "writable"
+
+      File.write(pin, "example.com:2202 age1first\n")
+      File.chmod(pin, 0o600)
+      error = assert_raises(AgeSh::Error) { known.lookup("example.com", 2202) }
+      assert_includes error.message.to_s, "writable"
+    end
+  end
+
+  # A sticky directory on the way up (like /tmp) stops another user renaming or
+  # replacing the entry, so it is allowed even when it is world writable.
+  it "allows a sticky directory on the way up, as /tmp does" do
+    with_known_hosts do |path|
+      dir = File.dirname(path)
+      sticky = File.join(dir, "sticky")
+      Dir.mkdir(sticky, 0o700)
+      File.chmod(sticky, 0o1777)
+      inner = File.join(sticky, "age")
+      Dir.mkdir(inner, 0o700)
+      known = AgeSh::Client::KnownHosts.new(File.join(inner, "known_hosts"))
+
+      known.record("example.com", 2202, "age1first")
+      assert_equal "age1first", known.lookup("example.com", 2202)
+    end
+  end
+
   # A file owned by another user can be rewritten by them at any time. Only root
   # can create one, so the rule itself is checked directly here; the end-to-end
   # path uses the same check.
