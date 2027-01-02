@@ -185,10 +185,14 @@ module AgeSh
 
       # A list of exact user or group names. A name that is empty or holds a
       # comma or white space cannot match an account, and in an allow list that
-      # would lock everyone out, so it is an error rather than a name.
+      # would lock everyone out, so it is an error rather than a name. The
+      # list itself must not be empty either: an empty allow list would
+      # silently allow everyone, as ArgParser.name_list refuses on the command
+      # line.
       private def self.names(table : TOML::Table, key : String, contents : String, path : String) : Array(String)?
         return unless value = table[key]?
         items = value.as_a? || raise error(path, contents, key, "must be a list of strings")
+        raise error(path, contents, key, "must not be empty") if items.empty?
         items.map do |item|
           name = item.as_s? || raise error(path, contents, key, "must be a list of strings")
           if name.empty? || name.each_char.any? { |char| char == ',' || char.whitespace? || char.control? }

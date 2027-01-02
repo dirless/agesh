@@ -127,9 +127,9 @@ describe AgeSh::Server::ConfigFile do
           "a",
           "b",
         ]
-        allow_groups = []
-        deny_users = []
-        deny_groups = []
+        allow_groups = ["staff"]
+        deny_users = ["mallory"]
+        deny_groups = ["nogroup"]
         root_login = false
         locked_logins = false
         source_ipv6_prefix = 56
@@ -139,6 +139,9 @@ describe AgeSh::Server::ConfigFile do
         assert_equal 2300, config.port
         assert_equal 56, config.source_ipv6_prefix
         assert_equal ["a", "b"], config.access.allow_users
+        assert_equal ["staff"], config.access.allow_groups
+        assert_equal ["mallory"], config.access.deny_users
+        assert_equal ["nogroup"], config.access.deny_groups
         refute config.access.permit_root?
         refute config.access.permit_locked?
       end
@@ -316,9 +319,16 @@ describe AgeSh::Server::ConfigFile do
        "source_ipv6_prefix = 0", "source_ipv6_prefix = 3", "source_ipv6_prefix = 128",
        "source_ipv6_prefix = 129",
        %(allow_users = [""]), %(allow_users = ["a,b"]), %(deny_users = ["a b"]),
-       %(deny_groups = ["a\\nb"])}.each do |line|
+       %(deny_groups = ["a\\nb"]),
+       %(allow_users = []), %(allow_groups = []), %(deny_users = []),
+       %(deny_groups = [])}.each do |line|
         refused(line + "\n") { |message| assert_includes message, ":1:" }
       end
+    end
+
+    it "refuses an empty allow list rather than allowing everyone" do
+      refused("allow_users = []\n") { |message| assert_match(/must not be empty/, message) }
+      refused("allow_groups = []\n") { |message| assert_match(/must not be empty/, message) }
     end
 
     it "refuses malformed TOML, naming the line" do
@@ -532,19 +542,29 @@ describe AgeSh::Server::ConfigFile do
       keys = lines.select(&.matches?(/^#[a-z0-9_]+ = /))
       assert_equal AgeSh::Server::ConfigFile::KEYS.sort, keys.map { |line| line[1..].split(' ', 2)[0] }.sort!
 
-      with_config(keys.map { |line| line[1..] }.join("\n") + "\n") do |path|
+      # The name lists have no empty default to uncomment: the sample shows
+      # example names and an empty list is refused, so uncommenting them
+      # changes the policy. Only the scalar keys are compared with the
+      # defaults here.
+      lists = %w[allow_users allow_groups deny_users deny_groups]
+      scalars = keys.reject { |line| lists.includes?(line[1..].split(' ', 2)[0]) }
+      with_config(scalars.map { |line| line[1..] }.join("\n") + "\n") do |path|
         file = AgeSh::Server::ArgParser.parse(["-c", path])
         none = AgeSh::Server::ArgParser.parse([] of String)
         assert_equal none.bind_address, file.bind_address
         assert_equal none.port, file.port
         assert_equal none.host_key_path, file.host_key_path
         assert_equal none.ipv6?, file.ipv6?
-        assert_equal none.access.allow_users, file.access.allow_users
-        assert_equal none.access.allow_groups, file.access.allow_groups
-        assert_equal none.access.deny_users, file.access.deny_users
-        assert_equal none.access.deny_groups, file.access.deny_groups
         assert_equal none.access.permit_root?, file.access.permit_root?
         assert_equal none.access.permit_locked?, file.access.permit_locked?
+      end
+
+      with_config(keys.map { |line| line[1..] }.join("\n") + "\n") do |path|
+        file = AgeSh::Server::ArgParser.parse(["-c", path])
+        refute file.access.allow_users.empty?, "allow_users"
+        refute file.access.allow_groups.empty?, "allow_groups"
+        refute file.access.deny_users.empty?, "deny_users"
+        refute file.access.deny_groups.empty?, "deny_groups"
       end
     end
   end
