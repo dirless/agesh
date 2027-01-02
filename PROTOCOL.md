@@ -395,6 +395,13 @@ table holds 65536 sources; when full, expired entries are swept and a new
 offence is not recorded rather than dropping an active penalty of another
 source, so a flood of new sources cannot mass-forgive the penalties held.
 
+A connection that authenticates but is then refused by the access or account
+policy is charged the same penalty: the refusal is recorded as the source's
+offence, doubling per repeat like any other, so a key holder denied by policy
+cannot cycle refused connections without backoff. The refusal lines are
+rate-limited per fixed forensic key, so even the first churn costs a bounded
+number of log lines per interval.
+
 ### Sessions
 
 Each session is hard-limited to 4 GiB of address space (Linux only,

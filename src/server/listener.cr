@@ -212,6 +212,16 @@ module AgeSh
         end
       end
 
+      # Charges the source of a policy-refused connection the penalty an
+      # unauthenticated failure would: the connection authenticated, so without
+      # this a policy-denied key holder could cycle refused connections with no
+      # backoff at all. The refusal is the offence, doubling per repeat, and an
+      # exempt (loopback) source pays nothing, as elsewhere.
+      private def penalize_policy_refusal(address : String, started : Time::Instant, preauth : PreAuthSlot, exempt : Bool) : Nil
+        return if exempt
+        penalize(address, started, escalating: !preauth.evicted?)
+      end
+
       # Runs one connection in its own fiber, with the pre-session deadline.
       private def watch_connection(client : TCPSocket, label : String, address : String, preauth : PreAuthSlot, exempt : Bool = false) : Nil
         spawn do
@@ -224,7 +234,8 @@ module AgeSh
             # longer limits apply from here, counted from the connection's start.
             client.read_timeout = @config.protocol_timeout
             @watchdog.rearm(client, @config.protocol_deadline)
-          }, peer: label, source: address, error_log: @connection_log, attempt_log: @connection_log)
+          }, peer: label, source: address, error_log: @connection_log, attempt_log: @connection_log,
+            on_policy_refusal: -> { penalize_policy_refusal(address, started, preauth, exempt) })
 
           # A peer that stops talking mid-handshake would otherwise hold a fiber
           # and an fd for as long as it likes; the connection clears this once

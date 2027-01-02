@@ -313,6 +313,56 @@ describe "refused-session log throttling" do
   end
 end
 
+describe "post-auth policy refusal penalties" do
+  # A policy-denied key holder that authenticated used to reconnect in a tight
+  # loop with no penalty backoff (issue #148): the refusal now charges the
+  # source the penalty an unauthenticated failure would, so its next
+  # connection is refused at accept.
+  it "penalizes the source of a policy-refused connection and refuses its next connection at accept" do
+    username = throttle_spec_username
+    config = AgeSh::Server::Config.new(
+      nologin_path: "/nonexistent/agesh-throttle-nologin",
+      access: AgeSh::Server::AccessPolicy.new(deny_users: [username]),
+      penalize_loopback: true,
+    )
+    host_key = spec_host_key
+    identity = spec_identity
+
+    with_spec_authorized_keys(identity.public_key) do |key_path|
+      with_captured_log do |log|
+        server = TCPServer.new("127.0.0.1", 0)
+        port = server.local_address.port
+        resolver = Proc(String, {String, LibC::UidT}?).new { |_name| {key_path, LibC.getuid} }
+        listener = AgeSh::Server::Listener.new(server, config, host_key, resolver)
+        spawn { listener.run }
+        begin
+          payload = AgeSh::Messages.write_exec_setup(["true"])
+          refute setup_attempt(port, host_key, identity, username, payload)
+          wait_for_lines(log, 2)
+
+          lines = log.to_s.lines
+          assert_equal 1, lines.count(&.includes?("Session rejected from"))
+          assert lines.any?(&.includes?("Penalizing")), "the policy refusal earned no penalty"
+
+          # The next connection from the same source is refused at accept: the
+          # server closes it before any handshake can run.
+          next_client = TCPSocket.new("127.0.0.1", port)
+          next_client.read_timeout = 2.seconds
+          refused_at_accept = begin
+            next_client.read(Bytes.new(16)) == 0
+          rescue IO::TimeoutError
+            false
+          end
+          next_client.close rescue nil
+          assert refused_at_accept, "the penalized source was served again"
+        ensure
+          server.close rescue nil
+        end
+      end
+    end
+  end
+end
+
 describe "pre-authentication deadline log throttling" do
   it "logs one line per interval for connections closed at their deadline" do
     clock = SpecClock.new

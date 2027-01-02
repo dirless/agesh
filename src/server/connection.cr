@@ -18,14 +18,18 @@ module AgeSh
       # default reads it from the account's own home; a spec supplies its own so
       # it can authenticate without touching a real ~/.age. `on_authenticated` is
       # called once the client has proved its key, and never if it does not.
-      # `user_lookup` replaces the passwd lookup of the session's account, so a
-      # spec can give its own account another shell. The default asks a helper
-      # thread, and gives up when the connection is closed. `peer` is the client's
-      # address for the log lines; by default it is read here, while the socket
-      # is still open. `source` is the source key the auth attempt line is
-      # throttled under; the listener knows it, a bare connection has only the
-      # peer address. `error_log` and `attempt_log` rate-limit the session,
-      # connection error and per-auth-attempt lines.
+      # `on_policy_refusal` is called when an authenticated session is then
+      # refused by the access or account policy, so the listener can charge the
+      # source the penalty a policy-denied key holder would otherwise cycle
+      # refused connections without. `user_lookup` replaces the passwd lookup of
+      # the session's account, so a spec can give its own account another shell.
+      # The default asks a helper thread, and gives up when the connection is
+      # closed. `peer` is the client's address for the log lines; by default it
+      # is read here, while the socket is still open. `source` is the source key
+      # the auth attempt line is throttled under; the listener knows it, a bare
+      # connection has only the peer address. `error_log` and `attempt_log`
+      # rate-limit the session, connection error and per-auth-attempt lines, and
+      # `error_log` also rate-limits the account-policy refusal lines.
       def initialize(
         @socket : TCPSocket,
         @config : Config,
@@ -37,6 +41,7 @@ module AgeSh
         source : String? = nil,
         error_log : LogThrottle = ERROR_LOG,
         attempt_log : LogThrottle = Authentication::ATTEMPT_LOG,
+        @on_policy_refusal : Proc(Nil)? = nil,
       )
         @peer = Sanitize.text(peer || Connection.peer_of(@socket))
         @source = source
@@ -114,19 +119,25 @@ module AgeSh
         @socket.read_timeout = nil
 
         # A refusal is the answer to the setup. Command sessions are held to
-        # more than shell sessions, since they bypass the account's shell.
+        # more than shell sessions, since they bypass the account's shell. The
+        # source is charged a penalty for a policy refusal through
+        # `on_policy_refusal`: the connection authenticated, so without it a
+        # policy-denied key holder could cycle refused connections with no
+        # backoff at all.
         command = msg_type == Constants::MSG_EXEC_SETUP
         closed = -> { @socket.closed? }
         if reason = @config.access.denial(user_info) { AccessPolicy.group_names(user_info, closed) }
           ready = Messages.write_session_ready(false, AccessPolicy::REFUSAL)
           DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
           log_session_line("session-denied", "Session rejected from #{@peer}: user=#{Sanitize.text(username)}: #{reason}", :warn)
+          @on_policy_refusal.try(&.call)
           return
         end
-        if refusal = AccountPolicy.refusal(user_info, command, @config.nologin_path, @config.access.permit_locked?, closed)
+        if refusal = AccountPolicy.refusal(user_info, command, @config.nologin_path, @config.access.permit_locked?, closed, log: @error_log)
           ready = Messages.write_session_ready(false, refusal)
           DataChannel.new(transport, @socket).send_frame(Constants::TAG_DATA, ready)
           log_session_line("session-refused", "Session rejected from #{@peer}: user=#{Sanitize.text(username)} shell=#{Sanitize.text(user_info.shell || "")}: #{refusal}", :warn)
+          @on_policy_refusal.try(&.call)
           return
         end
 

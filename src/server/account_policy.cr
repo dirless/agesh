@@ -115,6 +115,15 @@ module AgeSh
     # exec'd without the account's shell, so a shell that refuses logins has to
     # be honoured here. Runs in the server, before anything is forked.
     module AccountPolicy
+      # The refusal lines written here are rate-limited per reason, like the
+      # listener's: a key holder whose account is locked, expired or unreadable
+      # can reconnect in a tight loop, and without this every connection would
+      # log a line of its own. The keys are fixed forensic keys, one per
+      # reason, so a flood of one kind cannot evict the lines of another.
+      # `Connection` passes the server's own throttle; a caller without one
+      # gets this one.
+      REFUSAL_LOG = LogThrottle.new(60.seconds)
+
       # As in sshd, while this file exists only root may have a session.
       NOLOGIN_PATH = "/etc/nologin"
 
@@ -148,11 +157,13 @@ module AgeSh
       # `command` asks for a command session, which needs a shell known to be
       # unrestricted; in a shell session the shell itself does the restricting.
       # `permit_locked` false refuses an account whose shadow password starts
-      # with "!" (`passwd -l`).
+      # with "!" (`passwd -l`). `log` rate-limits the refusal lines, as in
+      # `Connection`.
       def self.refusal(user_info : UserInfo, command : Bool = false,
                        nologin_path : String = NOLOGIN_PATH, permit_locked : Bool = true,
                        closed : Proc(Bool) = Blocking::NEVER_CLOSED,
-                       pool : Blocking::Pool = Blocking.pool) : String?
+                       pool : Blocking::Pool = Blocking.pool,
+                       log : LogThrottle = REFUSAL_LOG) : String?
         return NOLOGIN_REFUSAL if user_info.uid != 0 && File.exists?(nologin_path)
 
         # An empty shell field is nil here and means /bin/sh, as in passwd(5).
@@ -166,7 +177,23 @@ module AgeSh
           return COMMAND_REFUSAL
         end
 
-        shadow_refusal(user_info.username, permit_locked, user_info.uid, local, closed, pool)
+        shadow_refusal(user_info.username, permit_locked, user_info.uid, local, closed, pool, log: log)
+      end
+
+      # Writes a refusal line unless its fixed forensic key was logged within
+      # the throttle's interval; the line that gets through says how many
+      # similar ones were swallowed. `level` picks the log level, as in
+      # `Logger`.
+      private def self.log_refusal(log : LogThrottle, key : String, message : String, level : Symbol) : Nil
+        return unless line = log.line(key, message, forensic: true)
+        case level
+        when :warn
+          Logger.warn(line)
+        when :error
+          Logger.error(line)
+        else
+          Logger.info(line)
+        end
       end
 
       # The configured name and the name of the file it resolves to must both be
@@ -237,7 +264,8 @@ module AgeSh
         # the password is locked and the expiry do.
         def self.shadow_refusal(username : String, permit_locked : Bool, uid : LibC::UidT, local : Bool,
                                 closed : Proc(Bool) = Blocking::NEVER_CLOSED,
-                                pool : Blocking::Pool = Blocking.pool, root : Bool = LibC.geteuid == 0) : String?
+                                pool : Blocking::Pool = Blocking.pool, root : Bool = LibC.geteuid == 0,
+                                log : LogThrottle = REFUSAL_LOG) : String?
           outcome = pool.call("uid:#{uid}", Blocking::SHADOW, username.to_slice, closed: closed, local: local, subject: uid.to_s)
           begin
             Blocking.require_done(outcome, "shadow lookup", username)
@@ -248,7 +276,7 @@ module AgeSh
           error = outcome.status
           if error == 0
             unless outcome.data.size >= 9
-              Logger.error("The shadow entry for user=#{Sanitize.text(username)} came back too short to check (#{outcome.data.size} bytes)")
+              log_refusal(log, "account-shadow-too-short", "The shadow entry for user=#{Sanitize.text(username)} came back too short to check (#{outcome.data.size} bytes)", :error)
               return permit_locked ? UNKNOWN_REFUSAL : AccessPolicy::REFUSAL
             end
             locked = outcome.data[8] == 1_u8
@@ -256,7 +284,7 @@ module AgeSh
             today = Time.utc.to_unix // SECONDS_PER_DAY
             refusal, reason = shadow_decision(locked ? LOCKED_MARK : Bytes.empty, expire_day, today, permit_locked)
             if reason
-              Logger.warn("Account refused for user=#{Sanitize.text(username)}: #{reason}")
+              log_refusal(log, "account-locked", "Account refused for user=#{Sanitize.text(username)}: #{reason}", :warn)
             end
             return refusal
           end
@@ -264,7 +292,7 @@ module AgeSh
           # Locked accounts are refused on the strength of this entry, so
           # when it is wanted for that, not being able to read it is a refusal.
           unless permit_locked
-            Logger.error("Cannot read the shadow entry for user=#{Sanitize.text(username)}, so its lock cannot be checked: #{Errno.new(error)}")
+            log_refusal(log, "account-shadow-lock-unchecked", "Cannot read the shadow entry for user=#{Sanitize.text(username)}, so its lock cannot be checked: #{Errno.new(error)}", :error)
             return AccessPolicy::REFUSAL
           end
 
@@ -278,15 +306,19 @@ module AgeSh
           # not slip in because its entry could not be read at that moment.
           return if !root
 
-          Logger.error("Cannot read the shadow entry for user=#{Sanitize.text(username)}: #{Errno.new(error)}")
+          log_refusal(log, "account-shadow-unreadable", "Cannot read the shadow entry for user=#{Sanitize.text(username)}: #{Errno.new(error)}", :error)
           UNKNOWN_REFUSAL
         end
       {% else %}
         # The BSDs and macOS keep the expiry elsewhere; it is not checked there.
         # `--no-locked-logins` is refused at startup here; if it got through,
-        # refuse rather than let a locked account in.
+        # refuse rather than let a locked account in. `pool` and `log` are
+        # accepted for the shape of the Linux one and write nothing: there are
+        # no refusal lines on this platform.
         private def self.shadow_refusal(username : String, permit_locked : Bool, uid : LibC::UidT, local : Bool,
-                                        closed : Proc(Bool) = Blocking::NEVER_CLOSED) : String?
+                                        closed : Proc(Bool) = Blocking::NEVER_CLOSED,
+                                        pool : Blocking::Pool = Blocking.pool,
+                                        log : LogThrottle = REFUSAL_LOG) : String?
           AccessPolicy::REFUSAL unless permit_locked
         end
       {% end %}
