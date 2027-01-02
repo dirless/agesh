@@ -38,9 +38,12 @@ targets:
 development_dependencies:
   ameba:
     github: crystal-ameba/ameba
-    # v1.7.0, pinned by commit because an upstream tag can be moved. It runs
+    # v1.7.1, pinned by commit because an upstream tag can be moved. It runs
     # in CI and in the pre-commit hook, so it is code executed on dev machines.
-    commit: 9a19f5f98abdf792a5a0ef6ca5c5d89459740e2f
+    # Bumped from 1.7.0 (issue #118). Lint needs the stock Crystal 1.22.3
+    # toolchain: the 1.22.3-alpha incremental builds make Crystal::Location a
+    # struct, which no ameba release supports, 1.7.0 or 1.7.1 alike.
+    commit: a0eb6df4bab9f7056c7d154bdec0be00694d9c28
   minitest:
     github: weirdbricks/minitest.cr
     # v1.8.2-weirdbricks.1, pinned by commit because an upstream tag can be moved.
