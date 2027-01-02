@@ -219,6 +219,7 @@ describe AgeSh::Server::LocalAccounts::Groups do
         Fiber.yield
       end
       4.times { done.receive }
+      ok.close
       bad = 0
       loop do
         verdict = ok.receive?

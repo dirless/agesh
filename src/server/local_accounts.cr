@@ -54,7 +54,7 @@ module AgeSh
           if LibC.stat(@path, pointerof(info)) != 0
             # Keep the already-cleared state so a missing file does not
             # rebuild an empty value on every lookup.
-            unless state.stamp.nil? && !state.usable
+            if state.stamp || state.usable
               state = State(T).new(nil, empty, false)
               @state = state
             end
