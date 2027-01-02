@@ -141,6 +141,12 @@ module AgeSh
       # set explicitly: musl's default is 128 KiB, little for an NSS module.
       STACK_BYTES = 1_u64 * 1024 * 1024
 
+      {% if flag?(:darwin) %}
+        PTHREAD_CREATE_DETACHED = 2
+      {% else %}
+        PTHREAD_CREATE_DETACHED = 1
+      {% end %}
+
       # One user, or one home owner, may hold this many helpers at a time, and
       # one that has been abandoned blocks the key until it returns. A key names
       # one kind of call for one subject ("name:", "uid:", "groups:", "path:",
@@ -466,16 +472,19 @@ module AgeSh
         private def start_thread(job : Pointer(LibBlocking::Job)) : Bool
           attr = uninitialized LibC::PthreadAttrT
           return false unless LibC.pthread_attr_init(pointerof(attr)) == 0
-          LibC.pthread_attr_setstacksize(pointerof(attr), LibC::SizeT.new(STACK_BYTES))
-          LibC.pthread_attr_setdetachstate(pointerof(attr), 1)
+          configured = LibC.pthread_attr_setstacksize(pointerof(attr), LibC::SizeT.new(STACK_BYTES)) == 0 &&
+                       LibC.pthread_attr_setdetachstate(pointerof(attr), PTHREAD_CREATE_DETACHED) == 0
 
-          all = uninitialized LibC::SigsetT
-          previous = uninitialized LibC::SigsetT
-          LibC.sigfillset(pointerof(all))
-          LibC.pthread_sigmask(LibC::SIG_SETMASK, pointerof(all), pointerof(previous))
-          thread = uninitialized LibC::PthreadT
-          created = LibC.pthread_create(pointerof(thread), pointerof(attr), ->Blocking.thread_main(Void*), job.as(Void*))
-          LibC.pthread_sigmask(LibC::SIG_SETMASK, pointerof(previous), Pointer(LibC::SigsetT).null)
+          created = 1
+          if configured
+            all = uninitialized LibC::SigsetT
+            previous = uninitialized LibC::SigsetT
+            LibC.sigfillset(pointerof(all))
+            LibC.pthread_sigmask(LibC::SIG_SETMASK, pointerof(all), pointerof(previous))
+            thread = uninitialized LibC::PthreadT
+            created = LibC.pthread_create(pointerof(thread), pointerof(attr), ->Blocking.thread_main(Void*), job.as(Void*))
+            LibC.pthread_sigmask(LibC::SIG_SETMASK, pointerof(previous), Pointer(LibC::SigsetT).null)
+          end
           LibC.pthread_attr_destroy(pointerof(attr))
           created == 0
         end
