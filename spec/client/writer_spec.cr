@@ -140,6 +140,52 @@ describe AgeSh::Client::Writer do
     assert_equal 1, switched
   end
 
+  it "drops every send path once the session end has gone out" do
+    client, _server = writer_transports
+    io = IO::Memory.new
+    writer = AgeSh::Client::Writer.new(client, io)
+
+    writer.send_session_end
+    ended = io.size
+    assert ended > 0
+
+    framed = Bytes.new(1 + 4)
+    framed[0] = AgeSh::Constants::TAG_DATA
+    switched = 0
+    writer.send_frame(AgeSh::Constants::TAG_DATA, "trailing".to_slice)
+    writer.send_padded(AgeSh::Constants::TAG_DATA, Bytes.empty)
+    writer.send_exec(AgeSh::Constants::TAG_DATA, Bytes.empty)
+    writer.send_prefaced(framed)
+    writer.send_bulk(framed)
+    writer.send_rekey(AgeSh::Constants::TAG_REKEY_DONE, Bytes.empty) { switched += 1 }
+
+    assert_equal ended, io.size
+    assert_equal 0, switched
+  end
+
+  it "drops every send path once a padded session end has gone out" do
+    client, _server = writer_transports
+    io = IO::Memory.new
+    writer = AgeSh::Client::Writer.new(client, io)
+
+    writer.send_padded(AgeSh::Constants::TAG_SESSION_END, Bytes.empty)
+    ended = io.size
+    assert ended > 0
+
+    framed = Bytes.new(1 + 4)
+    framed[0] = AgeSh::Constants::TAG_DATA
+    switched = 0
+    writer.send_frame(AgeSh::Constants::TAG_DATA, "trailing".to_slice)
+    writer.send_padded(AgeSh::Constants::TAG_DATA, Bytes.empty)
+    writer.send_exec(AgeSh::Constants::TAG_DATA, Bytes.empty)
+    writer.send_prefaced(framed)
+    writer.send_bulk(framed)
+    writer.send_rekey(AgeSh::Constants::TAG_REKEY_DONE, Bytes.empty) { switched += 1 }
+
+    assert_equal ended, io.size
+    assert_equal 0, switched
+  end
+
   it "ends the session with an empty session-end record" do
     client, server = writer_transports
     io = IO::Memory.new
