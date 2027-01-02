@@ -569,6 +569,7 @@ module AgeSh
           Logger.debug("Socket->PTY fiber error: #{ex.message}")
         ensure
           reader.wipe
+          Age::Secure.zeroize(dst)
           done.send(ending || ProxyEnd::Disconnect) rescue nil
         end
       end
