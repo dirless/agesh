@@ -280,7 +280,7 @@ module AgeSh
     # refusing for a risk the server's own threading would have to create.
     def self.check_forking_thread(log : Server::LogThrottle = PDEATHSIG_LOG) : Nil
       return if main_thread?
-      return unless line = log.line("fork", "Forking a session from a thread other than the main one: it will be killed when that thread ends")
+      return unless line = log.line("fork", "Forking a session from a thread other than the main one: it will be killed when that thread ends", forensic: true)
       Logger.error(line)
     end
 
@@ -472,7 +472,7 @@ module AgeSh
         return unless accounts.matches?(user_info.username, user_info.uid, user_info.gid)
 
         ids = groups.groups_for(user_info.username, user_info.gid) || return
-        if line = log.line("fallback", "The group list of #{Sanitize.text(user_info.username)} could not be had from the name service; the session gets the groups of the local group file (#{ids.size})")
+        if line = log.line("fallback", "The group list of #{Sanitize.text(user_info.username)} could not be had from the name service; the session gets the groups of the local group file (#{ids.size})", forensic: true)
           Logger.warn(line)
         end
         new(ids.map { |id| LibC::GidT.new!(id) })
