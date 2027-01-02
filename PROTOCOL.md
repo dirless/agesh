@@ -181,9 +181,10 @@ matches. The server refuses the file, with a logged reason, if:
 
 - the file, `~/.age` or the home directory is writable by another user;
 - the file, `~/.age` or the home directory is not owned by the user or root;
-- `~/.age` is a symbolic link or not a directory — the server walks to the
-  file by directory descriptors, so a link planted at any of the three is
-  refused instead of followed;
+- the home directory or `~/.age` is a symbolic link or not a real directory —
+  the server walks to the file by directory descriptors, opening each of the
+  home, `~/.age` and the file without following a link, so a link planted at any
+  of the three is refused instead of followed;
 - the file is not a regular file (symbolic links included), is over 256 KiB or
   has a line over 4096 bytes.
 

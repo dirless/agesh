@@ -163,7 +163,14 @@ module AgeSh
         # the dirfd of the `.age` open, which an O_PATH descriptor cannot.
         home_fd = LibC.openat(LibC::AT_FDCWD, home.as(LibC::Char*), WALK_HOME_FLAGS)
         if home_fd < 0
-          header.value.home_error = open_error(Errno.value.value)
+          home_errno = Errno.value.value
+          if home_errno == Errno::ENOTDIR.value && LibC.lstat(home.as(LibC::Char*), pointerof(stat)) == 0
+            # O_NOFOLLOW with O_DIRECTORY answers ENOTDIR to a link, so lstat the
+            # name to tell the link — the swap this walk exists to refuse — from a
+            # plain non-directory, and report it as ELOOP the way `.age` is.
+            home_errno = Errno::ELOOP.value if (stat.st_mode & LibC::S_IFMT) == LibC::S_IFLNK
+          end
+          header.value.home_error = open_error(home_errno, keep_enotdir: true)
         elsif LibC.fstat(home_fd, pointerof(stat)) != 0
           header.value.home_error = Errno.value.value
         else
@@ -255,18 +262,19 @@ module AgeSh
     FETCH = ->fetch_work(LibBlocking::Job*)
 
     # The flags of the two directory opens of the walk: O_DIRECTORY makes the
-    # kernel refuse anything that is not a directory, and O_CLOEXEC keeps the
-    # descriptors out of the session child. `.age` adds O_NOFOLLOW: a symlink
-    # there is exactly the swap this walk exists to refuse.
+    # kernel refuse anything that is not a directory, O_NOFOLLOW refuses a link
+    # planted at the component — the swap this walk exists to refuse — and
+    # O_CLOEXEC keeps the descriptors out of the session child.
     {% if flag?(:linux) %}
-      WALK_HOME_FLAGS = LibC::O_RDONLY | LibC::O_DIRECTORY | LibC::O_CLOEXEC
-      WALK_DIR_FLAGS  = WALK_HOME_FLAGS | LibC::O_NOFOLLOW
+      WALK_HOME_FLAGS = LibC::O_RDONLY | LibC::O_DIRECTORY | LibC::O_NOFOLLOW | LibC::O_CLOEXEC
+      WALK_DIR_FLAGS  = WALK_HOME_FLAGS
     {% end %}
 
     # The errno of a failed open in the header's terms: `ABSENT` when the name
     # is simply not there, in the sense `stat_error` makes, else the errno.
-    # `keep_enotdir` keeps ENOTDIR an error for the `.age` open, where it
-    # means the name exists but is not a directory.
+    # `keep_enotdir` keeps ENOTDIR an error for the opens where the name existing
+    # but not a directory is a refusal — the home and `.age` opens — rather than
+    # an absence.
     private def self.open_error(error : Int32, keep_enotdir : Bool = false) : Int32
       absent = error == Errno::ENOENT.value || error == Errno::ENAMETOOLONG.value ||
                (error == Errno::ENOTDIR.value && !keep_enotdir)
@@ -366,10 +374,12 @@ module AgeSh
       capped_contents(path, fetched.content)
     end
 
-    # The outcome of a failed home open: an error, or {nil, nil} when the home
-    # is simply not there.
+    # The outcome of a failed home open: a link, a non-directory, or an error;
+    # {nil, nil} when the home is simply not there.
     private def self.home_step_error(code : Int32, path : String, home_path : String) : {String?, String?}
       return {nil, nil} if code == ABSENT
+      return {nil, "#{home_path} is a symbolic link"} if code == Errno::ELOOP.value
+      return {nil, "#{home_path} is not a directory"} if code == Errno::ENOTDIR.value
       {nil, "cannot read #{path}: cannot examine #{home_path}: #{errno_text(code)}"}
     end
 
