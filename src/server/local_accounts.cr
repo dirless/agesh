@@ -27,39 +27,53 @@ module AgeSh
       # What a file looked like when it was parsed.
       private record Stamp, seconds : Int64, nanoseconds : Int64, size : Int64, inode : UInt64
 
-      # A file parsed into `T`, re-read only when it changed.
+      # A file parsed into `T`, re-read only when it changed. The cache is one
+      # immutable record swapped whole, so a reader never sees half of an
+      # update: lookups can run on `Blocking` helper threads, and a
+      # multi-threaded build must not race the fields of a partial state.
       abstract class Cached(T)
-        @stamp : Stamp? = nil
-        @value : T
-        @usable = false
+        # What the file looked like when it was last parsed. `stamp` is nil
+        # and `usable` false when no file could be read.
+        private record State(T), stamp : Stamp?, value : T, usable : Bool
+
+        @state : State(T)
 
         getter path : String
 
         def initialize(@path : String)
-          @value = empty
+          @state = State(T).new(nil, empty, false)
         end
-
-        # False when the last look found no file that could be used.
-        protected getter? usable
 
         abstract def empty : T
         abstract def parse(text : String) : T
 
         # The parsed file, or the empty value when there is none to be had.
         protected def current : T
+          state = @state
           info = uninitialized LibC::Stat
           if LibC.stat(@path, pointerof(info)) != 0
-            @stamp = nil
-            @usable = false
-            return @value = empty
+            # Keep the already-cleared state so a missing file does not
+            # rebuild an empty value on every lookup.
+            unless state.stamp.nil? && !state.usable
+              state = State(T).new(nil, empty, false)
+              @state = state
+            end
+            return state.value
           end
           stamp = stamp_of(info)
-          return @value if stamp == @stamp
+          return state.value if state.stamp == stamp
 
           text = read
-          @stamp = stamp
-          @usable = !text.nil?
-          @value = text ? parse(text) : empty
+          fresh = State(T).new(stamp, text ? parse(text) : empty, !text.nil?)
+          @state = fresh
+          fresh.value
+        end
+
+        # One consistent look at the cache, for callers that need the value
+        # and whether it is usable together.
+        protected def state : State(T)
+          current
+          @state
         end
 
         # The file's text, or nil when it is not a small regular file. The open
@@ -184,10 +198,10 @@ module AgeSh
         # tells "no such file" from "an account in no group". It can only name
         # fewer groups than a directory service would add.
         def groups_for(name : String, gid : Int) : Array(UInt32)?
-          table = current
-          return unless usable?
+          snapshot = state
+          return unless snapshot.usable
           groups = [gid.to_u32]
-          table[name]?.try &.each { |id| groups << id unless groups.includes?(id) }
+          snapshot.value[name]?.try &.each { |id| groups << id unless groups.includes?(id) }
           groups
         end
       end
