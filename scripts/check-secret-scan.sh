@@ -19,10 +19,16 @@
 set -euo pipefail
 
 gitleaks_arg="${1:-gitleaks}"
-if ! command -v "$gitleaks_arg" >/dev/null 2>&1; then
+if ! gitleaks_path=$(command -v "$gitleaks_arg"); then
   echo "gitleaks binary not found: $gitleaks_arg" >&2
   exit 2
 fi
+# Resolve before the clone and cd below: CI passes `./gitleaks`, a path
+# relative to the repository root, which would not exist inside the clone.
+case "$gitleaks_path" in
+  /*) gitleaks_arg="$gitleaks_path" ;;
+  *) gitleaks_arg="$(cd "$(dirname "$gitleaks_path")" && pwd)/$(basename "$gitleaks_path")" ;;
+esac
 
 repo_root=$(git rev-parse --show-toplevel)
 tmp=$(mktemp -d)
