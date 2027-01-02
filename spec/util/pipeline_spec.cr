@@ -196,7 +196,7 @@ describe AgeSh::Pipeline do
       assert_equal AgeSh::Pipeline::LOCAL_FAILURE, AgeSh::Pipeline.exit_status(0, failure)
     end
 
-    it "leaves a clean copy alone and keeps the remote status" do
+    it "keeps the remote status of a clean copy, stopping the pumps at the end" do
       forwarded = [] of String
       finished = Channel(Nil).new(1)
       cancelled = false
@@ -213,9 +213,28 @@ describe AgeSh::Pipeline do
       failure = AgeSh::Pipeline.run_copy(forward, deliver, cancel)
 
       assert_nil failure
-      refute cancelled, "a clean copy must not cancel its other pump"
+      # The delivery pump's end stops the pumps even when it ended cleanly: a
+      # forward pump parked on local input would otherwise sit on input the peer
+      # will never read. Nothing failed, so the remote status stands.
+      assert cancelled
       assert_equal ["ab", "c"], forwarded
       assert_equal 0, AgeSh::Pipeline.exit_status(0, nil)
+    end
+
+    it "waits for the forward pump, so a failure it records after the delivery pump ended is not lost" do
+      remote_ended = Channel(Nil).new(1)
+
+      forward = -> : Nil do
+        remote_ended.receive
+        raise IO::Error.new("late write failure")
+      end
+      deliver = -> : Nil { remote_ended.send(nil) }
+      cancel = -> : Nil { }
+
+      failure = AgeSh::Pipeline.run_copy(forward, deliver, cancel)
+
+      assert_equal "late write failure", failure.try(&.message)
+      assert_equal AgeSh::Pipeline::LOCAL_FAILURE, AgeSh::Pipeline.exit_status(0, failure)
     end
   end
 

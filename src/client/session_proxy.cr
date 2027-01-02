@@ -18,6 +18,16 @@ module AgeSh
       # is the first failure a pump ran into, if any.
       record Result, status : Int32?, error : Exception?
 
+      # The exit status an interactive session ends with. A recorded proxy
+      # error wins over the shell's status, the convention Pipeline.exit_status
+      # uses for the copy path: input or output that could not be carried was
+      # lost whatever the shell reported, so a shell that reported success must
+      # not turn a broken proxy into a successful one.
+      def self.exit_status(result : Result) : Int32
+        return NO_STATUS if result.error
+        result.status || NO_STATUS
+      end
+
       private enum End
         Input
         Output

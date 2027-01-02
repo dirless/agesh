@@ -320,13 +320,25 @@ module AgeSh
       stdin_io = IO::FileDescriptor.new(0, close_on_finalize: false)
       stdout_io = IO::FileDescriptor.new(1, close_on_finalize: false)
 
+      # The latch the forward pump checks to tell the session's stop from a
+      # real failure; `cancel` sets it before it closes the pumps' IO.
+      pump_stop = PumpStop.new
+
       # stdin -> socket. Only a stdin that ended cleanly is announced as the end
       # of the session; a failed read must not pass for end of file, or the
       # remote command would finish as though it had all of the input.
       forward = -> : Nil do
-        Pipeline.run(stdin_io, prefix: 1) do |chunk|
-          chunk[0] = Constants::TAG_DATA
-          writer.send_bulk(chunk)
+        begin
+          Pipeline.run(stdin_io, prefix: 1) do |chunk|
+            chunk[0] = Constants::TAG_DATA
+            writer.send_bulk(chunk)
+          end
+        rescue ex
+          # The session's end stops this pump by closing its input; the IO::Error
+          # that stop raises is the stop, not a copy failure. Every other failure
+          # is reported: input or output that could not be carried is lost even if
+          # the remote reported 0.
+          raise ex unless pump_stop.stopped? && ex.is_a?(IO::Error)
         end
         writer.send_session_end
       end
@@ -340,9 +352,15 @@ module AgeSh
         end
       end
 
-      # Closing the socket is what stops the pump that is parked on it.
+      # Stopping the pumps is what frees one that is parked on its IO: the
+      # socket for the delivery pump, and the local input for the forward pump,
+      # which would otherwise sit on input the peer will never read once the
+      # remote's stream has ended. Closing an fd no pump is on is harmless: the
+      # process exits as soon as the proxy returns.
       cancel = -> : Nil do
+        pump_stop.stop
         socket.close rescue nil
+        stdin_io.close rescue nil
       end
 
       failure = Pipeline.run_copy(forward, deliver, cancel)
@@ -357,6 +375,25 @@ module AgeSh
       end
       Logger.debug("Tunnel proxy ended")
       Pipeline.exit_status(reader.exit_code, failure)
+    end
+
+    # The tunnel's end-of-session latch, checked by the forward pump. `cancel`
+    # sets it before it closes the pumps' IO, so a pump stopped that way —
+    # which fails on its closed input with an IO::Error — is recognised as
+    # stopped rather than reported as a copy failure. Guarded because the
+    # setter and the checker run on different fibers, which under `--threads`
+    # can run on different threads.
+    private class PumpStop
+      @mutex = Mutex.new
+      @stopped = false
+
+      def stop : Nil
+        @mutex.synchronize { @stopped = true }
+      end
+
+      def stopped? : Bool
+        @mutex.synchronize { @stopped }
+      end
     end
 
     # Reads the server's records in tunnel mode, handing out one data payload at
