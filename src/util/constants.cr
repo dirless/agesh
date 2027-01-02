@@ -149,7 +149,7 @@ module AgeSh
       address = text.split('%', 2).first
       return false unless address.includes?("::") || address.count(':') == 7
       address.each_char.all? do |char|
-        char.ascii_number? || ('a' <= char <= 'f') || char == ':' || char == '.'
+        char.ascii_number? || ('a' <= char <= 'f') || ('A' <= char <= 'F') || char == ':' || char == '.'
       end
     end
   end

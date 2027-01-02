@@ -65,6 +65,14 @@ describe AgeSh::Client::ArgParser do
       assert_equal 2202, port
     end
 
+    it "recognises a bare IPv6 literal with uppercase hex digits" do
+      username, host, port = AgeSh::Client::ArgParser.parse_host_arg("2001:DB8::1", "bob", 2202)
+
+      assert_equal "bob", username
+      assert_equal "2001:DB8::1", host
+      assert_equal 2202, port
+    end
+
     it "raises a usage error for a suffix that is not a usable port" do
       # A bad port must never silently fall back to the default: the user asked
       # for a specific one.
