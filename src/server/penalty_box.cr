@@ -105,7 +105,7 @@ module AgeSh
             return unless room_for_offence?(now)
           end
 
-          duration = escalated(base, offenses)
+          duration = escalating ? escalated(base, offenses) : base
           @entries[source] = Entry.new(escalating ? offenses + 1 : offenses, now + duration)
           expiry = now + duration + @forget
           due = @sweep_due

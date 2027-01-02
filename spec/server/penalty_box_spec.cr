@@ -71,6 +71,16 @@ describe AgeSh::Server::PenaltyBox do
     box.penalize("a", 5.seconds).must_equal 20.seconds
   end
 
+  it "does not double a non-escalating penalty from a remembered streak" do
+    clock = FakeClock.new
+    box = AgeSh::Server::PenaltyBox.new(20.seconds, 10.minutes, 10, clock.proc)
+    box.penalize("a", 5.seconds).must_equal 5.seconds
+    box.penalize("a", 5.seconds).must_equal 10.seconds
+    # Two offenses are remembered; an eviction victim's penalty is the base
+    # wait, not base doubled per remembered offense.
+    box.penalize("a", 5.seconds, escalating: false).must_equal 5.seconds
+  end
+
   it "forgets a quiet source" do
     clock = FakeClock.new
     box = AgeSh::Server::PenaltyBox.new(1.minute, 30.seconds, 10, clock.proc)
