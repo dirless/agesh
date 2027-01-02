@@ -13,9 +13,18 @@ module AgeSh
       # knows to put the terminal back into raw once the process continues.
       @@suspended : Bool = false
 
-      # The signal traps run on fibers of their own and, under `--threads`,
-      # concurrently with the ensure of `raw`. The state they and `raw` share
-      # is only ever touched under this lock, so a SIGCONT landing in the
+      # True from the moment `raw` saves the terminal state until its ensure
+      # has restored the tty and ended the session. The trap fibers check it
+      # under STATE_LOCK, so a trap dispatched while the session was live but
+      # running after it ended can neither stop the process nor flip the tty
+      # back to raw.
+      @@session_active : Bool = false
+
+      # The signal traps run on fibers of their own and, on a genuinely
+      # multithreaded runtime (`-Dpreview_mt`; `--threads` only parallelizes
+      # compilation), concurrently with the ensure of `raw`. The state they
+      # and `raw` share is only ever touched under this lock, and every trap
+      # checks the session-active flag there, so a SIGCONT landing in the
       # window between the session ending and the traps being reset finds the
       # state already cleared and leaves the terminal cooked instead of
       # switching it back to raw.
@@ -59,6 +68,7 @@ module AgeSh
           @@saved_termios = original
           @@saved_fd = fd
           @@termios_saved = true
+          @@session_active = true
         end
 
         # Traps before the switch: a fatal signal landing in between would
@@ -81,10 +91,13 @@ module AgeSh
         begin
           yield
         ensure
-          # The suspend flag is cleared under the same lock as the restore, so
-          # a SIGCONT trap fiber that lands in this window finds the state
-          # already cleared and cannot switch the terminal back to raw.
+          # The session ends, the suspend flag clears and the terminal is
+          # restored under one lock, so a trap fiber that lands in this window
+          # — or one dispatched earlier whose fiber only runs now — finds the
+          # state already cleared and cannot stop the process or switch the
+          # terminal back to raw.
           STATE_LOCK.synchronize do
+            @@session_active = false
             @@suspended = false
             restore_locked
           end
@@ -133,17 +146,25 @@ module AgeSh
       # process, and the SIGCONT trap below re-enters raw on `fg`. The SIGTSTP
       # trap is left armed, so a second suspend behaves the same way.
       private def self.suspend : Nil
-        restore
-        mark_suspended
-        LibC.kill(LibC.getpid, LibC::SIGSTOP)
+        stop = STATE_LOCK.synchronize { suspend_locked }
+        # A stale trap finds the session over and does not stop the process:
+        # nothing would continue it again.
+        LibC.kill(LibC.getpid, LibC::SIGSTOP) if stop
         # Reached only once the process has been continued. The SIGCONT trap
         # re-enters raw and clears @@suspended, so there is nothing to redo.
         nil
       end
 
-      # The state change the SIGTSTP trap makes before it stops the process.
-      private def self.mark_suspended : Nil
-        STATE_LOCK.synchronize { @@suspended = true }
+      # The state change the SIGTSTP trap makes before it stops the process:
+      # the tty handed back and the session marked suspended under one lock,
+      # so the ensure of `raw` cannot come between the two. Returns whether
+      # the session was still live, and so whether the trap goes on to stop
+      # the process; a no-op once it is over. For callers holding STATE_LOCK.
+      private def self.suspend_locked : Bool
+        return false unless @@session_active
+        restore_locked
+        @@suspended = true
+        true
       end
 
       # SIGCONT after a suspend: the terminal was cooked for the shell while
@@ -153,11 +174,11 @@ module AgeSh
       end
 
       # The body of the SIGCONT trap, for the trap fiber and the spec hook to
-      # run under STATE_LOCK. A no-op unless the suspend flag is still set:
-      # once the session has ended, the ensure of `raw` clears it, so a SIGCONT
-      # that lands late leaves the terminal cooked.
+      # run under STATE_LOCK. A no-op unless the session is live and the
+      # suspend flag still set: the ensure of `raw` clears both under the same
+      # lock, so a SIGCONT that lands late leaves the terminal cooked.
       private def self.continue_raw_locked : Nil
-        return unless @@suspended
+        return unless @@session_active && @@suspended
         @@suspended = false
         raw = raw_flags(@@saved_termios)
         if LibC.tcsetattr(@@saved_fd, LibC::TCSANOW, pointerof(raw)) == 0
@@ -196,13 +217,13 @@ module AgeSh
         steps
       end
 
-      # Runs the block with the SIGTSTP trap's state change applied inside raw
-      # mode — the tty handed back and the suspend flag set — without stopping
-      # the process. Used by the spec to check a session that ended while
-      # suspended. Like `record_steps`, spec-only.
-      def self.simulate_suspend : Nil
-        restore
-        mark_suspended
+      # Runs the SIGTSTP trap's state change as its fiber would — the tty
+      # handed back and the suspend flag set under one lock — without stopping
+      # the process, and returns whether the session was live, so a spec can
+      # check the stop decision without actually stopping the spec process.
+      # Like `record_steps`, spec-only.
+      def self.simulate_suspend : Bool
+        STATE_LOCK.synchronize { suspend_locked }
       end
 
       # Runs the SIGCONT trap as it would run from its own fiber: under

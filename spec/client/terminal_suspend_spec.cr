@@ -124,7 +124,8 @@ describe "AgeSh::Client::Terminal a late SIGCONT after the session ended" do
       AgeSh::Client::Terminal.raw(fd: slave_fd) do
         # The SIGTSTP trap handed the tty back and marked the session
         # suspended; `fg` delivers SIGCONT, which puts raw back.
-        AgeSh::Client::Terminal.simulate_suspend
+        assert AgeSh::Client::Terminal.simulate_suspend,
+          "the suspend trap did not report a live session"
         refute raw_active?(slave_fd), "the suspend trap left the terminal raw"
 
         AgeSh::Client::Terminal.late_sigcont
@@ -150,6 +151,85 @@ describe "AgeSh::Client::Terminal a late SIGCONT after the session ended" do
       assert ran_in_window, "the hook never ran in the ensure window"
       refute raw_active?(slave_fd),
         "the late SIGCONT flipped the terminal back to raw after the session ended"
+    end
+  end
+end
+
+# The SIGTSTP trap's restore-plus-mark happens under one STATE_LOCK section,
+# and every trap fiber checks the session-active flag there. The two
+# orderings that could stop a finished process or leave the tty raw — a trap
+# dispatched before the session ended whose fiber only runs after it, and a
+# fresh SIGTSTP arriving between the ensure's clear and the trap reset — are
+# driven here deterministically, in the ensure window where either can still
+# run, well before any multithreaded runtime could make the interleaving real.
+describe "AgeSh::Client::Terminal a SIGTSTP trap around the session end" do
+  private def with_pty_fd(&)
+    master_fd, slave_path = AgeSh::PTY.allocate
+    slave = File.open(slave_path, "r+")
+    begin
+      yield slave.fd
+    ensure
+      slave.close rescue nil
+      IO::FileDescriptor.new(master_fd).close rescue nil
+    end
+  end
+
+  private def raw_active?(fd : Int32) : Bool
+    termios = LibC::Termios.new
+    assert_equal 0, LibC.tcgetattr(fd, pointerof(termios))
+    !termios.c_lflag.bits_set?(LibC::ICANON)
+  end
+
+  it "makes a trap dispatched before the end but running after it a no-op" do
+    with_pty_fd do |slave_fd|
+      stale_stopped = false
+      ran_in_window = false
+      hook = -> {
+        # The SIGTSTP trap was dispatched while the session was live, but its
+        # fiber only runs now — after the ensure cleared the state and
+        # restored the tty, before the traps are reset.
+        stale_stopped = AgeSh::Client::Terminal.simulate_suspend
+        # The SIGCONT `fg` would deliver, against an armed or already
+        # dispatched handler, which is where the raw re-entry used to land.
+        AgeSh::Client::Terminal.late_sigcont
+        ran_in_window = true
+        nil
+      }
+      AgeSh::Client::Terminal.hook_ensure(hook) do
+        AgeSh::Client::Terminal.raw(fd: slave_fd) { }
+      end
+
+      assert ran_in_window, "the hook never ran in the ensure window"
+      refute stale_stopped,
+        "a stale SIGTSTP trap asked to stop a process whose session had ended"
+      refute raw_active?(slave_fd),
+        "the stale SIGTSTP trap and the SIGCONT left the terminal raw"
+    end
+  end
+
+  it "ignores a fresh SIGTSTP after the ensure's clear but before the reset" do
+    with_pty_fd do |slave_fd|
+      fresh_stopped = false
+      ran_in_window = false
+      hook = -> {
+        # A second SIGTSTP lands in the window between the ensure's clear and
+        # the trap reset: the handler is still armed, the session is over.
+        fresh_stopped = AgeSh::Client::Terminal.simulate_suspend
+        ran_in_window = true
+        nil
+      }
+      AgeSh::Client::Terminal.hook_ensure(hook) do
+        AgeSh::Client::Terminal.raw(fd: slave_fd) { }
+      end
+
+      assert ran_in_window, "the hook never ran in the ensure window"
+      refute fresh_stopped,
+        "a fresh SIGTSTP asked to stop the process after the session ended"
+
+      # The SIGCONT the shell would deliver on `fg`, handler still armed.
+      AgeSh::Client::Terminal.late_sigcont
+      refute raw_active?(slave_fd),
+        "the SIGCONT after the fresh SIGTSTP flipped the terminal back to raw"
     end
   end
 end
