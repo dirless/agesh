@@ -93,7 +93,7 @@ module AgeSh
       # 3. Direct mode: anything else, and it wraps rsync locally
       begin
         if invocation = tunnel_invocation(head, remote)
-          run_tunnel(invocation.flags, invocation.command)
+          run_tunnel(invocation.flags, invocation.command, invocation.auto)
         else
           run_direct(head)
         end
@@ -105,7 +105,10 @@ module AgeSh
     end
 
     # A command line that runs `command` on the far end of the tunnel.
-    record TunnelInvocation, flags : Array(String), command : Array(String)
+    # `auto` is true when rsync chose the tunnel itself through --rsh, so the
+    # far end's stderr carries peer-influenced diagnostics and gets sanitized;
+    # an explicit `age-cp host -- command` stays a raw pass-through.
+    record TunnelInvocation, flags : Array(String), command : Array(String), auto : Bool
 
     # Splits the command line at the first bare `--`: the part before it holds
     # age-cp's own arguments and the part after it is the remote command. The
@@ -119,11 +122,11 @@ module AgeSh
     # Decides tunnel vs direct mode without touching the process state, so the
     # decision can be tested on its own. Returns nil for a direct copy.
     def self.tunnel_invocation(head : Array(String), remote : Array(String)?) : TunnelInvocation?
-      return TunnelInvocation.new(head, remote) if remote
+      return TunnelInvocation.new(head, remote, false) if remote
 
       flags, host, command = parse_rsh_args(head)
       return unless rsync_invocation?(host, command)
-      TunnelInvocation.new(flags + [host], command)
+      TunnelInvocation.new(flags + [host], command, true)
     end
 
     # rsync runs its --rsh as `<rsh> <host> <remote-command>...`, and the remote
@@ -139,7 +142,11 @@ module AgeSh
     # Tunnel mode: connect, auth, exec remote command, proxy stdin/stdout.
     # This is the --rsh replacement mode used by rsync. `command` is the remote
     # argv and is sent as a list, so an argument may hold spaces or quotes.
-    private def self.run_tunnel(flags : Array(String), command : Array(String)) : Nil
+    # `auto` marks the tunnel rsync chose through --rsh: its far end's stderr
+    # quotes peer-influenced names, so it goes through `Sanitize` before the
+    # terminal. The explicit `age-cp host -- command` form keeps a raw
+    # pass-through, the way a shell session carries its output.
+    private def self.run_tunnel(flags : Array(String), command : Array(String), auto : Bool = false) : Nil
       if command.empty?
         STDERR.puts "Error: no command given"
         STDERR.puts "Usage: age-cp [options] host -- command [args...]"
@@ -154,7 +161,7 @@ module AgeSh
         socket, transport = open_tunnel(host, port, username, ident, strict, command)
 
         # Phase 4: Proxy stdin/stdout (no terminal raw mode)
-        exit_code = tunnel_proxy(transport, socket)
+        exit_code = tunnel_proxy(transport, socket, auto)
 
         LibC.exit(exit_code)
       rescue ex : IO::TimeoutError
@@ -287,6 +294,7 @@ module AgeSh
     private def self.tunnel_proxy(
       transport : Transport::Session,
       socket : TCPSocket,
+      auto : Bool = false,
       rekey_policy : Rekey::Policy = Rekey::Policy.new,
     ) : Int32
       writer = Client::Writer.new(transport, socket)
@@ -305,7 +313,7 @@ module AgeSh
       end, rekey_policy)
       stop_rekey = Channel(Nil).new
       rekey.start(stop_rekey)
-      reader = TunnelReader.new(transport, socket, rekey, stderr: error_io)
+      reader = TunnelReader.new(transport, socket, rekey, stderr: error_io, escape_stderr: auto)
 
       # close_on_finalize: false - these wrap the process's own stdio; a
       # finalizer closing them would hand fd 0/1 back to the OS.
@@ -374,11 +382,12 @@ module AgeSh
 
       getter exit_code : Int32
 
-      # `stderr` is where a TAG_STDERR record is printed. `escape_stderr` marks
-      # a direct copy, where the record carries the far end's copy diagnostics —
-      # peer text, so `CopyCLI.sanitize_stderr` goes between the wire and the
-      # terminal. Tunnel mode leaves the remote command's stderr as it is, the
-      # way a shell session carries its output.
+      # `stderr` is where a TAG_STDERR record is printed. `escape_stderr`
+      # marks a copy whose far end's stderr carries peer text — a direct copy,
+      # or an --rsh tunnel where the remote `rsync --server` quotes remote file
+      # names in its diagnostics — so `CopyCLI.sanitize_stderr` goes between the
+      # wire and the terminal. The explicit `age-cp host -- command` form leaves
+      # the remote command's stderr as it is.
       def initialize(transport : Transport::Session, io : IO, rekey : Rekey::Handler? = nil,
                      *, stderr : IO = STDERR, escape_stderr : Bool = false)
         @reader = RecordReader.new(transport, io, rekey)

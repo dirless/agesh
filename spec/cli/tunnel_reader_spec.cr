@@ -168,7 +168,7 @@ describe AgeSh::CopyCLI::TunnelReader do
     assert_includes text, "?"
   end
 
-  it "proxies the remote command's stderr as it is in tunnel mode" do
+  it "proxies the remote command's stderr as it is in an explicit tunnel" do
     client, server = tunnel_transport_pair
     io = IO::Memory.new
     AgeSh::Framer.write_frame(io, server.send_frame(AgeSh::Constants::TAG_STDERR, "\e[2Jdone".to_slice))
@@ -181,5 +181,21 @@ describe AgeSh::CopyCLI::TunnelReader do
     assert_nil reader.next_payload(tunnel_reader_dst)
 
     assert_equal "\e[2Jdone", sink.to_s
+  end
+end
+
+describe "tunnel mode detection" do
+  it "marks the rsync --rsh invocation as auto-detected" do
+    head, remote = AgeSh::CopyCLI.split_remote_command(["-l", "bob", "host", "rsync", "--server", "."])
+    invocation = AgeSh::CopyCLI.tunnel_invocation(head, remote)
+
+    assert invocation.try(&.auto)
+  end
+
+  it "keeps an explicit -- tunnel out of the escaping path" do
+    head, remote = AgeSh::CopyCLI.split_remote_command(["-l", "bob", "host", "--", "uptime"])
+    invocation = AgeSh::CopyCLI.tunnel_invocation(head, remote)
+
+    refute invocation.try(&.auto)
   end
 end
