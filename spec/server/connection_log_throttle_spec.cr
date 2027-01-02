@@ -1,4 +1,5 @@
 require "socket"
+require "system/user"
 require "../support/minitest_helper"
 
 # Per-connection and per-auth-attempt log lines are rate-limited like the
@@ -152,6 +153,204 @@ describe "per-connection log throttling" do
         assert attempts.any?(&.includes?("Auth attempt from 127.0.0.3:"))
         assert_equal 1, log.to_s.lines.count(&.includes?("Connection error from"))
       end
+    end
+  end
+end
+
+# The account the spec authenticates as: the real one the process runs as, so
+# the session's ids match and the privilege drop is the ordinary one.
+private def throttle_spec_username : String
+  System::User.find_by(id: LibC.getuid.to_s).username
+rescue System::User::NotFoundError
+  ENV["USER"]? || "nobody"
+end
+
+# An authorized_keys file in its own private directory, standing in for
+# ~/.age/authorized_keys without touching a real home directory.
+private def with_spec_authorized_keys(public_key : String, & : String ->) : Nil
+  dir = File.tempname("agesh-throttle-spec")
+  Dir.mkdir_p(dir, 0o700)
+  path = File.join(dir, "authorized_keys")
+  File.write(path, "#{public_key}\n")
+  File.chmod(path, 0o600)
+  begin
+    yield path
+  ensure
+    File.delete(path) rescue nil
+    Dir.delete(dir) rescue nil
+  end
+end
+
+# A server in this process that serves each accepted connection with a
+# `Connection` over `error_log`, which throttles the session and auth attempt
+# lines alike. No session is ever started by these attempts, so the server
+# never forks a child.
+private def with_setup_server(
+  config : AgeSh::Server::Config,
+  error_log : AgeSh::Server::LogThrottle,
+  key_path : String,
+  & : Int32, AgeSh::Server::HostKey::Key ->
+) : Nil
+  host_key = spec_host_key
+  listener = TCPServer.new("127.0.0.1", 0)
+  port = listener.local_address.port
+  resolver = Proc(String, {String, LibC::UidT}?).new { |_name| {key_path, LibC.getuid} }
+  spawn do
+    while socket = listener.accept?
+      spawn do
+        AgeSh::Server::Connection.new(
+          socket, config, host_key, resolver,
+          source: "127.0.0.1", error_log: error_log, attempt_log: error_log,
+        ).run
+      rescue ex
+        AgeSh::Logger.debug("setup spec connection error: #{ex.message}")
+      end
+    end
+  end
+  begin
+    yield port, host_key
+  ensure
+    listener.close rescue nil
+  end
+end
+
+# One authenticated attempt: handshake, authentication, then `payload` as the
+# session setup. The server answers with a ready, accepted or refused, and
+# closes the connection only after its log line is written, so draining to EOF
+# makes the attempt end after the line is in.
+private def setup_attempt(
+  port : Int32,
+  host_key : AgeSh::Server::HostKey::Key,
+  identity : AgeSh::Client::Identity,
+  username : String,
+  payload : Bytes,
+) : Bool
+  socket = TCPSocket.new("127.0.0.1", port)
+  socket.read_timeout = 5.seconds
+  begin
+    result = AgeSh::Handshake.client(socket, host_key.public_bytes)
+    AgeSh::Authentication.client(result.transport, socket, result.transcript, username, identity)
+    AgeSh::Framer.write_frame(socket, result.transport.send_frame(AgeSh::Constants::TAG_DATA, payload))
+    reader = AgeSh::RecordReader.new(result.transport, socket)
+    record = reader.next(Bytes.new(AgeSh::Constants::MAX_RECORD_SIZE))
+    return false unless record
+    _tag, data = record
+    ready, _message = AgeSh::Messages.read_session_ready(data)
+    buf = Bytes.new(64)
+    while socket.read(buf) > 0
+    end
+    ready
+  rescue IO::Error | IO::TimeoutError
+    false
+  ensure
+    socket.close rescue nil
+  end
+end
+
+describe "refused-session log throttling" do
+  it "logs one line per interval when an authenticated key cycles refused sessions" do
+    clock = SpecClock.new
+    error_log = AgeSh::Server::LogThrottle.new(60.seconds, clock: clock.proc)
+    username = throttle_spec_username
+    config = AgeSh::Server::Config.new(
+      nologin_path: "/nonexistent/agesh-throttle-nologin",
+      access: AgeSh::Server::AccessPolicy.new(deny_users: [username]),
+    )
+
+    identity = spec_identity
+    with_spec_authorized_keys(identity.public_key) do |key_path|
+      with_captured_log do |log|
+        with_setup_server(config, error_log, key_path) do |port, host_key|
+          payload = AgeSh::Messages.write_exec_setup(["true"])
+          3.times { refute setup_attempt(port, host_key, identity, username, payload) }
+          wait_for_lines(log, 2)
+
+          lines = log.to_s.lines
+          assert_equal 1, lines.count(&.includes?("Session rejected from"))
+          assert_equal 1, lines.count(&.includes?("Auth attempt from"))
+
+          # The next window logs again, and says how many lines it swallowed.
+          clock.advance(61.seconds)
+          refute setup_attempt(port, host_key, identity, username, payload)
+          wait_for_lines(log, 4)
+
+          rejected = log.to_s.lines.select(&.includes?("Session rejected from"))
+          assert_equal 2, rejected.size
+          assert rejected.last.includes?("2 similar suppressed")
+        end
+      end
+    end
+  end
+
+  it "logs one malformed-setup line per interval for a peer cycling bad setups" do
+    clock = SpecClock.new
+    error_log = AgeSh::Server::LogThrottle.new(60.seconds, clock: clock.proc)
+    username = throttle_spec_username
+    config = AgeSh::Server::Config.new(nologin_path: "/nonexistent/agesh-throttle-nologin")
+
+    identity = spec_identity
+    with_spec_authorized_keys(identity.public_key) do |key_path|
+      with_captured_log do |log|
+        with_setup_server(config, error_log, key_path) do |port, host_key|
+          # One byte of an exec setup type and nothing else: the parse fails.
+          malformed = Bytes[AgeSh::Constants::MSG_EXEC_SETUP]
+          3.times { refute setup_attempt(port, host_key, identity, username, malformed) }
+          wait_for_lines(log, 2)
+
+          lines = log.to_s.lines
+          assert_equal 1, lines.count(&.includes?("Exec rejected: malformed setup"))
+
+          clock.advance(61.seconds)
+          refute setup_attempt(port, host_key, identity, username, malformed)
+          wait_for_lines(log, 4)
+
+          rejected = log.to_s.lines.select(&.includes?("Exec rejected: malformed setup"))
+          assert_equal 2, rejected.size
+          assert rejected.last.includes?("2 similar suppressed")
+        end
+      end
+    end
+  end
+end
+
+describe "pre-authentication deadline log throttling" do
+  it "logs one line per interval for connections closed at their deadline" do
+    clock = SpecClock.new
+    expiry_log = AgeSh::Server::LogThrottle.new(60.seconds, clock: clock.proc)
+    watchdog = AgeSh::Server::PreSessionWatchdog.new(1.millisecond, 1.millisecond, expiry_log)
+
+    listener = TCPServer.new("127.0.0.1", 0)
+    port = listener.local_address.port
+    client = TCPSocket.new("127.0.0.1", port)
+    server_socket = listener.accept
+    begin
+      connection = AgeSh::Server::Connection.new(
+        server_socket, AgeSh::Server::Config.new, spec_host_key)
+      with_captured_log do |log|
+        # Two waiters on one connection: the first close logs one line and
+        # swallows the second.
+        watchdog.watch(connection, server_socket, "first")
+        watchdog.watch(connection, server_socket, "second")
+        sleep 5.milliseconds
+        watchdog.close_expired
+
+        lines = log.to_s.lines.select(&.includes?("Closing connection"))
+        assert_equal 1, lines.size
+
+        # The next window logs again, and says how many lines it swallowed.
+        clock.advance(61.seconds)
+        watchdog.watch(connection, server_socket, "third")
+        sleep 5.milliseconds
+        watchdog.close_expired
+
+        lines = log.to_s.lines.select(&.includes?("Closing connection"))
+        assert_equal 2, lines.size
+        assert lines.last.includes?("1 similar suppressed")
+      end
+    ensure
+      server_socket.close rescue nil
+      client.close rescue nil
+      listener.close rescue nil
     end
   end
 end

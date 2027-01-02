@@ -56,7 +56,7 @@ module AgeSh
         # churning failed handshakes costs a bounded number of lines per
         # interval instead of one per connection.
         @connection_log = LogThrottle.new(@config.log_interval, clock: @clock)
-        @watchdog = PreSessionWatchdog.new(@config.preauth_deadline)
+        @watchdog = PreSessionWatchdog.new(@config.preauth_deadline, expiry_log: @connection_log)
       end
 
       # Serves until the listening socket is closed. No single failure ends it.
@@ -70,7 +70,7 @@ module AgeSh
           rescue ex
             break if @server.closed?
             @accept_failures += 1
-            Logger.error("Accept failed: #{ex.message}")
+            log_connection_line("accept-failed", "Accept failed: #{ex.message}", :error)
             sleep backoff
             backoff = {backoff * 2, MAX_BACKOFF}.min
             next
