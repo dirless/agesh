@@ -179,16 +179,21 @@ to 0600 through that descriptor after a warning on stderr.
 One public key per line; `#` comments are allowed and either bech32 case
 matches. The server refuses the file, with a logged reason, if:
 
-- the file, `~/.age` or the home directory is writable by another user;
-- the file, `~/.age` or the home directory is not owned by the user or root;
-- the home directory, `~/.age` or the file is a symbolic link, or the home
-  directory or `~/.age` is not a directory — on Linux the server walks to the
-  file by directory descriptors, opening each of the home, `~/.age` and the
-  file without following a link, so a link planted at any of the three is
-  refused instead of followed; elsewhere the path-based fallback refuses a link
-  at the file with `O_NOFOLLOW` and checks the home and `.age` with `lstat`,
-  which leaves a race between the check and the open that the descriptor walk
-  closes;
+- the file, `~/.age`, the home directory or any directory above the home is
+  writable by another user (a sticky world-writable directory, like `/tmp`, is
+  allowed, as it stops anyone replacing an entry already there);
+- the file, `~/.age`, the home directory or any directory above the home is
+  not owned by the user or root;
+- the home directory, `~/.age` or the file is a symbolic link, or any of the
+  home's directories is not a directory — on Linux the server walks to the
+  file by directory descriptors, opening the root and every component of the
+  home, then `~/.age` and the file, each without following a link and against
+  the descriptor of the one above, so a link planted at any component is
+  refused instead of followed, whatever it points at; a home named by more
+  than 64 directories is refused, which bounds the walk; elsewhere the
+  path-based fallback lstat's every component of the home and refuses a link
+  at any of them and at the file with `O_NOFOLLOW`, which leaves a race
+  between the check and the open that the descriptor walk closes;
 - the file is not a regular file (symbolic links included), is over 256 KiB or
   has a line over 4096 bytes;
 - the key path is not absolute — a home of `.` or a bare name would resolve the

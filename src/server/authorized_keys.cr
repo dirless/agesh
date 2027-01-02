@@ -25,6 +25,17 @@ module AgeSh
     MAX_FILE_BYTES = 256 * 1024
     MAX_LINE_BYTES = 4096
 
+    # The walk opens every component of the home path, starting at the root,
+    # so its work — and the header that carries its findings — stays bounded:
+    # a home named by more components than this is refused, which no real
+    # home comes near.
+    MAX_WALK_DEPTH = 64
+
+    # The scratch buffer a component name is copied to before it is opened or
+    # lstat'ed: component names are not NUL-terminated in the input. PATH_MAX
+    # is 4096 on Linux, so a valid path always fits.
+    COMPONENT_SCRATCH = 4096
+
     # A peer with a throwaway key can make the server open and refuse a path as
     # often as it likes, so each path's refusal is logged once a minute.
     REFUSAL_LOG = Server::LogThrottle.new(60.seconds)
@@ -76,11 +87,11 @@ module AgeSh
 
     # Why the file at `path` is refused: it is a link or not a regular file, it
     # is over a size cap, or it fails the sshd StrictModes check, under which the
-    # key file, the .age directory holding it and the home directory it hangs
-    # from must not be writable by group or other, and must belong to the
-    # account the session is for or to root, as sshd accepts a key file root
-    # provisioned. Without that a local user who can write anywhere in a home
-    # directory can plant a key there and log in as its owner.
+    # key file, the .age directory holding it, the home directory it hangs from
+    # and every directory above the home must not be writable by group or other,
+    # and must belong to the account the session is for or to root, as sshd
+    # accepts a key file root provisioned. Without that a local user who can
+    # write anywhere in the path can plant a key there and log in as its owner.
     #
     # nil means the file is acceptable; anything else is the reason it is not.
     # A path that does not exist is not "insecure", it just authorizes nobody.
@@ -111,15 +122,27 @@ module AgeSh
       end
     end
 
-    # What the helper found: the opened file's stat and contents, and the stat
-    # of its directory and of that directory's parent (nil when absent). The
-    # errors are errno values, 0 for none, `ABSENT` for a step not there.
+    # What the helper found: the opened file's stat and contents, the stat of
+    # its directory, and the walk of the home path. The errors are errno
+    # values, 0 for none, `ABSENT` for a step not there.
     private record Fetched, open_errno : Int32, fstat_errno : Int32, file : Meta,
-      dir : Meta?, home : Meta?, dir_error : Int32, home_error : Int32, read_errno : Int32, content : Bytes
+      dir : Meta?, dir_error : Int32, walk : Walk, read_errno : Int32, content : Bytes
+
+    # The walk of the home path: the errno of the component that stopped it
+    # (0 for none), that component's one-based index in the home path (0 for
+    # none), and the mode and owner of every component it opened, in walk
+    # order.
+    private record Walk, error_index : Int32, error : Int32, components : Array(Meta)
 
     # What the helper thread leaves in its output, followed by the file bytes.
     # Every number is one it read from stat or errno.
     lib LibFetch
+      # The mode and owner of one component of the home the walk opened.
+      struct Step
+        mode : UInt32
+        uid : UInt32
+      end
+
       struct Header
         open_errno : Int32
         fstat_errno : Int32
@@ -128,22 +151,28 @@ module AgeSh
         dir_error : Int32
         dir_mode : UInt32
         dir_uid : UInt32
-        home_error : Int32
-        home_mode : UInt32
-        home_uid : UInt32
         read_errno : Int32
         content_len : Int32
+        # The walk of the home path: `walk_depth` components were opened,
+        # `walk_error` is the errno of the component that stopped it (0 for
+        # none) and `walk_error_index` its one-based index in the home path
+        # (0 for none). `walk` holds the mode and owner of every opened
+        # component, in walk order.
+        walk_depth : Int32
+        walk_error_index : Int32
+        walk_error : Int32
+        walk : Step[MAX_WALK_DEPTH]
       end
     end
 
-    # What the helper's work is: the descriptor walk opens the home directory,
-    # then `.age` and the key file inside it, each relative to the descriptor
-    # of the directory before, so a link planted at any of the last three
-    # components is refused instead of followed, and the checks below bind to
-    # the very inodes the walk opened. Only the home is named by path. Raw
-    # libc calls only. in: the three paths, NUL-terminated one after the
-    # other. The permission rules are not applied here, so that they stay
-    # ordinary Crystal in one place.
+    # What the helper's work is: the descriptor walk opens every component of
+    # the home path, starting at the root, then `.age` and the key file inside
+    # it, each relative to the descriptor of the directory before, so a link
+    # planted at any component is refused instead of followed, and the checks
+    # below bind to the very inodes the walk opened. Raw libc calls only. in:
+    # the three paths, NUL-terminated one after the other. The permission
+    # rules are not applied here, so that they stay ordinary Crystal in one
+    # place.
     def self.fetch_work(job : LibBlocking::Job*) : Nil
       path = job.value.in_ptr
       dir = path + (LibC.strlen(path.as(LibC::Char*)) &+ 1)
@@ -157,27 +186,107 @@ module AgeSh
       header = answer.as(LibFetch::Header*)
       Intrinsics.memset(answer.as(Void*), 0_u8, UInt64.new(sizeof(LibFetch::Header)), false)
       stat = uninitialized LibC::Stat
+      # A component name is not NUL-terminated in the input, so each one is
+      # copied to this buffer before it is opened or lstat'ed.
+      scratch = LibC.malloc(LibC::SizeT.new(COMPONENT_SCRATCH)).as(UInt8*)
+      if scratch.null?
+        Server::Blocking.set_output(job, answer, sizeof(LibFetch::Header))
+        job.value.status = Errno::ENOMEM.value
+        return
+      end
 
       {% if flag?(:linux) %}
-        # O_PATH would not do for the home: its descriptor has to serve as
-        # the dirfd of the `.age` open, which an O_PATH descriptor cannot.
-        home_fd = LibC.openat(LibC::AT_FDCWD, home.as(LibC::Char*), WALK_HOME_FLAGS)
-        if home_fd < 0
-          home_errno = Errno.value.value
-          if home_errno == Errno::ENOTDIR.value && LibC.lstat(home.as(LibC::Char*), pointerof(stat)) == 0
-            # O_NOFOLLOW with O_DIRECTORY answers ENOTDIR to a link, so lstat the
-            # name to tell the link — the swap this walk exists to refuse — from a
-            # plain non-directory, and report it as ELOOP the way `.age` is.
-            home_errno = Errno::ELOOP.value if (stat.st_mode & LibC::S_IFMT) == LibC::S_IFLNK
-          end
-          header.value.home_error = open_error(home_errno, keep_enotdir: true)
-        elsif LibC.fstat(home_fd, pointerof(stat)) != 0
-          header.value.home_error = Errno.value.value
-        else
-          header.value.home_mode = stat.st_mode.to_u32!
-          header.value.home_uid = stat.st_uid.to_u32!
+        # O_PATH would not do for any component: each descriptor has to serve
+        # as the dirfd of the open of the component below it, which an O_PATH
+        # descriptor cannot. The walk starts at the root: its descriptor is
+        # the dirfd of the first component of the home, so the walk never
+        # resolves anything against the working directory.
+        scratch[0] = '/'.ord.to_u8
+        scratch[1] = 0_u8
+        prev_fd = LibC.openat(LibC::AT_FDCWD, scratch.as(LibC::Char*), WALK_DIR_FLAGS)
+        root_errno = 0
+        if prev_fd < 0
+          root_errno = Errno.value.value
+        end
 
-          dir_fd = LibC.openat(home_fd, last_component(dir).as(LibC::Char*), WALK_DIR_FLAGS)
+        index = 0
+        error = 0
+        error_index = 0
+        ptr = home
+        while root_errno == 0
+          while ptr.value == '/'.ord.to_u8
+            ptr += 1
+          end
+          break if ptr.value == 0_u8
+          start = ptr
+          while (ptr.value != 0_u8) && (ptr.value != '/'.ord.to_u8)
+            ptr += 1
+          end
+          length = (ptr - start).to_i32!
+          index &+= 1
+          if index > MAX_WALK_DEPTH
+            error = Errno::ERANGE.value
+            error_index = index
+            break
+          elsif length > COMPONENT_SCRATCH - 1
+            error = Errno::ENAMETOOLONG.value
+            error_index = index
+            break
+          end
+          Intrinsics.memcpy(scratch.as(Void*), start.as(Void*), UInt64.new(length), false)
+          scratch[length] = 0_u8
+          fd = LibC.openat(prev_fd, scratch.as(LibC::Char*), WALK_DIR_FLAGS)
+          if fd < 0
+            open_errno = Errno.value.value
+            if open_errno == Errno::ENOTDIR.value
+              # O_NOFOLLOW with O_DIRECTORY answers ENOTDIR to a link too, so
+              # lstat the component's absolute path prefix — the working
+              # directory plays no part in it — to tell the link, the swap
+              # this walk exists to refuse, from a plain non-directory, and
+              # report it as ELOOP the way `.age` is. A prefix longer than
+              # the buffer cannot be told apart and stays ENOTDIR.
+              prefix = ((start - home).to_i32!) &+ length
+              if prefix <= COMPONENT_SCRATCH - 1
+                Intrinsics.memcpy(scratch.as(Void*), home.as(Void*), UInt64.new(prefix), false)
+                scratch[prefix] = 0_u8
+                if LibC.lstat(scratch.as(LibC::Char*), pointerof(stat)) == 0 &&
+                   (stat.st_mode & LibC::S_IFMT) == LibC::S_IFLNK
+                  open_errno = Errno::ELOOP.value
+                end
+              end
+            end
+            error = open_error(open_errno, keep_enotdir: true)
+            error_index = index
+            break
+          end
+          fstat_failed = LibC.fstat(fd, pointerof(stat)) != 0
+          fstat_errno = Errno.value.value
+          if fstat_failed
+            LibC.close(fd)
+            error = fstat_errno
+            error_index = index
+            break
+          end
+          step = header.value.walk[index - 1]
+          step.mode = stat.st_mode.to_u32!
+          step.uid = stat.st_uid.to_u32!
+          header.value.walk[index - 1] = step
+          LibC.close(prev_fd) if prev_fd >= 0
+          prev_fd = fd
+        end
+
+        if root_errno != 0
+          header.value.walk_error = open_error(root_errno, keep_enotdir: true)
+        elsif error != 0
+          header.value.walk_depth = index > 0 ? index - 1 : 0
+          header.value.walk_error = error
+          header.value.walk_error_index = error_index
+        else
+          header.value.walk_depth = index
+        end
+
+        if error == 0 && root_errno == 0
+          dir_fd = LibC.openat(prev_fd, last_component(dir).as(LibC::Char*), WALK_DIR_FLAGS)
           if dir_fd < 0
             # ENOTDIR stays an error here: the name exists but is not a
             # directory, which is a refusal rather than an absence.
@@ -217,59 +326,117 @@ module AgeSh
           end
           LibC.close(dir_fd) if dir_fd >= 0
         end
-        LibC.close(home_fd) if home_fd >= 0
+        LibC.close(prev_fd) if prev_fd >= 0
       {% else %}
-        # Without openat the lookups have to be by path. The final open
-        # carries O_NOFOLLOW, so a link planted at the key file is refused,
-        # but an intermediate component is invisible to it: lstat the home and
-        # `.age` components and refuse a link with the ELOOP the descriptor
-        # walk's O_NOFOLLOW returns there. Swapping a component between this
-        # lstat and the open is a race this fallback cannot close; the
-        # descriptor walk, which binds every check to an opened inode, is
-        # the Linux-only answer (see PROTOCOL.md).
-        link_stat = uninitialized LibC::Stat
-        fd = -1
-        if LibC.lstat(home.as(LibC::Char*), pointerof(link_stat)) == 0 &&
-           (link_stat.st_mode.to_u32! & 0o170000) == 0o120000
-          header.value.home_error = Errno::ELOOP.value
-        elsif LibC.lstat(dir.as(LibC::Char*), pointerof(link_stat)) == 0 &&
-              (link_stat.st_mode.to_u32! & 0o170000) == 0o120000
-          header.value.dir_error = Errno::ELOOP.value
-        else
-          fd = LibC.open(path.as(LibC::Char*), job.value.arg.to_i32!)
-          if fd < 0
-            header.value.open_errno = open_error(Errno.value.value)
-          elsif LibC.fstat(fd, pointerof(stat)) != 0
-            header.value.fstat_errno = Errno.value.value
+        # Without openat the components have to be examined by path. Every
+        # component prefix of the home is lstat'ed: a link at any of them is
+        # refused with the ELOOP the descriptor walk's O_NOFOLLOW returns
+        # there, and the mode and owner of every component that is there and
+        # not a link is recorded for the permission checks below. The final
+        # open carries O_NOFOLLOW, so a link planted at the key file is
+        # refused too. Swapping a component between the lstat and the open is
+        # a race this fallback cannot close; the descriptor walk, which binds
+        # every check to an opened inode, is the Linux-only answer (see
+        # PROTOCOL.md).
+        index = 0
+        error = 0
+        error_index = 0
+        ptr = home
+        loop do
+          while ptr.value == '/'.ord.to_u8
+            ptr += 1
+          end
+          break if ptr.value == 0_u8
+          start = ptr
+          while (ptr.value != 0_u8) && (ptr.value != '/'.ord.to_u8)
+            ptr += 1
+          end
+          length = (ptr - start).to_i32!
+          index &+= 1
+          if index > MAX_WALK_DEPTH
+            error = Errno::ERANGE.value
+            error_index = index
+            break
+          end
+          # The home path up to and including this component; it is absolute,
+          # so the working directory plays no part in the lstat.
+          prefix = ((start - home).to_i32!) &+ length
+          if prefix > COMPONENT_SCRATCH - 1
+            error = Errno::ENAMETOOLONG.value
+            error_index = index
+            break
+          end
+          Intrinsics.memcpy(scratch.as(Void*), home.as(Void*), UInt64.new(prefix), false)
+          scratch[prefix] = 0_u8
+          if LibC.lstat(scratch.as(LibC::Char*), pointerof(stat)) == 0
+            if (stat.st_mode.to_u32! & 0o170000) == 0o120000
+              error = Errno::ELOOP.value
+              error_index = index
+              break
+            end
+            step = header.value.walk[index - 1]
+            step.mode = stat.st_mode.to_u32!
+            step.uid = stat.st_uid.to_u32!
+            header.value.walk[index - 1] = step
           else
-            header.value.file_mode = stat.st_mode.to_u32!
-            header.value.file_uid = stat.st_uid.to_u32!
-            header.value.dir_error = stat_error(dir, pointerof(stat))
-            header.value.dir_mode = stat.st_mode.to_u32!
-            header.value.dir_uid = stat.st_uid.to_u32!
-            header.value.home_error = stat_error(home, pointerof(stat))
-            header.value.home_mode = stat.st_mode.to_u32!
-            header.value.home_uid = stat.st_uid.to_u32!
+            # A component that is simply not there, one whose parent is not a
+            # directory, or an error: the walk stops here and the checks
+            # below see the absence (which authorizes nobody) or the refusal.
+            error = Errno.value.value
+            error_index = index
+            break
+          end
+        end
 
-            # Only a regular file is read: a device or a FIFO is refused anyway.
-            if (header.value.file_mode & 0o170000) == 0o100000
-              content = answer + sizeof(LibFetch::Header)
-              length = 0
-              while length < cap
-                count = LibC.read(fd, (content + length).as(Void*), LibC::SizeT.new(cap &- length))
-                if count < 0
-                  header.value.read_errno = Errno.value.value
-                  break
+        if error != 0
+          header.value.walk_depth = index > 0 ? index - 1 : 0
+          header.value.walk_error = open_error(error, keep_enotdir: true)
+          header.value.walk_error_index = error_index
+        else
+          header.value.walk_depth = index
+        end
+
+        fd = -1
+        if error == 0 && header.value.walk_error == 0
+          # The `.age` component: a link there is refused the same way the
+          # walk refuses one at any component above it.
+          if LibC.lstat(dir.as(LibC::Char*), pointerof(stat)) == 0 &&
+             (stat.st_mode.to_u32! & 0o170000) == 0o120000
+            header.value.dir_error = Errno::ELOOP.value
+          else
+            fd = LibC.open(path.as(LibC::Char*), job.value.arg.to_i32!)
+            if fd < 0
+              header.value.open_errno = open_error(Errno.value.value)
+            elsif LibC.fstat(fd, pointerof(stat)) != 0
+              header.value.fstat_errno = Errno.value.value
+            else
+              header.value.file_mode = stat.st_mode.to_u32!
+              header.value.file_uid = stat.st_uid.to_u32!
+              header.value.dir_error = stat_error(dir, pointerof(stat))
+              header.value.dir_mode = stat.st_mode.to_u32!
+              header.value.dir_uid = stat.st_uid.to_u32!
+
+              # Only a regular file is read: a device or a FIFO is refused anyway.
+              if (header.value.file_mode & 0o170000) == 0o100000
+                content = answer + sizeof(LibFetch::Header)
+                length = 0
+                while length < cap
+                  count = LibC.read(fd, (content + length).as(Void*), LibC::SizeT.new(cap &- length))
+                  if count < 0
+                    header.value.read_errno = Errno.value.value
+                    break
+                  end
+                  break if count == 0
+                  length &+= count.to_i32!
                 end
-                break if count == 0
-                length &+= count.to_i32!
+                header.value.content_len = length
               end
-              header.value.content_len = length
             end
           end
         end
         LibC.close(fd) if fd >= 0
       {% end %}
+      LibC.free(scratch.as(Void*))
 
       Server::Blocking.set_output(job, answer, sizeof(LibFetch::Header) &+ header.value.content_len)
       job.value.status = 0
@@ -277,20 +444,19 @@ module AgeSh
 
     FETCH = ->fetch_work(LibBlocking::Job*)
 
-    # The flags of the two directory opens of the walk: O_DIRECTORY makes the
-    # kernel refuse anything that is not a directory, O_NOFOLLOW refuses a link
-    # planted at the component — the swap this walk exists to refuse — and
-    # O_CLOEXEC keeps the descriptors out of the session child.
+    # The flags of the directory opens of the walk: O_DIRECTORY makes the
+    # kernel refuse anything that is not a directory, O_NOFOLLOW refuses a
+    # link planted at the component — the swap this walk exists to refuse —
+    # and O_CLOEXEC keeps the descriptors out of the session child.
     {% if flag?(:linux) %}
-      WALK_HOME_FLAGS = LibC::O_RDONLY | LibC::O_DIRECTORY | LibC::O_NOFOLLOW | LibC::O_CLOEXEC
-      WALK_DIR_FLAGS  = WALK_HOME_FLAGS
+      WALK_DIR_FLAGS = LibC::O_RDONLY | LibC::O_DIRECTORY | LibC::O_NOFOLLOW | LibC::O_CLOEXEC
     {% end %}
 
     # The errno of a failed open in the header's terms: `ABSENT` when the name
     # is simply not there, in the sense `stat_error` makes, else the errno.
     # `keep_enotdir` keeps ENOTDIR an error for the opens where the name existing
-    # but not a directory is a refusal — the home and `.age` opens — rather than
-    # an absence.
+    # but not a directory is a refusal — the home-component and `.age` opens —
+    # rather than an absence.
     private def self.open_error(error : Int32, keep_enotdir : Bool = false) : Int32
       absent = error == Errno::ENOENT.value || error == Errno::ENAMETOOLONG.value ||
                (error == Errno::ENOTDIR.value && !keep_enotdir)
@@ -339,12 +505,19 @@ module AgeSh
       end
 
       header = outcome.data.to_unsafe.as(LibFetch::Header*).value
+      components = Array(Meta).new
+      i = 0
+      while i < header.walk_depth
+        components << Meta.new(header.walk[i].mode, header.walk[i].uid)
+        i += 1
+      end
       Fetched.new(
         header.open_errno, header.fstat_errno,
         Meta.new(header.file_mode, header.file_uid),
         header.dir_error == 0 ? Meta.new(header.dir_mode, header.dir_uid) : nil,
-        header.home_error == 0 ? Meta.new(header.home_mode, header.home_uid) : nil,
-        header.dir_error, header.home_error, header.read_errno,
+        header.dir_error,
+        Walk.new(header.walk_error_index, header.walk_error, components),
+        header.read_errno,
         outcome.data[sizeof(LibFetch::Header), header.content_len],
       )
     end
@@ -370,11 +543,11 @@ module AgeSh
       dir_path = File.dirname(path)
       home_path = File.dirname(dir_path)
 
-      # The walk goes home, then .age, then the file, and the first step that
-      # cannot be done ends it: a step that is simply not there authorizes
-      # nobody, a broken one is refused.
-      if (code = fetched.home_error) != 0
-        return home_step_error(code, path, home_path)
+      # The walk goes from the root down the home, then .age, then the file,
+      # and the first step that cannot be done ends it: a step that is simply
+      # not there authorizes nobody, a broken one is refused.
+      if (code = fetched.walk.error) != 0
+        return walk_step_error(code, fetched.walk.error_index, home_path, path)
       end
       if (code = fetched.dir_error) != 0
         return dir_step_error(code, path, dir_path)
@@ -395,13 +568,24 @@ module AgeSh
       capped_contents(path, fetched.content)
     end
 
-    # The outcome of a failed home open: a link, a non-directory, or an error;
-    # {nil, nil} when the home is simply not there.
-    private def self.home_step_error(code : Int32, path : String, home_path : String) : {String?, String?}
+    # The outcome of a failed home component: a link, a non-directory, or an
+    # error; {nil, nil} when the component is simply not there. The component
+    # is named by its one-based `index` in the home path.
+    private def self.walk_step_error(code : Int32, index : Int32, home_path : String, path : String) : {String?, String?}
       return {nil, nil} if code == ABSENT
-      return {nil, "#{home_path} is a symbolic link"} if code == Errno::ELOOP.value
-      return {nil, "#{home_path} is not a directory"} if code == Errno::ENOTDIR.value
-      {nil, "cannot read #{path}: cannot examine #{home_path}: #{errno_text(code)}"}
+      return {nil, "#{home_path} names more than #{MAX_WALK_DEPTH} directories"} if code == Errno::ERANGE.value
+      prefix = home_component_prefix(home_path, index)
+      return {nil, "#{prefix} is a symbolic link"} if code == Errno::ELOOP.value
+      return {nil, "#{prefix} is not a directory"} if code == Errno::ENOTDIR.value
+      {nil, "cannot read #{path}: cannot examine #{prefix}: #{errno_text(code)}"}
+    end
+
+    # The path of the one-based `index`th component of `home_path` for the
+    # refusal messages: its first `index` components, joined.
+    private def self.home_component_prefix(home_path : String, index : Int32) : String
+      names = home_components(home_path)
+      return home_path if index < 1 || index > names.size
+      "/" + names.first(index).join("/")
     end
 
     # The outcome of a failed `.age` open: a link, a non-directory, or an
@@ -444,24 +628,46 @@ module AgeSh
     end
 
     # The checks bind to the very inodes the walk opened by descriptor, so a
-    # path swapped after the walk no longer matters. The home, its .age and
-    # the file must all be directories where the walk says they are, and none
+    # path swapped after the walk no longer matters. The file, its .age and
+    # every component of the home the walk opened must all be directories
+    # where the walk says they are (the file the one regular file), and none
     # of them may be writable by group or other.
     private def self.permission_reason(path : String, fetched : Fetched, target_uid : LibC::UidT) : String?
       dir_path = File.dirname(path)
       home_path = File.dirname(dir_path)
       dir = fetched.dir
-      home = fetched.home
       file = fetched.file
+      walk = fetched.walk
+      names = home_components(home_path)
 
       return "#{dir_path} is not a directory" unless dir && dir.directory?
-      return "#{home_path} is not a directory" unless home && home.directory?
       return "#{path} is not a regular file" unless file.file?
 
-      reason = writable_reason(dir_path, dir) || writable_reason(home_path, home) || writable_reason(path, file)
+      walk.components.each_with_index do |meta, i|
+        name = component_name(names, i, home_path)
+        return "#{name} is not a directory" unless meta.directory?
+        if reason = writable_reason(name, meta)
+          return reason
+        end
+      end
+
+      reason = writable_reason(dir_path, dir) || writable_reason(path, file)
       return reason if reason
 
-      ownership_reason(path, dir_path, home_path, file, dir, home, target_uid)
+      ownership_reason(path, dir_path, home_path, file, dir, walk.components, names, target_uid)
+    end
+
+    # The components of `home_path`, without the empty pieces a leading or
+    # repeated slash would make.
+    private def self.home_components(home_path : String) : Array(String)
+      home_path.split('/').reject(&.empty?)
+    end
+
+    # The path of the zero-based `index`th component of the home: its first
+    # `index + 1` names joined, or the whole home for the last one.
+    private def self.component_name(names : Array(String), index : Int32, home_path : String) : String
+      return home_path if index + 1 >= names.size
+      "/" + names.first(index + 1).join("/")
     end
 
     # A path other users can write to is a path they can plant a key in. A
@@ -473,19 +679,24 @@ module AgeSh
       "#{path} is writable by group or other"
     end
 
-    # The key file, the `.age` directory and the home directory all have to
-    # belong to the account the session is for, or to root for a key the
-    # administrator provisioned. The home is checked like the two below it:
-    # it is the root of the walk, and whoever owns it can replace its
-    # entries, so an attacker-owned home must never be the one an account's
-    # key is read from — not even when the account's own home is elsewhere.
-    # A root-owned sticky home stays acceptable: there the attacker can still
-    # create a `.age`, but only one they own, which this check then refuses.
+    # The key file, the `.age` directory and every component of the home have
+    # to belong to the account the session is for, or to root for a key the
+    # administrator provisioned. The home and the directories above it are
+    # checked like the two below: whoever owns a directory can replace its
+    # entries, so an attacker-owned directory in the path must never be one
+    # an account's key is read through — not even when the account's own home
+    # is elsewhere. A root-owned sticky home stays acceptable: there the
+    # attacker can still create a `.age`, but only one they own, which this
+    # check then refuses.
     private def self.ownership_reason(path : String, dir_path : String, home_path : String,
-                                      file : Meta, dir : Meta, home : Meta,
-                                      target_uid : LibC::UidT) : String?
+                                      file : Meta, dir : Meta, components : Array(Meta),
+                                      names : Array(String), target_uid : LibC::UidT) : String?
       expected = [target_uid.to_u32!, 0_u32]
-      return if expected.includes?(file.uid) && expected.includes?(dir.uid) && expected.includes?(home.uid)
+      components.each_with_index do |meta, i|
+        next if expected.includes?(meta.uid)
+        return "#{component_name(names, i, home_path)} is not owned by the account it is read for"
+      end
+      return if expected.includes?(file.uid) && expected.includes?(dir.uid)
       "#{path}, #{dir_path} or #{home_path} is not owned by the account it is read for"
     end
 
