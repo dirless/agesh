@@ -48,7 +48,12 @@ module AgeSh
       end
 
       identity = Client::Identity.load_or_exit(File.expand_path(config.identity_file))
+      run_session(config, identity)
+    end
 
+    # Connects, authenticates and proxies the session. Every failure path
+    # prints peer-safe text and exits; nothing here returns normally.
+    private def self.run_session(config : Client::Config, identity : Client::Identity) : Nil
       socket : TCPSocket? = nil
       begin
         socket = TCPSocket.new(config.host, config.port, connect_timeout: CONNECT_TIMEOUT)
@@ -93,13 +98,13 @@ module AgeSh
         socket.close rescue nil
         exit_with(result)
       rescue ex : IO::TimeoutError
-        STDERR.puts "Error: connection to #{config.host}:#{config.port} timed out (#{ex.message})"
+        STDERR.puts "Error: connection to #{Sanitize.text(config.host)}:#{config.port} timed out (#{Sanitize.text(ex.message || "")})"
         LibC.exit(1)
       rescue ex : AgeSh::Error
-        STDERR.puts "Error: #{ex.message}"
+        STDERR.puts "Error: #{Sanitize.text(ex.message || "")}"
         LibC.exit(1)
       rescue ex : Socket::Error
-        STDERR.puts "Error: #{ex.message}"
+        STDERR.puts "Error: #{Sanitize.text(ex.message || "")}"
         LibC.exit(1)
       ensure
         socket.try(&.close) rescue nil
@@ -113,7 +118,7 @@ module AgeSh
         LibC.exit(status)
       end
       if error = result.error
-        STDERR.puts "Error: #{error.message}"
+        STDERR.puts "Error: #{Sanitize.text(error.message || "")}"
       end
       STDERR.puts "Warning: the session ended without reporting an exit status"
       LibC.exit(Client::SessionProxy::NO_STATUS)
