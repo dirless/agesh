@@ -69,6 +69,14 @@ lib LibC
     TIOCSWINSZ       = 0x5414
     O_NOCTTY         =  0o400
     VTIME            =      5
+
+    # Crystal's bindings do not declare O_DIRECTORY, and its value differs by
+    # architecture: arm/arm64 override the generic 0200000 with 040000.
+    {% if flag?(:aarch64) || flag?(:arm) %}
+      O_DIRECTORY = 0o40000
+    {% else %}
+      O_DIRECTORY = 0o200000
+    {% end %}
   {% elsif flag?(:darwin) %}
     TIOCSCTTY  = 0x20007461 # _IO('t', 97)
     TIOCGWINSZ = 0x40087468 # _IOR('t', 104, struct winsize)

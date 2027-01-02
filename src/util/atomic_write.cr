@@ -41,11 +41,9 @@ module AgeSh
     # platform rather than forced.
     private def self.fsync_directory(dir : String) : Nil
       {% if flag?(:linux) %}
-        # Linux's O_DIRECTORY, which Crystal's lib_c binding does not define.
         # Opening the directory read-only already fails on anything that is not
-        # a directory, so this is belt-and-braces.
-        o_directory = 0o200000
-        fd = LibC.open(dir, LibC::O_RDONLY | o_directory | LibC::O_CLOEXEC)
+        # a directory, so O_DIRECTORY is belt-and-braces.
+        fd = LibC.open(dir, LibC::O_RDONLY | LibC::O_DIRECTORY | LibC::O_CLOEXEC)
         if fd < 0
           errno = Errno.value
           raise File::Error.new("cannot open directory for sync (#{errno.message})", file: dir)

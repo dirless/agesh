@@ -2,11 +2,8 @@ require "age-crystal"
 
 {% if flag?(:linux) %}
   lib LibC
-    # Crystal's bindings declare neither openat nor O_DIRECTORY yet. The
-    # value is the Linux one; only the descriptor walk, which is Linux-only,
-    # uses them.
-    O_DIRECTORY = 0o200000
-
+    # Crystal's bindings do not declare openat yet; only the descriptor walk,
+    # which is Linux-only, uses it. O_DIRECTORY is declared in libc_ext.
     fun openat(dirfd : Int32, path : Char*, oflag : Int, ...) : Int32
   end
 {% end %}
