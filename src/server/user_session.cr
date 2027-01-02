@@ -251,9 +251,11 @@ module AgeSh
     end
 
     # The supplementary groups for `user_info`, or nil when this server does not
-    # need to install any: only a server with effective root drops to another
-    # user. Effective, not real: a setuid/setgid launch can hold root
-    # effective privileges while its real ids name somebody else.
+    # need to install any: only a server with effective root needs a list, and
+    # it needs one for every session, a root session's own included, so the
+    # daemon's supplementary groups never leak into it. Effective, not real: a
+    # setuid/setgid launch can hold root effective privileges while its real
+    # ids name somebody else.
     #
     # A list that cannot be resolved raises, and the session is refused: the
     # child must not fall back to initgroups, which allocates and calls the name
@@ -292,12 +294,15 @@ module AgeSh
     end
 
     # Drop to the target user's uid/gid. With effective root this is setgid,
-    # setgroups and setuid while the effective uid is still 0; an unprivileged
-    # server is only left alone when its real *and* effective ids already name
-    # the target, because real ids alone can hide an effective privilege.
+    # setgroups and setuid while the effective uid is still 0, even when the
+    # ids already name the target: runs_as? looks at the four ids only, and a
+    # root session would otherwise inherit the daemon's supplementary groups.
+    # An unprivileged server is only left alone when its real *and* effective
+    # ids already name the target, because real ids alone can hide an
+    # effective privilege.
     # LibC-only: safe to call in the forked child before execve.
     def self.drop_privileges(user_info : UserInfo, groups : GroupList? = nil) : Nil
-      return if runs_as?(user_info)
+      return if runs_as?(user_info) && LibC.geteuid != 0
 
       # Effective root can still give every id up. A split-id launch whose
       # effective uid is not 0 has no privilege to drop and cannot be trusted to
