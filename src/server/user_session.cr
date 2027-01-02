@@ -134,7 +134,7 @@ module AgeSh
         # First thing in the child, because the parent may die at any moment.
         die_with_parent(parent_pid)
 
-        LibC.setsid
+        setsid_or_die
         ret = LibC.ioctl(slave_fd, LibC::TIOCSCTTY, 0)
         LibC._exit(1) if ret < 0
 
@@ -236,6 +236,15 @@ module AgeSh
         LibC.prctl(LibC::PR_SET_PDEATHSIG, 9_u64)
         LibC._exit(1) if LibC.getppid != parent_pid
       {% end %}
+    end
+
+    # Puts the forked child in a session and process group of its own, or ends
+    # it: setsid(2) fails with EPERM when the child's pid collides with the
+    # group id of an existing group whose leader was reaped (issue #166). A
+    # child that stays in the server's group cannot be signalled by pid at
+    # teardown, so it must not exec. Raw LibC only.
+    def self.setsid_or_die : Nil
+      LibC._exit(1) if LibC.setsid < 0
     end
 
     # Duplicates `fd` onto `target` in a forked child, or ends the child: a

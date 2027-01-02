@@ -150,6 +150,37 @@ describe AgeSh::UserSession do
     end
   end
 
+  describe ".setsid_or_die" do
+    it "ends the child when setsid fails" do
+      # A process that already leads a group of its own cannot call setsid
+      # again: the second call fails with EPERM, the same state a child pid
+      # colliding with a reaped group leader leaves it in (issue #166).
+      pid = LibC.fork
+      raise "fork failed: #{Errno.value}" if pid < 0
+
+      if pid == 0
+        LibC.setsid
+        AgeSh::UserSession.setsid_or_die
+        LibC._exit(0)
+      end
+
+      assert_equal 1, AgeSh::UserSession.exit_code(AgeSh::UserSession.wait(pid))
+    end
+
+    it "keeps going when setsid succeeds" do
+      pid = LibC.fork
+      raise "fork failed: #{Errno.value}" if pid < 0
+
+      if pid == 0
+        AgeSh::UserSession.setsid_or_die
+        # The child leads a group of its own now: its pid is its group id.
+        LibC._exit(LibC.getpgid(0) == LibC.getpid ? 0 : 1)
+      end
+
+      assert_equal 0, AgeSh::UserSession.exit_code(AgeSh::UserSession.wait(pid))
+    end
+  end
+
   describe ".apply_rlimits" do
     it "caps the address space, CPU time and process count of the session" do
       # The limits only show up inside the process that set them, so a child

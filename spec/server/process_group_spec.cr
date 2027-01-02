@@ -118,6 +118,24 @@ describe AgeSh::Server::ProcessGroup do
     end
   end
 
+  {% if flag?(:linux) %}
+    it "signals the process itself when the kernel says it leads no group" do
+      # ESRCH from the group flag means the child's setsid failed (issue
+      # #166): it runs in the server's group, which must not be signalled, so
+      # the handle has to reach the process itself through the pidfd.
+      child = spawn_group_leader
+      handle = StubbedKernel::Handle.new(child.child_pid, Errno::ESRCH.value)
+      begin
+        handle.signal(LibC::SIGKILL)
+        assert dies_within?(child.child_pid, 2.seconds),
+          "the ESRCH non-leader case left the child running"
+      ensure
+        handle.close
+        release(child)
+      end
+    end
+  {% end %}
+
   it "falls back when pidfd_open failed with EMFILE" do
     child = spawn_group_leader
     handle = StubbedOpenFailure::Handle.new(child.child_pid, Errno::EMFILE.value)
