@@ -758,4 +758,90 @@ describe AgeSh::Server::Blocking do
       assert_equal len, AgeSh::Server::Blocking.c_length(text.to_unsafe)
     end
   end
+
+  # A pool that stalls every lookup on a pipe the spec opens, so a cancelled
+  # wait can be told from a timeout: the pool's timeout is longer than any
+  # assertion, and the wait only ends because `closed` turns true.
+  private class GatePool < AgeSh::Server::Blocking::Pool
+    getter gate : Gate
+
+    def initialize(@gate : Gate)
+      super(2, 30.seconds, 4)
+    end
+
+    def call(key : String, work : LibBlocking::Work, input : Bytes = Bytes.empty,
+             arg : Int64 = 0_i64, arg2 : Int64 = 0_i64,
+             closed : Proc(Bool) = AgeSh::Server::Blocking::NEVER_CLOSED,
+             timeout : Time::Span = 30.seconds, local : Bool = false,
+             subject : String? = nil) : AgeSh::Server::Blocking::Outcome
+      super(key, BlockingSpecWork::GATE, Bytes.empty, arg: gate.read_fd.to_i64, closed: closed, local: local, subject: subject)
+    end
+  end
+
+  describe "post-auth lookups give up when the connection goes away" do
+    it "cancels the group list lookup of the access policy" do
+      gate = Gate.new
+      pool = GatePool.new(gate)
+      gone = Atomic(Bool).new(false)
+      spawn do
+        sleep 100.milliseconds
+        gone.set(true)
+      end
+      started = Time.instant
+      assert_nil AgeSh::Server::AccessPolicy.group_names(alice_info, -> { gone.get }, pool)
+      assert Time.instant - started < 2.seconds, "the lookup waited instead of cancelling"
+      gate.open
+      assert drained?(pool)
+      gate.close
+    end
+
+    {% if flag?(:linux) %}
+      it "cancels the shadow lookup of the account policy" do
+        gate = Gate.new
+        pool = GatePool.new(gate)
+        gone = Atomic(Bool).new(false)
+        spawn do
+          sleep 100.milliseconds
+          gone.set(true)
+        end
+        started = Time.instant
+        refusal = AgeSh::Server::AccountPolicy.shadow_refusal(
+          "agesh-no-such-user", true, LibC::UidT.new(1000), false,
+          -> { gone.get }, pool, root: false)
+        assert Time.instant - started < 2.seconds, "the lookup waited instead of cancelling"
+        assert_equal AgeSh::Server::AccountPolicy::UNKNOWN_REFUSAL, refusal
+        gate.open
+        assert drained?(pool)
+        gate.close
+      end
+
+      it "cancels the shell resolution a command session needs" do
+        dir = File.tempname("agesh-shells")
+        Dir.mkdir(dir, 0o700)
+        shell = File.join(dir, "bash")
+        File.symlink("/bin/sh", shell)
+        begin
+          gate = Gate.new
+          pool = GatePool.new(gate)
+          gone = Atomic(Bool).new(false)
+          spawn do
+            sleep 100.milliseconds
+            gone.set(true)
+          end
+          started = Time.instant
+          refusal = AgeSh::Server::AccountPolicy.refusal(
+            AgeSh::UserInfo.new("alice", 1000_u32, 1000_u32, "/", shell),
+            true, "/nonexistent/agesh-nologin", true, -> { gone.get }, pool)
+          assert Time.instant - started < 2.seconds, "the resolution waited instead of cancelling"
+          assert_equal AgeSh::Server::AccountPolicy::COMMAND_REFUSAL, refusal
+          gate.open
+          assert drained?(pool)
+          gate.close
+        ensure
+          File.delete?(shell)
+          Dir.delete?(dir)
+        end
+      end
+    {% end %}
+  end
 end
